@@ -18,7 +18,7 @@ use wharf_api_types::{
     BACKUP_ROOT, BackupSummary, CORE_BACKUP_DIR, CORE_BACKUP_ROOT,
     EscapedMount, RESTIC_IMAGE, ResticAction, ResticJob,
     ResticKeyInfo, ResticPreflight, ResticPreflightMode,
-    ResticPreflightResult, ResticRepo, Snapshot,
+    ResticPreflightResult, ResticRepo, ResticTarget, Snapshot,
   },
   backup::{
     KEEP_TAG, NOTE_TAG_PREFIX, RESTIC_DUMP_TIMEOUT,
@@ -53,6 +53,8 @@ const RESTORE_DIR: &str = "/srv/.wharf-restore";
 struct Job<'a> {
   docker: &'a Docker,
   service: &'a str,
+  repo_name: &'a str,
+  target: ResticTarget,
   repo: String,
   password: &'a str,
   http_auth: Option<(&'a str, &'a str)>,
@@ -62,6 +64,41 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+  pub(super) fn task_tag_filter(&self) -> Option<String> {
+    self
+      .target
+      .is_task_data()
+      .then(|| format!("wharf-task,task:{}", self.service))
+  }
+
+  pub(super) async fn resolve_snapshot_id(
+    &self,
+    id: &str,
+    ctx: &Ctx,
+  ) -> Result<String, ApiError> {
+    check_snapshot(id)?;
+    if !self.target.is_task_data() {
+      return Ok(id.to_string());
+    }
+    let list = policy::snapshots(self, ctx).await?;
+    if id == "latest" {
+      return list
+        .into_iter()
+        .next()
+        .map(|s| s.id)
+        .ok_or_else(|| ApiError::not_found("没有找到快照 latest"));
+    }
+    let mut matches =
+      list.into_iter().filter(|s| s.id.starts_with(id));
+    let found = matches.next().ok_or_else(|| {
+      ApiError::not_found(format!("没有找到快照 {id}"))
+    })?;
+    if matches.next().is_some() {
+      return Err(ApiError::invalid("快照 id 不唯一，请使用完整 id"));
+    }
+    Ok(found.id)
+  }
+
   fn restic_command(
     &self,
     args: &[&str],
@@ -70,11 +107,11 @@ impl Job<'_> {
     let seq = RESTIC_RUN.fetch_add(1, Ordering::Relaxed);
     let name = format!(
       "wharf-restic-{}-{}-{seq}-{}",
-      self.service,
+      self.repo_name,
       std::process::id(),
       crate::build::random_suffix()
     );
-    let label = format!("wharf.restic.service={}", self.service);
+    let label = format!("wharf.restic.service={}", self.repo_name);
     let mut cmd = self
       .docker
       .cmd()
@@ -239,7 +276,7 @@ impl Job<'_> {
     out: Output,
     what: &str,
   ) -> Result<Output, ApiError> {
-    check_restic_output(out, what, self.service)
+    check_restic_output(out, what, self.service, self.target)
   }
 
   async fn remove_container(&self, name: &str) {
@@ -256,6 +293,18 @@ impl Job<'_> {
 fn data_root(service: &str) -> Result<PathBuf, ApiError> {
   validate_name("service", service)?;
   Ok(Path::new("/srv").join(service))
+}
+
+fn open_local_repo_dir(
+  base: &Path,
+  repo_name: &str,
+) -> Result<DirFd, ApiError> {
+  wharf_api_types::validate_backup_repo_name(repo_name)?;
+  let base_fd =
+    DirFd::open_dir(base).map_err(|e| dir_error(base, e))?;
+  let path = base.join(repo_name);
+  let name = component(repo_name.as_ref()).map_err(io_err(&path))?;
+  base_fd.open_subdir(&name).map_err(|e| dir_error(&path, e))
 }
 
 fn rest_url(
@@ -296,8 +345,19 @@ pub async fn run(
       return Err(ApiError::invalid("备份操作与仓库位置不匹配"));
     }
   }
+  if job.target.is_task_data()
+    && (job.core_marker.is_some()
+      || matches!(job.repo, ResticRepo::LocalCore))
+  {
+    return Err(ApiError::invalid("脚本任务备份不支持控制面仓库"));
+  }
+  let repo_name = job.repo_name();
   let root = match &job.core_marker {
     Some(marker) => core_root(docker, marker, ctx).await?,
+    None if job.target.is_task_data() => {
+      validate_name("任务", &job.service)?;
+      Path::new("/srv").join(&repo_name).join("data")
+    }
     None => data_root(&job.service)?,
   };
   let (repo, mounts, http_auth) = match &job.repo {
@@ -311,7 +371,7 @@ pub async fn run(
         return Err(ApiError::invalid("只可检查本机仓库目录"));
       }
       (
-        rest_url(host, *port, &job.service)?,
+        rest_url(host, *port, &repo_name)?,
         vec![],
         Some((user.as_str(), password.0.as_str())),
       )
@@ -332,11 +392,20 @@ pub async fn run(
       } else {
         BACKUP_ROOT
       };
-      let dir = Path::new(base).join(&job.service);
-      match DirFd::open_service_root(Path::new(base), &job.service) {
+      let dir = Path::new(base).join(&repo_name);
+      let opened = if job.target.is_task_data() {
+        open_local_repo_dir(Path::new(base), &repo_name)
+      } else {
+        DirFd::open_service_root(Path::new(base), &job.service)
+      };
+      match opened {
         Ok(_) => {}
         Err(e) if e.code == ErrorCode::NotFound => {
-          ctx.say("这台机器上还没有这个服务的备份");
+          ctx.say(if job.target.is_task_data() {
+            "这台机器上还没有这个任务的备份"
+          } else {
+            "这台机器上还没有这个服务的备份"
+          });
           return match job.action {
             ResticAction::RepoNonempty | ResticAction::Check => {
               to_value(false)
@@ -387,6 +456,8 @@ pub async fn run(
   let mut j = Job {
     docker,
     service: &job.service,
+    repo_name: &repo_name,
+    target: job.target,
     repo,
     password: &job.password.0,
     http_auth,
@@ -407,7 +478,7 @@ pub async fn run(
           "ps",
           "-q",
           "--filter",
-          &format!("label=wharf.restic.service={}", job.service),
+          &format!("label=wharf.restic.service={repo_name}"),
         ])
         .timeout(SHORT_TIMEOUT)
         .run(ctx)
@@ -445,26 +516,33 @@ pub async fn run(
         note.as_deref().map(policy::encode_note_tag).transpose()?;
       // 控制面的目录不在 agent 容器里，上面已经在宿主机上确认过了。
       let excludes = if job.core_marker.is_none() {
-        let dir =
+        let dir = if job.target.is_task_data() {
+          crate::files::open_task_data_root(
+            Path::new("/srv"),
+            &job.service,
+            false,
+          )?
+          .ok_or_else(|| {
+            ApiError::not_found(format!(
+              "{} 不存在，没有数据可以备份",
+              root.display()
+            ))
+          })?
+        } else {
           DirFd::open_service_root(Path::new("/srv"), &job.service)
             .map_err(|e| {
-            if e.code == ErrorCode::NotFound {
-              ApiError::invalid(format!(
-                "{} 不存在，没有数据可以备份",
-                root.display()
-              ))
-            } else {
-              e
-            }
-          })?;
-        check_data_mount_users(
-          docker,
-          &root,
-          &job.service,
-          true,
-          ctx,
-        )
-        .await?;
+              if e.code == ErrorCode::NotFound {
+                ApiError::invalid(format!(
+                  "{} 不存在，没有数据可以备份",
+                  root.display()
+                ))
+              } else {
+                e
+              }
+            })?
+        };
+        check_data_mount_users(docker, &root, &repo_name, true, ctx)
+          .await?;
         backup_link_excludes(&root, &dir, ctx)?
       } else {
         vec![]
@@ -480,6 +558,13 @@ pub async fn run(
       let mut args = vec![
         "backup", &path, "--host", host, "--tag", "wharf", "--json",
       ];
+      let task_tag = job
+        .target
+        .is_task_data()
+        .then(|| format!("task:{}", job.service));
+      if let Some(tag) = task_tag.as_deref() {
+        args.extend(["--tag", "wharf-task", "--tag", tag]);
+      }
       let limit = job.bwlimit_kbps.map(|v| v.to_string());
       if let Some(limit) = limit.as_deref() {
         args.extend(["--limit-upload", limit]);
@@ -653,23 +738,23 @@ pub async fn run(
     }
     ResticAction::Prune => {
       ctx.say("清理旧快照：保留最近 7 天、4 周、6 个月各一份");
-      j.restic(
-        &[
-          "forget",
-          "--keep-daily",
-          "7",
-          "--keep-weekly",
-          "4",
-          "--keep-monthly",
-          "6",
-          "--prune",
-        ],
-        LONG_TIMEOUT,
-        true,
-        ctx,
-      )
-      .await?
-      .check("restic forget")?;
+      let tag_filter = j.task_tag_filter();
+      let mut args = vec![
+        "forget",
+        "--keep-daily",
+        "7",
+        "--keep-weekly",
+        "4",
+        "--keep-monthly",
+        "6",
+      ];
+      if let Some(tag) = tag_filter.as_deref() {
+        args.extend(["--tag", tag]);
+      }
+      args.push("--prune");
+      j.restic(&args, LONG_TIMEOUT, true, ctx)
+        .await?
+        .check("restic forget")?;
       Ok(Value::Null)
     }
   }
@@ -786,9 +871,12 @@ fn check_restic_output(
   out: Output,
   what: &str,
   service: &str,
+  target: ResticTarget,
 ) -> Result<Output, ApiError> {
   if restic_locked(&out) {
-    let command = if service == "wharf-core" {
+    let command = if target.is_task_data() {
+      format!("wharf ops task backup unlock {service}")
+    } else if service == "wharf-core" {
       "wharf data backup core --unlock".to_string()
     } else {
       format!("wharf data backup unlock {service}")
@@ -814,65 +902,89 @@ async fn preflight(
   let srv = Path::new("/srv");
   let backup = matches!(&check.mode, ResticPreflightMode::Backup);
   if !backup {
-    reject_mountpoint(srv, j.service)?;
+    if j.target.is_task_data() {
+      reject_task_mountpoints(srv, j.repo_name)?;
+    } else {
+      reject_mountpoint(srv, j.service)?;
+    }
   }
-  let escaped_mounts = match DirFd::open_service_root(srv, j.service)
-  {
-    Ok(_) => {
-      detect_escaped_mounts(srv, j.service, &check.managed_mounts)?
+  let escaped_mounts = if j.target.is_task_data() {
+    match crate::files::open_task_data_root(srv, j.service, false)? {
+      Some(_) => {
+        detect_escaped_mounts_in(root, &check.managed_mounts)?
+      }
+      None if !backup => Vec::new(),
+      None => {
+        return Err(ApiError::not_found(format!(
+          "{} 不存在，没有数据可以备份",
+          root.display()
+        )));
+      }
     }
-    Err(e) if !backup && e.code == ErrorCode::NotFound => Vec::new(),
-    Err(e)
-      if e.code == ErrorCode::InvalidInput
-        && let Ok(target) = std::fs::read_link(root) =>
-    {
-      return Err(e.with_hint(format!(
-        "{} 指向 {}，请把数据放进普通目录后重试",
-        root.display(),
-        target.display()
-      )));
+  } else {
+    match DirFd::open_service_root(srv, j.service) {
+      Ok(_) => {
+        detect_escaped_mounts(srv, j.service, &check.managed_mounts)?
+      }
+      Err(e) if !backup && e.code == ErrorCode::NotFound => {
+        Vec::new()
+      }
+      Err(e)
+        if e.code == ErrorCode::InvalidInput
+          && let Ok(target) = std::fs::read_link(root) =>
+      {
+        return Err(e.with_hint(format!(
+          "{} 指向 {}，请把数据放进普通目录后重试",
+          root.display(),
+          target.display()
+        )));
+      }
+      Err(e) => return Err(e),
     }
-    Err(e) => return Err(e),
   };
   let targets: Vec<_> = std::iter::once(root.to_path_buf())
     .chain(escaped_mounts.iter().map(|m| PathBuf::from(&m.resolved)))
     .collect();
   let conflicting_users = j
     .docker
-    .bind_mount_active_users(&targets, j.service, backup, ctx)
+    .bind_mount_active_users(&targets, j.repo_name, backup, ctx)
     .await?;
   if conflicting_users.is_empty() {
     match &check.mode {
       ResticPreflightMode::Backup => {
         ensure_repo(j, ctx).await?;
-        j.restic(
-          &["snapshots", "--latest", "1", "--json"],
-          SHORT_TIMEOUT,
-          false,
-          ctx,
-        )
-        .await?
-        .check("restic snapshots")?;
-      }
-      ResticPreflightMode::Restore { snapshot } => {
-        check_snapshot(snapshot)?;
-        let args = if snapshot == "latest" {
-          vec!["snapshots", "--latest", "1", "--json"]
-        } else {
-          vec!["snapshots", snapshot.as_str(), "--json"]
-        };
-        let out = j
-          .restic(&args, SHORT_TIMEOUT, false, ctx)
+        let tag_filter = j.task_tag_filter();
+        let mut args = vec!["snapshots", "--latest", "1", "--json"];
+        if let Some(tag) = tag_filter.as_deref() {
+          args.extend(["--tag", tag]);
+        }
+        j.restic(&args, SHORT_TIMEOUT, false, ctx)
           .await?
           .check("restic snapshots")?;
-        let snapshots: Vec<Snapshot> =
-          serde_json::from_str(&out.stdout)
-            .map_err(|_| ApiError::internal("无法解析快照列表"))?;
-        if snapshots.is_empty() {
-          return Err(ApiError::new(
-            ErrorCode::NotFound,
-            format!("没有找到快照 {snapshot}"),
-          ));
+      }
+      ResticPreflightMode::Restore { snapshot } => {
+        if j.target.is_task_data() {
+          let _ = j.resolve_snapshot_id(snapshot, ctx).await?;
+        } else {
+          check_snapshot(snapshot)?;
+          let args = if snapshot == "latest" {
+            vec!["snapshots", "--latest", "1", "--json"]
+          } else {
+            vec!["snapshots", snapshot.as_str(), "--json"]
+          };
+          let out = j
+            .restic(&args, SHORT_TIMEOUT, false, ctx)
+            .await?
+            .check("restic snapshots")?;
+          let snapshots: Vec<Snapshot> =
+            serde_json::from_str(&out.stdout)
+              .map_err(|_| ApiError::internal("无法解析快照列表"))?;
+          if snapshots.is_empty() {
+            return Err(ApiError::new(
+              ErrorCode::NotFound,
+              format!("没有找到快照 {snapshot}"),
+            ));
+          }
         }
       }
     }
@@ -889,7 +1001,14 @@ fn detect_escaped_mounts(
   service: &str,
   managed_mounts: &[String],
 ) -> Result<Vec<EscapedMount>, ApiError> {
-  let root = srv.join(service);
+  detect_escaped_mounts_in(&srv.join(service), managed_mounts)
+}
+
+fn detect_escaped_mounts_in(
+  root: &Path,
+  managed_mounts: &[String],
+) -> Result<Vec<EscapedMount>, ApiError> {
+  let root = root.to_path_buf();
   let mut paths: std::collections::BTreeSet<PathBuf> = managed_mounts
     .iter()
     .map(PathBuf::from)
@@ -1015,6 +1134,90 @@ fn check_restore_mounts(
         format!("/srv/{service} 下有活跃子挂载，无法整体切换目录"),
       )
       .with_hint("先卸载服务目录下的挂载，再恢复数据"),
+    );
+  }
+  Ok(())
+}
+
+fn reject_task_mountpoints(
+  srv: &Path,
+  repo_name: &str,
+) -> Result<(), ApiError> {
+  let info = std::fs::read_to_string("/proc/self/mountinfo")
+    .map_err(io_err(Path::new("/proc/self/mountinfo")))?;
+  check_restore_task_mounts(srv, repo_name, &info)
+}
+
+fn check_restore_task_mounts(
+  srv: &Path,
+  repo_name: &str,
+  info: &str,
+) -> Result<(), ApiError> {
+  let task_dir = srv.join(repo_name);
+  let data_dir = task_dir.join("data");
+  let srv_fd = DirFd::open_dir(srv).map_err(|e| dir_error(srv, e))?;
+  let srv_dev = srv_fd.stat_self().map_err(io_err(srv))?.st_dev;
+  let task_c =
+    component(repo_name.as_ref()).map_err(io_err(&task_dir))?;
+  if let Ok(task_fd) = srv_fd.open_subdir(&task_c) {
+    let task_dev =
+      task_fd.stat_self().map_err(io_err(&task_dir))?.st_dev;
+    if task_dev != srv_dev
+      || info
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(4))
+        .any(|p| Path::new(p) == task_dir)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "{} 本身是独立挂载点，无法安全恢复 /data",
+            task_dir.display()
+          ),
+        )
+        .with_hint("先卸载任务目录上的挂载，再恢复数据"),
+      );
+    }
+    if let Ok(data_fd) = task_fd.open_subdir(c"data") {
+      let data_dev =
+        data_fd.stat_self().map_err(io_err(&data_dir))?.st_dev;
+      if data_dev != task_dev
+        || info
+          .lines()
+          .filter_map(|line| line.split_whitespace().nth(4))
+          .any(|p| Path::new(p) == data_dir)
+      {
+        return Err(
+          ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+              "{} 本身是独立挂载点，无法整体切换目录",
+              data_dir.display()
+            ),
+          )
+          .with_hint("先卸载任务 /data 及其子目录的挂载，再恢复数据"),
+        );
+      }
+    }
+  }
+  if info
+    .lines()
+    .filter_map(|line| line.split_whitespace().nth(4))
+    .any(|p| {
+      let p = Path::new(p);
+      p == data_dir || p.starts_with(&data_dir)
+    })
+  {
+    return Err(
+      ApiError::new(
+        ErrorCode::Conflict,
+        format!(
+          "{} 下有活跃挂载，无法整体切换目录",
+          data_dir.display()
+        ),
+      )
+      .with_hint("先卸载任务 /data 及其子目录的挂载，再恢复数据"),
     );
   }
   Ok(())
@@ -1200,12 +1403,16 @@ async fn restore(
   bwlimit_kbps: Option<u32>,
   ctx: &Ctx,
 ) -> Result<Value, ApiError> {
-  check_snapshot(snapshot)?;
-  reject_mountpoint(Path::new("/srv"), j.service)?;
+  let snapshot = j.resolve_snapshot_id(snapshot, ctx).await?;
+  let srv = Path::new("/srv");
+  if j.target.is_task_data() {
+    reject_task_mountpoints(srv, j.repo_name)?;
+  } else {
+    reject_mountpoint(srv, j.service)?;
+  }
   let nonce = crate::build::random_suffix();
   let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-  let work_name = format!("{}-{stamp}-{nonce}", j.service);
-  let srv = Path::new("/srv");
+  let work_name = format!("{}-{stamp}-{nonce}", j.repo_name);
   let srv_fd = DirFd::open_dir(srv).map_err(|e| dir_error(srv, e))?;
   let restore_dir = Path::new(RESTORE_DIR);
   let restore_fd = srv_fd
@@ -1223,7 +1430,7 @@ async fn restore(
   let include = root.display().to_string();
   let mut args = vec![
     "restore",
-    snapshot,
+    snapshot.as_str(),
     "--json",
     "--target",
     "/restore",
@@ -1238,13 +1445,23 @@ async fn restore(
     .await?
     .check("restic restore")?;
   let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-  let kept_name = format!("{}-before-{stamp}-{nonce}", j.service);
-  check_data_mount_users(j.docker, root, j.service, false, ctx)
+  let kept_name = format!("{}-before-{stamp}-{nonce}", j.repo_name);
+  check_data_mount_users(j.docker, root, j.repo_name, false, ctx)
     .await?;
-  if install_restored_tree(
-    srv, j.service, &work_name, &kept_name, snapshot,
-  )
-  .map_err(|e| {
+  let installed = if j.target.is_task_data() {
+    install_restored_task_data(
+      srv,
+      j.repo_name,
+      &work_name,
+      &kept_name,
+      &snapshot,
+    )
+  } else {
+    install_restored_tree(
+      srv, j.service, &work_name, &kept_name, &snapshot,
+    )
+  };
+  if installed.map_err(|e| {
     if e.code == ErrorCode::NotFound {
       ApiError::new(
         ErrorCode::AgentFailed,
@@ -1453,7 +1670,8 @@ pub fn prune_restore_kept(
       let stamp = if central {
         restore_dir_stamp(&entry.name).filter(|(prefix, _)| {
           prefix.strip_suffix("-before").is_some_and(|service| {
-            validate_name("服务", service).is_ok()
+            wharf_api_types::validate_backup_repo_name(service)
+              .is_ok()
           })
         })
       } else {
@@ -1544,6 +1762,48 @@ fn install_restored_tree(
     &srv_fd,
     &restore_fd,
     &service,
+    &restore.join(kept_name),
+    &root,
+  )
+}
+
+fn install_restored_task_data(
+  srv: &Path,
+  repo_name: &str,
+  work_name: &str,
+  kept_name: &str,
+  snapshot: &str,
+) -> Result<bool, ApiError> {
+  let srv_fd = DirFd::open_dir(srv).map_err(|e| dir_error(srv, e))?;
+  let restore = srv.join(".wharf-restore");
+  let restore_fd = srv_fd
+    .open_subdir(c".wharf-restore")
+    .map_err(|e| dir_error(&restore, e))?;
+  let work = restore.join(work_name);
+  let work_name =
+    component(work_name.as_ref()).map_err(io_err(&work))?;
+  let work_fd = restore_fd
+    .open_subdir(&work_name)
+    .map_err(|e| dir_error(&work, e))?;
+  let fresh_srv = open_restored_dir(&work_fd, c"srv", srv, snapshot)?;
+  let task_dir = srv.join(repo_name);
+  let task_c =
+    component(repo_name.as_ref()).map_err(io_err(&task_dir))?;
+  let fresh_task =
+    open_restored_dir(&fresh_srv, &task_c, &task_dir, snapshot)?;
+  let root = task_dir.join("data");
+  let staged =
+    StagedRestore::new(&restore_fd, &restore, &fresh_task, c"data")
+      .map_err(|e| dir_error(&root, e))?;
+  staged.validate(&root, snapshot)?;
+  let live_task = srv_fd
+    .ensure_subdir(&task_c, 0o755)
+    .map_err(|e| dir_error(&task_dir, e))?;
+  install_checked_tree(
+    &staged,
+    &live_task,
+    &restore_fd,
+    c"data",
     &restore.join(kept_name),
     &root,
   )

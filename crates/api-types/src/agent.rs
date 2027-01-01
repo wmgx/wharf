@@ -292,6 +292,9 @@ pub enum AgentMsg {
     /// 支持脚本任务换机时同步 `/data` 持久目录（`SyncKind::TaskData`）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_data_sync: bool,
+    /// 支持脚本任务 `/data` 持久目录的定时备份、浏览与恢复（`ResticTarget::TaskData`）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_data_backup: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -1790,6 +1793,7 @@ mod compat_tests {
         egress_v2: false,
         task_data_files: false,
         task_data_sync: false,
+        task_data_backup: false,
         ..
       }
     ));

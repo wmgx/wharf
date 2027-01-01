@@ -306,7 +306,7 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
     )
     .await;
   }
-  let mut candidates = Vec::new();
+  let mut candidates: Vec<(Option<i64>, bool, String)> = Vec::new();
   for (name, row) in &snap.world.services {
     if !is_backup_candidate(&snap, name, row, |server| {
       state.hub.is_online(server)
@@ -322,18 +322,56 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
       state, &snap, &backup.to, name, h,
     );
     if due(h, empty, now) {
-      candidates.push((ok.filter(|_| !empty), name));
+      candidates.push((ok.filter(|_| !empty), false, name.clone()));
+    }
+  }
+  let backup_tasks = state
+    .db
+    .call(crate::tasks::data_backup::load_script_backup_tasks_in)
+    .await?;
+  for (name, spec, backup) in backup_tasks {
+    if spec.server == backup.to
+      || !state.hub.is_online(&spec.server)
+      || !state.hub.is_online(&backup.to)
+      || crate::tasks::is_running(&name)
+    {
+      continue;
+    }
+    let repo = crate::tasks::data_backup::repo_name(&name);
+    let h = history.get(&(repo.clone(), backup.to.clone()));
+    let ok = h.and_then(|h| h.ok);
+    let empty = ok.is_some()
+      && crate::data::repo_verified_empty(
+        state, &snap, &backup.to, &repo, h,
+      );
+    if due(h, empty, now) {
+      candidates.push((ok.filter(|_| !empty), true, name));
     }
   }
   candidates.sort_unstable();
-  for (_, name) in candidates {
+  for (_, is_task, name) in candidates {
+    let (title, step) = if is_task {
+      (
+        format!("定时备份任务 {name}"),
+        Step::TaskBackup {
+          task: name.clone(),
+          options: Default::default(),
+          scheduled: true,
+        },
+      )
+    } else {
+      (
+        format!("定时备份 {name}"),
+        Step::Backup {
+          options: Default::default(),
+          service: name.clone(),
+        },
+      )
+    };
     match apply::start_task_by(
       state.clone(),
-      format!("定时备份 {name}"),
-      Step::Backup {
-        options: Default::default(),
-        service: name.clone(),
-      },
+      title,
+      step,
       Some("定时备份".into()),
     )
     .await

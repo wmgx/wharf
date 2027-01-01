@@ -1773,7 +1773,7 @@ async fn finish_prepared_plan(
   let req = ApplyRequest {
     plan_id: plan.plan_id.clone(),
     confirm: flags.confirm,
-    skip_snapshot: false,
+    skip_snapshot: flags.skip_snapshot,
     verify_before_dns,
     confirm_within_secs,
     wait_lock_secs,

@@ -54,9 +54,13 @@ pub(super) fn directory_target(
     RestoreBackup
       if path == srv.join(RESTORE).join(name)
         && restore(name, None)
-          .is_some_and(|(owner, _)| Some(owner) == service) =>
+          .is_some_and(|(owner, _)| Some(owner) == migrate_owner) =>
     {
-      (srv.into(), Path::new(RESTORE).join(name), key.to_string())
+      (
+        srv.into(),
+        Path::new(RESTORE).join(name),
+        migrate_key.to_string(),
+      )
     }
     RestoreBackup
       if service.is_some()
@@ -66,14 +70,25 @@ pub(super) fn directory_target(
       (srv.join(key), name.into(), key.to_string())
     }
     BackupMoveRetired | OrphanBackupRepo
-      if service.is_some()
-        && req.is_core == (key == CORE)
-        && path == repo_path(key, req.is_core) =>
+      if req.is_core
+        && key == CORE
+        && path == repo_path(key, true) =>
     {
       (
-        PathBuf::from(backup_root(req.is_core)),
+        PathBuf::from(backup_root(true)),
         key.into(),
         key.to_string(),
+      )
+    }
+    BackupMoveRetired | OrphanBackupRepo
+      if !req.is_core
+        && migrate_owner.is_some()
+        && path == repo_path(migrate_key, false) =>
+    {
+      (
+        PathBuf::from(backup_root(false)),
+        migrate_key.into(),
+        migrate_key.to_string(),
       )
     }
     BackupMoveArchive

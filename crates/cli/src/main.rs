@@ -1110,6 +1110,8 @@ pub struct ApplyFlags {
   /// 和 `--apply` 一起用：遇锁冲突时排队等待最多多少秒（1～600）。
   #[arg(long, requires = "apply")]
   pub wait_lock: Option<u64>,
+  #[arg(skip)]
+  pub(crate) skip_snapshot: bool,
 }
 
 impl ApplyFlags {

@@ -541,16 +541,28 @@ pub(crate) async fn start_with_actor(
     .steps
     .iter()
     .any(|entry| matches!(entry.step, Step::TaskMove { .. }));
-  if has_task_move {
+  let has_task_restore = stored
+    .steps
+    .iter()
+    .any(|entry| matches!(entry.step, Step::TaskRestore { .. }));
+  if has_task_move || has_task_restore {
     crate::auth::require_perm(perms, Perm::Exec)?;
     if auth.is_some_and(|auth| auth.services.is_some()) {
       return Err(ApiError::new(
         ErrorCode::Forbidden,
-        "脚本任务换机需要不限制服务范围的令牌",
+        if has_task_restore {
+          "脚本任务数据恢复需要不限制服务范围的令牌"
+        } else {
+          "脚本任务换机需要不限制服务范围的令牌"
+        },
       ));
     }
     if req.confirm_within_secs.is_some() {
-      return Err(ApiError::invalid("定时任务换机不支持自动回滚"));
+      return Err(ApiError::invalid(if has_task_restore {
+        "定时任务数据恢复不支持自动回滚"
+      } else {
+        "定时任务换机不支持自动回滚"
+      }));
     }
   }
   if plan.items.iter().any(|item| {
@@ -608,7 +620,9 @@ pub(crate) async fn start_with_actor(
   let mut block_backups = false;
   let mut bind_sources = Vec::new();
   for entry in &stored.steps {
-    if let Step::TaskMove { task, .. } = &entry.step {
+    if let Step::TaskMove { task, .. }
+    | Step::TaskRestore { task, .. } = &entry.step
+    {
       let key =
         format!("{}{task}", wharf_api_types::agent::TASK_DATA_PREFIX);
       bind_sources
@@ -729,6 +743,11 @@ pub(crate) async fn start_with_actor(
       wait,
     )
     .await?;
+  for entry in &stored.steps {
+    if let Step::TaskRestore { target, .. } = &entry.step {
+      guard.reserve_backup_target(target.clone())?;
+    }
+  }
   if plan.status == PlanStatus::Applied {
     return Err(
       ApiError::new(ErrorCode::PlanStale, "这个计划已经执行过了")
@@ -1173,20 +1192,38 @@ pub(crate) async fn start_with_actor(
           .transpose()?;
         let mut task_move_guards = Vec::new();
         for entry in &step_plans {
-          if let Step::TaskMove { task, .. } = &entry.step {
-            let guard = crate::tasks::RunGuard::acquire_for(
-              task,
-              "任务正在迁移中",
-            )
-            .ok_or_else(|| {
-              ApiError::new(
-                ErrorCode::Busy,
-                format!(
-                  "任务 {task} 正在运行，请等待结束或取消后再迁移"
-                ),
+          match &entry.step {
+            Step::TaskMove { task, .. } => {
+              let guard = crate::tasks::RunGuard::acquire_for(
+                task,
+                "任务正在迁移中",
               )
-            })?;
-            task_move_guards.push(guard);
+              .ok_or_else(|| {
+                ApiError::new(
+                  ErrorCode::Busy,
+                  format!(
+                    "任务 {task} 正在运行，请等待结束或取消后再迁移"
+                  ),
+                )
+              })?;
+              task_move_guards.push(guard);
+            }
+            Step::TaskRestore { task, .. } => {
+              let guard = crate::tasks::RunGuard::acquire_for(
+                task,
+                "任务正在恢复数据中",
+              )
+              .ok_or_else(|| {
+                ApiError::new(
+                  ErrorCode::Busy,
+                  format!(
+                    "任务 {task} 正在运行，请等待结束或取消后再恢复"
+                  ),
+                )
+              })?;
+              task_move_guards.push(guard);
+            }
+            _ => {}
           }
         }
         let undo_record = crate::undo::build_record(
@@ -1232,7 +1269,7 @@ pub(crate) async fn start_with_actor(
           params![plan_id],
         )
         .map_err(sql_err)?;
-        let meta = if force_remove || cloud || has_task_move { None } else {
+        let meta = if force_remove || cloud || has_task_move || has_task_restore { None } else {
           let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
           Some(serde_json::to_string(&meta).map_err(json_err)?)
         };
@@ -1378,6 +1415,24 @@ fn check_service_action_agents(
           from,
           to,
           *migrate_data,
+          *expected_version,
+          *expected_created_at,
+        )?;
+      }
+      Step::TaskRestore {
+        task,
+        server,
+        target,
+        expected_version,
+        expected_created_at,
+        ..
+      } => {
+        crate::tasks::data_backup::check_restore_apply_in_tx(
+          state,
+          c,
+          task,
+          server,
+          target,
           *expected_version,
           *expected_created_at,
         )?;
@@ -1692,6 +1747,12 @@ pub(crate) async fn lock_task(
 ) -> Result<OpLockGuard, ApiError> {
   let spec = match step {
     Step::Backup { service, .. } => LockSpec::Backup(service.clone()),
+    Step::TaskBackup { task, .. } => {
+      LockSpec::Backup(crate::tasks::data_backup::repo_name(task))
+    }
+    Step::TaskRestore { task, .. } => {
+      LockSpec::apply([crate::tasks::data_backup::repo_name(task)])
+    }
     Step::CoreBackup { .. }
     | Step::BackupMove { is_core: true, .. } => LockSpec::CoreBackup,
     Step::BackupMove { service, .. } => {
@@ -1736,6 +1797,17 @@ pub(crate) async fn lock_task(
       guard.reserve_backup_target(crate::backup::service_target(
         &snap, service,
       )?)?;
+    }
+    Step::TaskBackup { task, .. } => {
+      guard.reserve_backup_target(
+        crate::tasks::data_backup::task_target_for_backup(
+          state, task,
+        )
+        .await?,
+      )?;
+    }
+    Step::TaskRestore { target, .. } => {
+      guard.reserve_backup_target(target.clone())?;
     }
     Step::Restore {
       service, target, ..
@@ -1807,6 +1879,8 @@ pub(crate) async fn spawn_task(
   let replayable = !matches!(
     &step,
     Step::CoreBackup { .. }
+      | Step::TaskBackup { .. }
+      | Step::TaskRestore { .. }
       | Step::CleanupData { .. }
       | Step::CleanupArchive { .. }
   );
@@ -2757,6 +2831,39 @@ async fn run_step_with_dns(
       crate::backup_move::require_idle(&snap, service)?;
       crate::backup::backup_with_options(
         state, run_id, service, options, progress, cancel,
+      )
+      .await?;
+    }
+    Step::TaskBackup {
+      task,
+      options,
+      scheduled,
+    } => {
+      crate::tasks::data_backup::backup_with_options(
+        state, run_id, task, options, *scheduled, progress, cancel,
+      )
+      .await?;
+    }
+    Step::TaskRestore {
+      task,
+      server,
+      target,
+      snapshot,
+      pre_snapshot,
+      expected_version,
+      expected_created_at,
+    } => {
+      crate::tasks::data_backup::execute_restore(
+        state,
+        task,
+        server,
+        target,
+        snapshot,
+        *pre_snapshot,
+        (*expected_version, *expected_created_at),
+        progress,
+        cancel,
+        already_guarded,
       )
       .await?;
     }

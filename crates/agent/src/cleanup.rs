@@ -106,13 +106,17 @@ fn restore<'a>(
   owner: Option<&'a str>,
 ) -> Option<(&'a str, i64)> {
   let (prefix, time) = crate::restic::restore_dir_stamp(name)?;
-  let service = match owner {
-    Some(service) if prefix == ".wharf-restore-before" => service,
-    None => prefix.strip_suffix("-before")?,
+  let (service, ok) = match owner {
+    Some(service) if prefix == ".wharf-restore-before" => {
+      (service, valid(service))
+    }
+    None => {
+      let service = prefix.strip_suffix("-before")?;
+      (service, valid_service_or_task(service))
+    }
     _ => return None,
   };
-  valid(service)
-    .then_some((service, time.and_utc().timestamp_millis()))
+  ok.then_some((service, time.and_utc().timestamp_millis()))
 }
 
 fn dir_entries(
@@ -216,7 +220,7 @@ fn directory_entries(
   let backups = srv.join("wharf-backup");
   for info in dir_entries(&backups)? {
     let path = backups.join(&info.name);
-    if valid(&info.name)
+    if valid_service_or_task(&info.name)
       && info.name != CORE
       && !DirFd::open_absolute(&path)
         .map_err(|e| dirfd::dir_error(&path, e))?

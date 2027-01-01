@@ -2089,7 +2089,7 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
     })
     .await
     .unwrap_or_default();
-  rows
+  let mut out: Vec<Issue> = rows
     .into_iter()
     .map(|(n, s)| Issue {
       code: "task_failed".into(),
@@ -2103,7 +2103,9 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
       ack: None,
       alert: None,
     })
-    .collect()
+    .collect();
+  out.extend(data_backup::spike_issues(state).await);
+  out
 }
 
 /// 控制面启动时把上次没跑完的记录标成中断。
@@ -2298,8 +2300,30 @@ fn validate(
       image,
       deps,
       runtime,
+      backup,
       ..
-    } => validate_script(*runtime, code, deps, image.as_deref())?,
+    } => {
+      validate_script(*runtime, code, deps, image.as_deref())?;
+      if let Some(backup) = backup {
+        if !snap.world.servers.contains_key(&backup.to) {
+          return Err(crate::world::server_not_found(&backup.to));
+        }
+        if backup.to == spec.server {
+          return Err(
+            ApiError::invalid(
+              "备份目标服务器不能与任务执行服务器相同",
+            )
+            .with_hint("请先修改备份目标服务器或关闭备份"),
+          );
+        }
+        wharf_api_types::backup::validate_backup_excludes(
+          &backup.exclude,
+        )?;
+        if let Some(retention) = backup.retention {
+          wharf_api_types::backup::validate_retention(retention)?;
+        }
+      }
+    }
     TaskKind::Container { image, mounts, .. } => {
       if blank(image) {
         return Err(ApiError::invalid("镜像不能为空"));
@@ -2486,6 +2510,7 @@ pub struct TaskQuery {
 }
 
 pub(crate) mod artifacts;
+pub(crate) mod data_backup;
 pub(crate) mod data_files;
 pub(crate) mod data_move;
 #[path = "tasks/read.rs"]
@@ -2598,6 +2623,7 @@ pub async fn put(
     fields.entry("timeout_secs").or_insert_with(|| 30.into());
   }
   let keep_notify_after = body.get("notify_after").is_none();
+  let keep_backup = body.get("backup").is_none();
   let mut spec: TaskSpec =
     serde_json::from_value(body).map_err(|e| {
       if action {
@@ -2623,6 +2649,14 @@ pub async fn put(
   check_action_write(&auth, &spec, &snap.world)?;
   let previous =
     load_one_row(&s, &name).await?.map(|(_, spec, _)| spec);
+  if keep_backup
+    && let TaskKind::Script { backup, .. } = &mut spec.how
+  {
+    *backup = previous
+      .as_ref()
+      .and_then(data_backup::script_backup)
+      .cloned();
+  }
   if let Some(old) = &previous {
     need_change_perm(
       &auth,
@@ -2713,6 +2747,11 @@ pub async fn put(
     } else {None};
     if keep_notify_after {
       spec.notify_after = old.and_then(|s| s.notify_after);
+    }
+    if keep_backup
+      && let TaskKind::Script { backup, .. } = &mut spec.how
+    {
+      *backup = old.and_then(data_backup::script_backup).cloned();
     }
     if old_cli && old.is_some_and(|old| (old.limits.is_some() && spec.limits.is_none())
       || (old.inherit_server_limits && !spec.inherit_server_limits)
@@ -2817,6 +2856,7 @@ pub(crate) fn forget(
   })?;
   c.execute("DELETE FROM tasks WHERE name = ?1", [name])
     .map_err(sql_err)?;
+  data_backup::delete_http_secrets_in_tx(c, name)?;
   crate::db::set_setting(c, &task_notice_key(name), None)?;
   crate::db::set_setting(c, &task_output_hash_key(name), None)?;
   Ok(guard)
@@ -2899,6 +2939,9 @@ pub async fn remove(
     };
     tx.execute("DELETE FROM tasks WHERE name = ?1", params![name]).map_err(sql_err)?;
     tx.execute("DELETE FROM task_runs WHERE task = ?1", params![name]).map_err(sql_err)?;
+    if is_script {
+      data_backup::delete_http_secrets_in_tx(&tx, &name)?;
+    }
     if q.data && is_script {
       tx.execute(
         "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",

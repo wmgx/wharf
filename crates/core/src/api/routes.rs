@@ -1093,6 +1093,31 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::tasks::data_files::mv),
     )
     .route(
+      "/api/tasks/{name}/backups",
+      get(crate::tasks::data_backup::list)
+        .post(crate::tasks::data_backup::run_now),
+    )
+    .route(
+      "/api/tasks/{name}/backups/ls",
+      get(crate::tasks::data_backup::ls),
+    )
+    .route(
+      "/api/tasks/{name}/backups/extract",
+      get(crate::tasks::data_backup::extract),
+    )
+    .route(
+      "/api/tasks/{name}/backups/diff",
+      get(crate::tasks::data_backup::diff),
+    )
+    .route(
+      "/api/tasks/{name}/backups/keep",
+      post(crate::tasks::data_backup::keep),
+    )
+    .route(
+      "/api/tasks/{name}/backups/unlock",
+      post(crate::tasks::data_backup::unlock),
+    )
+    .route(
       "/api/tasks/{name}/runs/{run_id}/artifacts/download",
       get(crate::tasks::artifacts::download),
     )

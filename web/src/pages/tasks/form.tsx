@@ -184,6 +184,21 @@ export const TaskForm = forwardRef<
     s?.kind === "script" ? s.image ?? "" : "",
   );
   const [hook, setHook] = useState(s?.kind === "script" && s.hook != null);
+  const initialBackup = s?.kind === "script" ? s.backup ?? null : null;
+  const [backupEnabled, setBackupEnabled] = useState(Boolean(initialBackup));
+  const [backupTo, setBackupTo] = useState(initialBackup?.to ?? "");
+  const [backupExclude, setBackupExclude] = useState(
+    (initialBackup?.exclude ?? []).join("\n"),
+  );
+  const [backupDaily, setBackupDaily] = useState(
+    String(initialBackup?.retention?.daily ?? 7),
+  );
+  const [backupWeekly, setBackupWeekly] = useState(
+    String(initialBackup?.retention?.weekly ?? 4),
+  );
+  const [backupMonthly, setBackupMonthly] = useState(
+    String(initialBackup?.retention?.monthly ?? 6),
+  );
   const [grace, setGrace] = useState(
     String(s?.kind === "ping" ? s.grace_mins : 60),
   );
@@ -263,7 +278,36 @@ export const TaskForm = forwardRef<
         : undefined,
       artifacts_keep: artifactsKeep.trim() ? Number(artifactsKeep) : undefined,
     };
-    if (kind === "script")
+    if (kind === "script") {
+      const baseRetention =
+        s?.kind === "script" && s.backup?.retention
+          ? s.backup.retention
+          : { daily: 7, weekly: 4, monthly: 6 };
+      const nextRetention = {
+        daily: Number(backupDaily),
+        weekly: Number(backupWeekly),
+        monthly: Number(backupMonthly),
+      };
+      const retentionChanged =
+        nextRetention.daily !== baseRetention.daily ||
+        nextRetention.weekly !== baseRetention.weekly ||
+        nextRetention.monthly !== baseRetention.monthly;
+      const excludeList = backupExclude
+        .split("\n")
+        .map((r) => r.trim())
+        .filter(Boolean);
+      const backupSpec =
+        backupEnabled && backupTo
+          ? {
+              to: backupTo,
+              exclude: excludeList,
+              retention: retentionChanged
+                ? nextRetention
+                : s?.kind === "script"
+                  ? s.backup?.retention ?? undefined
+                  : undefined,
+            }
+          : null;
       return {
         ...base,
         kind,
@@ -274,7 +318,9 @@ export const TaskForm = forwardRef<
         image: runtimeEnv ? undefined : scriptImage.trim() || undefined,
         env: parseEnv(env),
         hook: hook ? (s?.kind === "script" ? s.hook ?? "" : "") : undefined,
+        backup: backupSpec,
       };
+    }
     if (kind === "exec")
       return {
         ...base,
@@ -323,6 +369,12 @@ export const TaskForm = forwardRef<
     scriptImage,
     env,
     hook,
+    backupEnabled,
+    backupTo,
+    backupExclude,
+    backupDaily,
+    backupWeekly,
+    backupMonthly,
     services,
     service,
     container,
@@ -414,6 +466,13 @@ export const TaskForm = forwardRef<
     setCode(s?.kind === "script" ? s.code : "");
     setScriptImage(s?.kind === "script" ? s.image ?? "" : "");
     setHook(s?.kind === "script" && s.hook != null);
+    const prevBackup = s?.kind === "script" ? s.backup ?? null : null;
+    setBackupEnabled(Boolean(prevBackup));
+    setBackupTo(prevBackup?.to ?? "");
+    setBackupExclude((prevBackup?.exclude ?? []).join("\n"));
+    setBackupDaily(String(prevBackup?.retention?.daily ?? 7));
+    setBackupWeekly(String(prevBackup?.retention?.weekly ?? 4));
+    setBackupMonthly(String(prevBackup?.retention?.monthly ?? 6));
     setGrace(String(s?.kind === "ping" ? s.grace_mins : 60));
     setCommand(
       s && (s.kind === "exec" || s.kind === "host")
@@ -450,11 +509,29 @@ export const TaskForm = forwardRef<
     task && s?.kind === "script" && kind === "script" && server && server !== s.server,
   );
 
+  const backupRetentionValid =
+    !backupEnabled ||
+    (/^\d+$/.test(backupDaily) &&
+      /^\d+$/.test(backupWeekly) &&
+      /^\d+$/.test(backupMonthly) &&
+      Number(backupDaily) <= 365 &&
+      Number(backupWeekly) <= 104 &&
+      Number(backupMonthly) <= 60 &&
+      Number(backupDaily) + Number(backupWeekly) + Number(backupMonthly) > 0);
+  const backupSameServer = Boolean(
+    kind === "script" && backupEnabled && backupTo && backupTo === server,
+  );
+  const backupValid =
+    kind !== "script" ||
+    !backupEnabled ||
+    (Boolean(backupTo) && !backupSameServer && backupRetentionValid);
+
   const ready =
     name &&
     (kind === "action" || server) &&
     !clash &&
     validSchedule &&
+    backupValid &&
     (kind === "action"
       ? actionInfo && Number(timeout) >= 1 && Number(timeout) <= 30
       : kind === "exec"
@@ -980,6 +1057,9 @@ export const TaskForm = forwardRef<
               label: basicTitle,
               dirty: dirtySections.includes(basicSection),
             },
+            ...(kind === "script"
+              ? [{ id: "tsk-sec-backup", label: "数据备份" }]
+              : []),
             {
               id: "tsk-sec-when",
               label: "何时运行",
@@ -1010,6 +1090,114 @@ export const TaskForm = forwardRef<
               )}
             </Panel>
           </section>
+
+          {kind === "script" && (
+            <section id="tsk-sec-backup" className={FORM_SECTION}>
+              <SectionTitle>数据备份</SectionTitle>
+              <Panel className="divide-y text-body">
+                <Line label="自动备份 /data 目录">
+                  <Switch
+                    checked={backupEnabled}
+                    onCheckedChange={(checked) => {
+                      setBackupEnabled(checked);
+                      if (checked && !backupTo) {
+                        const candidate = (status?.servers ?? []).find(
+                          (sv) => sv.joined && sv.name !== server,
+                        );
+                        if (candidate) setBackupTo(candidate.name);
+                      }
+                    }}
+                    aria-label="自动备份 /data 目录"
+                  />
+                </Line>
+                {backupEnabled && (
+                  <div className="p-5 grid gap-4">
+                    <Field
+                      label="备份目标服务器"
+                      note={
+                        backupSameServer ? (
+                          <span className="text-destructive">
+                            备份目标不能与任务执行服务器相同
+                          </span>
+                        ) : (
+                          "每天自动把 /data 增量备份到目标服务器"
+                        )
+                      }
+                    >
+                      <AppSelect
+                        ariaLabel="备份目标服务器"
+                        value={backupTo}
+                        placeholder="请选择备份服务器"
+                        className="w-full font-mono"
+                        onValueChange={setBackupTo}
+                        options={(status?.servers ?? [])
+                          .filter((sv) => sv.joined && sv.name !== server)
+                          .map((sv) => ({ value: sv.name, label: sv.name }))}
+                      />
+                    </Field>
+                    <fieldset className="space-y-1.5">
+                      <legend className="text-meta text-muted-foreground">
+                        保留策略
+                      </legend>
+                      <div className="flex flex-wrap gap-3">
+                        <label className="flex items-center gap-1">
+                          <Input
+                            className="w-16 px-1 text-center font-mono"
+                            inputMode="numeric"
+                            aria-label="保留天数"
+                            value={backupDaily}
+                            onChange={(e) =>
+                              setBackupDaily(e.target.value.replace(/\D/g, ""))
+                            }
+                          />
+                          天
+                        </label>
+                        <label className="flex items-center gap-1">
+                          <Input
+                            className="w-16 px-1 text-center font-mono"
+                            inputMode="numeric"
+                            aria-label="保留周数"
+                            value={backupWeekly}
+                            onChange={(e) =>
+                              setBackupWeekly(e.target.value.replace(/\D/g, ""))
+                            }
+                          />
+                          周
+                        </label>
+                        <label className="flex items-center gap-1">
+                          <Input
+                            className="w-16 px-1 text-center font-mono"
+                            inputMode="numeric"
+                            aria-label="保留月数"
+                            value={backupMonthly}
+                            onChange={(e) =>
+                              setBackupMonthly(e.target.value.replace(/\D/g, ""))
+                            }
+                          />
+                          月
+                        </label>
+                      </div>
+                      {!backupRetentionValid && (
+                        <span className="text-meta text-destructive">
+                          上限为 365 天、104 周、60 月，不能全为 0
+                        </span>
+                      )}
+                    </fieldset>
+                    <Field label="不备份的路径（每行一条）" htmlFor="task-backup-exclude">
+                      <Textarea
+                        id="task-backup-exclude"
+                        rows={2}
+                        placeholder="cache/"
+                        className="font-mono text-body"
+                        value={backupExclude}
+                        onChange={(e) => setBackupExclude(e.target.value)}
+                      />
+                    </Field>
+                  </div>
+                )}
+              </Panel>
+            </section>
+          )}
 
           <section id="tsk-sec-when" className={FORM_SECTION}>
             <SectionTitle>何时运行</SectionTitle>

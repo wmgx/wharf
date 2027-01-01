@@ -321,6 +321,9 @@ pub(super) fn active_resource(
       known_service(snap, service)
         || registered(BackupMoveRetired)
         || inv.moving_backups.contains(service)
+        || service
+          .strip_prefix(wharf_api_types::agent::TASK_DATA_PREFIX)
+          .is_some_and(|task| inv.tasks.contains_key(task))
     }
     OrphanContainer if item.ephemeral => false,
     OrphanContainer | OrphanVolume | OrphanNetwork | OrphanImage => {

@@ -2258,6 +2258,9 @@ pub enum TaskKind {
     env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hook: Option<String>,
+    /// 脚本任务 `/data` 持久目录的定时备份策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<crate::spec::BackupSpec>,
   },
   /// 宿主机命令，要服务器开了"命令执行"。
   Host { command: String },

@@ -21,6 +21,8 @@ use crate::{
   commands::out,
 };
 
+#[path = "task_backup.rs"]
+mod backup;
 #[path = "task_set.rs"]
 mod edit;
 #[path = "task_runtime.rs"]
@@ -97,6 +99,11 @@ pub enum TaskCmd {
     /// `/data` 下的相对路径。
     path: String,
   },
+  /// 管理脚本任务 `/data` 的定时备份、快照浏览、提取、对比与留底。
+  #[command(subcommand)]
+  Backup(backup::TaskBackupCmd),
+  /// 从备份快照恢复脚本任务 `/data`（走计划与确认，默认先给当前数据留快照）。
+  Restore(backup::TaskRestoreArgs),
   /// 最近的运行记录，最新一条带完整输出。
   Logs {
     name: String,
@@ -341,6 +348,8 @@ pub async fn task(
       )
       .await
     }
+    TaskCmd::Backup(cmd) => backup::run_backup(c, cmd, j).await,
+    TaskCmd::Restore(args) => backup::run_restore(c, args, j).await,
     TaskCmd::Run { name, env, no_wait } => {
       run(c, &name, &env, no_wait, j).await
     }
@@ -443,6 +452,7 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
       runtime,
       runtime_env,
       code,
+      backup,
       ..
     } = &t.spec.how
     {
@@ -452,6 +462,13 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
           .as_deref()
           .unwrap_or_else(|| runtime_name(*runtime))
       );
+      if let Some(backup) = backup {
+        println!("自动备份：备份到 {}", backup.to);
+        crate::print::backup_policy(
+          backup.retention.unwrap_or_default(),
+          &backup.exclude,
+        );
+      }
       if let Some(url) = &t.hook_url {
         println!("触发地址：{url}");
       }
@@ -573,26 +590,27 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
       std::fs::read_to_string(file)
         .map_err(|_| ApiError::invalid("读取脚本失败"))?
     };
-    let old = if a.no_hook || a.hook {
-      None
-    } else {
-      match c
-        .get::<TaskView>(&format!("/api/tasks/{}", seg(&a.name)))
-        .await
-      {
-        Ok(task) => match task.spec.how {
-          TaskKind::Script { hook, .. } => {
+    let (old_hook, old_backup) = match c
+      .get::<TaskView>(&format!("/api/tasks/{}", seg(&a.name)))
+      .await
+    {
+      Ok(task) => match task.spec.how {
+        TaskKind::Script { hook, backup, .. } => (
+          if a.no_hook || a.hook {
+            None
+          } else {
             hook.map(|_| String::new())
-          }
-          _ => None,
-        },
-        Err(CliError::Api(error))
-          if error.code == wharf_api_types::ErrorCode::NotFound =>
-        {
-          None
-        }
-        Err(error) => return Err(error),
+          },
+          backup,
+        ),
+        _ => (None, None),
+      },
+      Err(CliError::Api(error))
+        if error.code == wharf_api_types::ErrorCode::NotFound =>
+      {
+        (None, None)
       }
+      Err(error) => return Err(error),
     };
     let env = a
       .env
@@ -619,7 +637,12 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
           .unwrap_or_default(),
         image: a.script_image,
         env,
-        hook: if a.hook { Some(String::new()) } else { old },
+        hook: if a.hook {
+          Some(String::new())
+        } else {
+          old_hook
+        },
+        backup: old_backup,
       },
       need_server(a.server)?,
     )

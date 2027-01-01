@@ -25,6 +25,7 @@ const LIVE_NOTE: &str = "只读对比快照与当前目录（基于类型、大�
 fn live_index(
   root: &Path,
   service: &str,
+  target: ResticTarget,
   ctx: &Ctx,
 ) -> Result<(Index, bool), ApiError> {
   fn scan(
@@ -99,13 +100,23 @@ fn live_index(
       Ok(true)
     })
   }
-  let dir = match DirFd::open_service_root(Path::new("/srv"), service)
-  {
-    Ok(dir) => dir,
-    Err(e) if e.code == ErrorCode::NotFound => {
-      return Ok((Index::new(), false));
+  let dir = if target.is_task_data() {
+    match crate::files::open_task_data_root(
+      Path::new("/srv"),
+      service,
+      false,
+    )? {
+      Some(dir) => dir,
+      None => return Ok((Index::new(), false)),
     }
-    Err(e) => return Err(e),
+  } else {
+    match DirFd::open_service_root(Path::new("/srv"), service) {
+      Ok(dir) => dir,
+      Err(e) if e.code == ErrorCode::NotFound => {
+        return Ok((Index::new(), false));
+      }
+      Err(e) => return Err(e),
+    }
   };
   let mut nodes = Index::new();
   let truncated = match scan(&dir, "", &mut nodes, ctx) {
@@ -313,19 +324,21 @@ pub(super) async fn live(
   limit: u32,
   ctx: &Ctx,
 ) -> Result<BackupDiffView, ApiError> {
+  let id = j.resolve_snapshot_id(id, ctx).await?;
   let path = root
     .to_str()
     .ok_or_else(|| ApiError::invalid("快照路径无效"))?;
   let (snapshot, nodes, cap_snap) =
-    browse::index(j, root, id, &[path], true, ctx).await?;
+    browse::index(j, root, &id, &[path], true, ctx).await?;
   if nodes.is_empty() {
     return Err(ApiError::not_found("快照中没有业务目录"));
   }
   let live_root = root.to_owned();
   let service = j.service.to_owned();
+  let target = j.target;
   let scan_ctx = ctx.clone();
   let (current, cap_live) = tokio::task::spawn_blocking(move || {
-    live_index(&live_root, &service, &scan_ctx)
+    live_index(&live_root, &service, target, &scan_ctx)
   })
   .await
   .map_err(|_| ApiError::internal("扫描当前目录失败"))??;
@@ -372,16 +385,16 @@ pub(super) async fn snapshots(
   limit: u32,
   ctx: &Ctx,
 ) -> Result<BackupDiffView, ApiError> {
-  check_snapshot(base)?;
-  check_snapshot(target)?;
+  let base = j.resolve_snapshot_id(base, ctx).await?;
+  let target = j.resolve_snapshot_id(target, ctx).await?;
   let root = root
     .to_str()
     .ok_or_else(|| ApiError::invalid("快照路径无效"))?;
   let (base, old, cap_old) =
-    browse::index(j, Path::new(root), base, &[root], true, ctx)
+    browse::index(j, Path::new(root), &base, &[root], true, ctx)
       .await?;
   let (target, new, cap_new) =
-    browse::index(j, Path::new(root), target, &[root], true, ctx)
+    browse::index(j, Path::new(root), &target, &[root], true, ctx)
       .await?;
   if old.is_empty() || new.is_empty() {
     return Err(ApiError::not_found("快照中没有业务目录"));
@@ -475,6 +488,8 @@ esac
     let j = Job {
       docker: &docker,
       service: "app",
+      repo_name: "app",
+      target: ResticTarget::Service,
       repo: String::new(),
       password: "",
       http_auth: None,

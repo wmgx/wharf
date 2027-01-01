@@ -667,6 +667,16 @@ pub(crate) async fn execute(
         &old,
         spec_override,
       )?;
+      if super::data_backup::script_backup(&next)
+        .is_some_and(|b| b.to == to_srv)
+      {
+        return Err(
+          ApiError::invalid(
+            "备份目标服务器不能与任务执行服务器相同",
+          )
+          .with_hint("请先修改备份目标服务器或关闭备份"),
+        );
+      }
       crate::task_runtimes::validate_task(&tx, &next.how)?;
       crate::secret_policy::validate_task_restrictions(
         &task_name,

@@ -429,6 +429,8 @@ async fn require_retry_access(
         }
       }
       Step::CoreBackup { .. }
+      | Step::TaskBackup { .. }
+      | Step::TaskRestore { .. }
       | Step::CleanupData { .. }
       | Step::CleanupArchive { .. }
       | Step::TaskMove { .. } => {

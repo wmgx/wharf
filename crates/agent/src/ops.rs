@@ -1145,18 +1145,21 @@ impl Ops {
     ctx: &Ctx,
   ) -> Result<Value, ApiError> {
     use wharf_api_types::agent::{ResticAction, ResticRepo};
-    wharf_api_types::validate_name("service", &job.service)?;
+    let kind = if job.target.is_task_data() {
+      "任务"
+    } else {
+      "service"
+    };
+    wharf_api_types::validate_name(kind, &job.service)?;
+    let repo_key = job.repo_name();
     match &job.action {
       ResticAction::ExtractRead { token, offset, len } => {
-        return to_value(self.extracts.read(
-          &job.service,
-          token,
-          *offset,
-          *len,
-        )?);
+        return to_value(
+          self.extracts.read(&repo_key, token, *offset, *len)?,
+        );
       }
       ResticAction::ExtractClose { token } => {
-        self.extracts.close(&job.service, token);
+        self.extracts.close(&repo_key, token);
         return Ok(Value::Null);
       }
       _ => {}
@@ -1165,12 +1168,17 @@ impl Ops {
       ResticRepo::Local | ResticRepo::LocalCore => "local",
       ResticRepo::Rest { .. } => "rest",
     };
-    let lock = self.restic_lock(format!("{scope}:{}", job.service));
+    let lock = self.restic_lock(format!("{scope}:{repo_key}"));
     let busy = || {
       ApiError::new(
         ErrorCode::Busy,
         format!(
-          "服务 {} 的备份仓库正在使用，请稍后再试",
+          "{}{} 的备份仓库正在使用，请稍后再试",
+          if job.target.is_task_data() {
+            "任务 "
+          } else {
+            "服务 "
+          },
           job.service
         ),
       )
@@ -1199,7 +1207,7 @@ impl Ops {
         ResticAction::Backup { .. } | ResticAction::Restore { .. }
       ) && job.core_marker.is_none()
       {
-        Some(self.lock_data(&job.service, ctx).await?)
+        Some(self.lock_data(&repo_key, ctx).await?)
       } else {
         None
       };

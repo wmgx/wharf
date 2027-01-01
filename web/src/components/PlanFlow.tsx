@@ -29,7 +29,7 @@ import {
 import { PLAN_ACTION_META, PLAN_LAYER_LABELS, formatPlanAddress } from "@/lib/planDisplay";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, ProtectionPlan, Run, ServiceAction, StepStatus, TaskMovePlan, UndoStatusView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, ProtectionPlan, Run, ServiceAction, StepStatus, TaskMovePlan, TaskRestorePlan, UndoStatusView } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
 
@@ -92,6 +92,7 @@ export function PlanFlow({
   cloud,
   serviceAction,
   taskMove,
+  taskRestore,
   runId,
   allowArmed = true,
   onStarted,
@@ -108,6 +109,7 @@ export function PlanFlow({
   cloud?: CloudPlanAction;
   serviceAction?: ServiceAction;
   taskMove?: TaskMovePlan;
+  taskRestore?: TaskRestorePlan;
   runId?: string;
   /** 仅明确支持超时自动回滚的可逆操作或保护计划才允许带保险执行 */
   allowArmed?: boolean;
@@ -148,6 +150,7 @@ export function PlanFlow({
     (note?: string): PlanReqBody => {
       if (forceRemove) return { force_remove: forceRemove, note };
       if (taskMove) return note ? { ...taskMove, note } : taskMove;
+      if (taskRestore) return note ? { ...taskRestore, note } : taskRestore;
       const base: PlanReqBody = cloud
         ? { cloud }
         : protection
@@ -157,7 +160,7 @@ export function PlanFlow({
             : { changes: changes ?? [] };
       return note ? { ...base, note } : base;
     },
-    [changes, cloud, forceRemove, protection, serviceAction, taskMove],
+    [changes, cloud, forceRemove, protection, serviceAction, taskMove, taskRestore],
   );
 
   const applyRunSnapshot = useCallback((next: Run) => {

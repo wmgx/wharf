@@ -1,5 +1,5 @@
 import { ApiError } from "@/api";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, TaskMovePlan, UndoStatusView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, TaskMovePlan, TaskRestorePlan, UndoStatusView } from "@/types";
 
 /** 续跑会换执行编号，配置和反向变更仍归属原计划。 */
 export function undoBlocked(undo: UndoStatusView): string | null {
@@ -26,7 +26,8 @@ export type PlanReqBody =
       partial?: unknown;
       service_action?: ServiceAction;
     }
-  | TaskMovePlan;
+  | TaskMovePlan
+  | TaskRestorePlan;
 
 export interface ApplyReqBody {
   plan_id: string;

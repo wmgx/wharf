@@ -5228,6 +5228,10 @@ export type TaskKind = {
   kind: "container";
   mounts?: string[];
 } | {
+  /**
+   * 脚本任务 `/data` 持久目录的定时备份策略。
+   */
+  backup?: BackupSpec | null;
   code: string;
   deps?: string;
   env?: Record<string, string>;
@@ -5258,6 +5262,14 @@ export interface TaskMovePlan {
   spec?: TaskSpec | null;
   task: string;
   to: string;
+}
+
+export interface TaskRestorePlan {
+  from?: string | null;
+  note?: string | null;
+  pre_snapshot: boolean;
+  snapshot: string;
+  task: string;
 }
 
 export interface TaskRunView {
@@ -5304,6 +5316,10 @@ export type TaskSpec = ({
   kind: "container";
   mounts?: string[];
 } | {
+  /**
+   * 脚本任务 `/data` 持久目录的定时备份策略。
+   */
+  backup?: BackupSpec | null;
   code: string;
   deps?: string;
   env?: Record<string, string>;

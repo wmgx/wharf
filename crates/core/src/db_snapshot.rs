@@ -84,6 +84,7 @@ pub fn plan_trigger_reason(
         Step::VolumeSync { .. }
           | Step::AdoptData { .. }
           | Step::TaskMove { .. }
+          | Step::TaskRestore { .. }
           | Step::ServiceDown {
             purge_data: true,
             ..

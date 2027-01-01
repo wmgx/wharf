@@ -235,6 +235,16 @@ impl BaselineScope {
         self.add("server", from);
         self.add("server", to);
       }
+      Step::TaskRestore {
+        task,
+        server,
+        target,
+        ..
+      } => {
+        self.add("task", task);
+        self.add("server", server);
+        self.add("server", target);
+      }
       Step::ServiceLimitsUpdate { server, job, .. } => {
         self.add("server", server);
         self.add("service", &job.project);
@@ -332,6 +342,7 @@ impl BaselineScope {
       | Step::Backup { .. }
       | Step::BackupMove { .. }
       | Step::Restore { .. }
+      | Step::TaskBackup { .. }
       | Step::Rebuild { .. }
       | Step::CleanupData { .. }
       | Step::CleanupArchive { .. }

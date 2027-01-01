@@ -261,6 +261,9 @@ fn step_servers(step: &Step, world: &World) -> Vec<String> {
     | Step::TaskMove { from, to, .. } => {
       vec![from.clone(), to.clone()]
     }
+    Step::TaskRestore { server, target, .. } => {
+      vec![server.clone(), target.clone()]
+    }
     Step::ServiceUp { service, .. }
     | Step::Rebuild { service, .. }
     | Step::ServiceStop { service }
@@ -340,7 +343,12 @@ pub(crate) fn plan_supports_armed(
 ) -> bool {
   if has_force_remove
     || steps.iter().any(|entry| {
-      matches!(entry.step, Step::Cloud { .. } | Step::TaskMove { .. })
+      matches!(
+        entry.step,
+        Step::Cloud { .. }
+          | Step::TaskMove { .. }
+          | Step::TaskRestore { .. }
+      )
     })
   {
     return false;

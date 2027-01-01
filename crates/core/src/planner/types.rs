@@ -395,6 +395,26 @@ pub enum Step {
     #[serde(default)]
     expected_created_at: i64,
   },
+  /// 脚本任务 `/data` 定时或手动备份。
+  TaskBackup {
+    task: String,
+    #[serde(default)]
+    options: wharf_api_types::backup::BackupRunRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scheduled: bool,
+  },
+  /// 脚本任务 `/data` 从快照安全恢复（走 plan/apply）。
+  TaskRestore {
+    task: String,
+    server: String,
+    target: String,
+    snapshot: String,
+    #[serde(default)]
+    pre_snapshot: bool,
+    expected_version: u64,
+    #[serde(default)]
+    expected_created_at: i64,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,6 +482,8 @@ impl Step {
       Self::Backup { .. }
       | Self::BackupMove { .. }
       | Self::Restore { .. }
+      | Self::TaskBackup { .. }
+      | Self::TaskRestore { .. }
       | Self::Rebuild { .. }
       | Self::AgentUpgrade { .. }
       | Self::AgentUpgrades { .. }

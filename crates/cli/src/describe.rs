@@ -223,6 +223,18 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           });
         }
       }
+      "task restore" => {
+        entry["flag_variants"] = json!({
+          "--dry-run": {
+            "effect": "plan",
+            "returns": "plan",
+            "when": "只预览恢复计划，不执行"
+          },
+          "--skip-snapshot": {
+            "perms": ["plan", "apply", "exec", "confirm", "admin"]
+          }
+        });
+      }
       "core move" => {
         entry["flag_variants"] = json!({
           "--apply": {"returns":"core_move_status"},
@@ -669,8 +681,24 @@ fn effect(
       | "task files tail"
       | "task files grep"
       | "task download"
+      | "task backup list"
+      | "task backup ls"
+      | "task backup extract"
+      | "task backup diff"
   ) {
     return ("read", &["read"]);
+  }
+  if matches!(command, "task backup enable" | "task backup disable") {
+    return ("direct", &["apply", "exec"]);
+  }
+  if matches!(
+    command,
+    "task backup run" | "task backup keep" | "task backup unlock"
+  ) {
+    return ("direct", &["apply"]);
+  }
+  if command == "task restore" {
+    return ("direct", &["plan", "apply", "exec", "confirm"]);
   }
   if command == "gateway rotate-link" {
     return ("direct", &["apply"]);
@@ -928,8 +956,19 @@ fn returns(command: &str) -> Option<&'static str> {
     "events" => "events",
     "events webhook list" | "events webhook set" => "event_webhook",
     "task ls" | "task show" => "task",
-    "task add" | "task set" => "task_put",
+    "task add"
+    | "task set"
+    | "task backup enable"
+    | "task backup disable" => "task_put",
     "task run" | "task logs" => "task_run",
+    "task backup list" => "backup",
+    "task backup ls" => "backup_ls",
+    "task backup extract" => "backup_extract",
+    "task backup diff" => "backup_diff",
+    "task backup keep" => "backup_keep",
+    "task backup unlock" => "backup_unlock",
+    "task backup run" => "run",
+    "task restore" => "plan_run",
     "backup move" => "run",
     "exec" => "host_exec",
     "service exec" => "service_exec",
@@ -1062,7 +1101,11 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           | ["events", "webhook", ..]
           | ["recipe", ..]
           | ["egress", "log"]
-          | ["task", "files" | "download" | "upload", ..]
+          | [
+            "task",
+            "files" | "download" | "upload" | "backup" | "restore",
+            ..
+          ]
       ) && me["services"]
         .as_array()
         .is_some_and(|scope| !scope.is_empty())

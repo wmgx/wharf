@@ -331,6 +331,7 @@ pub(crate) fn job(
       }),
     core_marker: None,
     bwlimit_kbps: None,
+    target: wharf_api_types::agent::ResticTarget::Service,
   })
 }
 
@@ -425,6 +426,16 @@ async fn target_htpasswd(
   target: &str,
   extra_service: Option<&str>,
 ) -> Result<String, ApiError> {
+  target_htpasswd_for(state, snap, target, extra_service, None).await
+}
+
+async fn target_htpasswd_for(
+  state: &AppState,
+  snap: &Snap,
+  target: &str,
+  extra_service: Option<&str>,
+  extra_task: Option<&str>,
+) -> Result<String, ApiError> {
   let mut htpasswd = String::new();
   for (service, row) in &snap.world.services {
     if extra_service == Some(service.as_str())
@@ -438,6 +449,23 @@ async fn target_htpasswd(
       htpasswd.push_str(&format!("{service}:{hash}\n"));
     }
   }
+  let mut task_names: BTreeSet<String> = state
+    .db
+    .call(crate::tasks::data_backup::load_script_backup_tasks_in)
+    .await?
+    .into_iter()
+    .filter(|(_, _, backup)| backup.to == target)
+    .map(|(name, _, _)| name)
+    .collect();
+  if let Some(task) = extra_task {
+    task_names.insert(task.to_string());
+  }
+  for task in task_names {
+    let (_, hash) =
+      crate::tasks::data_backup::task_http_pair(state, &task).await?;
+    let user = crate::tasks::data_backup::repo_name(&task);
+    htpasswd.push_str(&format!("{user}:{hash}\n"));
+  }
   Ok(htpasswd)
 }
 
@@ -449,9 +477,36 @@ pub(crate) async fn ensure_server(
   progress: &ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  ensure_server_for(
+    state,
+    snap,
+    w,
+    extra_service,
+    None,
+    progress,
+    cancel,
+  )
+  .await
+}
+
+pub(crate) async fn ensure_server_for(
+  state: &AppState,
+  snap: &Snap,
+  w: &Where,
+  extra_service: Option<&str>,
+  extra_task: Option<&str>,
+  progress: &ProgressFn,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
   require_isolation(state, &w.target)?;
-  let htpasswd =
-    target_htpasswd(state, snap, &w.target, extra_service).await?;
+  let htpasswd = target_htpasswd_for(
+    state,
+    snap,
+    &w.target,
+    extra_service,
+    extra_task,
+  )
+  .await?;
   let compose =
     render::backup_server_compose(&w.target_ip, &htpasswd);
   deploy_server(
@@ -1395,7 +1450,7 @@ pub(crate) async fn repository_secrets(
     .await
 }
 
-fn restic_call_timeout(action: &ResticAction) -> Duration {
+pub(crate) fn restic_call_timeout(action: &ResticAction) -> Duration {
   use wharf_api_types::backup::{
     RESTIC_DUMP_TIMEOUT, RESTIC_INDEX_TIMEOUT,
   };
@@ -1529,6 +1584,16 @@ async fn repositories(
       repos.insert((backup.to.clone(), service.clone()));
     }
   }
+  for (task, _, backup) in state
+    .db
+    .call(crate::tasks::data_backup::load_script_backup_tasks_in)
+    .await?
+  {
+    repos.insert((
+      backup.to,
+      crate::tasks::data_backup::repo_name(&task),
+    ));
+  }
   Ok(repos)
 }
 
@@ -1616,6 +1681,38 @@ pub async fn check_all(
         "校验备份仓库",
       )?;
       guard.reserve_backup_target(target.clone())?;
+      if let Some(task) =
+        crate::tasks::data_backup::task_name_from_repo(&service)
+      {
+        if let Some(key) =
+          crate::tasks::data_backup::task_key_secret(&s, task).await?
+        {
+          return Ok(
+            if crate::tasks::data_backup::local_call::<bool>(
+              &s,
+              &snap,
+              (&target, task),
+              &key,
+              ResticAction::Check,
+              &cancel,
+            )
+            .await?
+            {
+              MigrationStatus::Verified
+            } else {
+              MigrationStatus::NoRepo
+            },
+          );
+        }
+        crate::tasks::data_backup::require_empty_repo(
+          &s,
+          &snap,
+          (&target, task),
+          &cancel,
+        )
+        .await?;
+        return Ok(MigrationStatus::NoRepo);
+      }
       let (key, legacy) = repository_secrets(&s, &service).await?;
       let repo = (target.as_str(), service.as_str());
       if let Some(key) = &key {
@@ -1703,6 +1800,38 @@ pub async fn migrate_all(
   let mut results = Vec::new();
   for (target, service) in repositories(&s, &snap).await? {
     let outcome = async {
+      if let Some(task) =
+        crate::tasks::data_backup::task_name_from_repo(&service)
+      {
+        s.hub.require_task_data_backup(&target)?;
+        if let Some(key) =
+          crate::tasks::data_backup::task_key_secret(&s, task).await?
+        {
+          let keys: Vec<ResticKeyInfo> =
+            crate::tasks::data_backup::local_call(
+              &s,
+              &snap,
+              (&target, task),
+              &key,
+              ResticAction::ListKeys,
+              &cancel,
+            )
+            .await?;
+          return Ok(if keys.is_empty() {
+            MigrationStatus::NoRepo
+          } else {
+            MigrationStatus::AlreadyOk
+          });
+        }
+        crate::tasks::data_backup::require_empty_repo(
+          &s,
+          &snap,
+          (&target, task),
+          &cancel,
+        )
+        .await?;
+        return Ok(MigrationStatus::NoRepo);
+      }
       require_isolation(&s, &target)?;
       let creds = ensure_service_creds(&s, &service).await?;
       ensure_repo_has_service_key(
@@ -1773,6 +1902,11 @@ pub async fn cleanup_legacy(
     crate::core_backup::require_recovery_ready(&s).await?;
     let snap = snapshot::load(&s.db).await?;
     for (target, service) in repositories(&s, &snap).await? {
+      if crate::tasks::data_backup::task_name_from_repo(&service)
+        .is_some()
+      {
+        continue;
+      }
       require_isolation(&s, &target)?;
       let repo = (target.as_str(), service.as_str());
       let key = repository_secrets(&s, &service).await?.0;

@@ -37,6 +37,7 @@ pub(super) enum PlanInput {
   ForceRemove(crate::force_remove::Request),
   Protected(wharf_api_types::protection::ProtectionPlan),
   TaskMove(wharf_api_types::plan::TaskMovePlan),
+  TaskRestore(wharf_api_types::plan::TaskRestorePlan),
   Standard(Box<PlanRequest>),
 }
 
@@ -116,6 +117,26 @@ pub(super) async fn make_plan(
       planner::save(&s, &planned).await?;
       audit.set_detail(format!(
         "plan={} 迁移定时任务 {task_name}",
+        planned.plan.plan_id,
+      ));
+      if query.brief() {
+        planner::compact_plan(&mut planned.plan);
+      }
+      return Ok(Json(planned.plan));
+    }
+    PlanInput::TaskRestore(req) => {
+      if query.preview_secrets.is_some() {
+        return Err(
+          ApiError::invalid("任务数据恢复不支持密钥预览").into(),
+        );
+      }
+      let task_name = req.task.clone();
+      let mut planned =
+        crate::tasks::data_backup::plan_restore(&s, &auth, req)
+          .await?;
+      planner::save(&s, &planned).await?;
+      audit.set_detail(format!(
+        "plan={} 恢复定时任务 {task_name}",
         planned.plan.plan_id,
       ));
       if query.brief() {

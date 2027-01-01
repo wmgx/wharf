@@ -8,11 +8,11 @@ import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
 import { StickyHead } from "@/components/StickyHead";
 import { Tag } from "@/components/StatusBits";
-import { VolumeFiles } from "@/components/VolumeFiles";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
 import type { TaskView } from "@/types";
+import { TaskDataTab } from "./data";
 import { KIND, runStatusDisplay } from "./model";
 import { TaskForm, type TaskFormHandle } from "./form";
 import { Overview } from "./overview";
@@ -154,13 +154,7 @@ export function TaskDetail() {
         </TabsContent>
         {isScript && (
           <TabsContent value="data" className="mt-0">
-            <VolumeFiles
-              key={task.name}
-              apiBase={`/api/tasks/${encodeURIComponent(task.name)}/files`}
-              rootLabel="/data"
-              deleteWarning="删除任务 /data 目录内的文件或目录后无法撤销。"
-              uploadLimitError="文件超过 100 MiB，请直接通过宿主机目录操作"
-            />
+            <TaskDataTab task={task} onSettings={() => setTab("settings")} />
           </TabsContent>
         )}
         <TabsContent value="runs" className="mt-0">

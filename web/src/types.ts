@@ -3,6 +3,7 @@
 import type * as Gen from "./types.gen";
 export type {
   AclView,
+  BackupSpec,
   CloudAddress,
   CloudInstance,
   CloudInventory,
@@ -1321,7 +1322,7 @@ export type TaskKind =
       env?: Record<string, string>;
       mounts?: string[];
     }
-  | { kind: "script"; runtime: ScriptRuntime; runtime_env?: string; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string }
+  | { kind: "script"; runtime: ScriptRuntime; runtime_env?: string; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string; backup?: Gen.BackupSpec | null }
   | { kind: "host"; command: string }
   | { kind: "ping"; token?: string; grace_mins: number };
 
@@ -1351,6 +1352,14 @@ export interface TaskMovePlan {
   migrate_data: boolean;
   bwlimit?: string | null;
   spec?: TaskSpec | null;
+  note?: string | null;
+}
+
+export interface TaskRestorePlan {
+  task: string;
+  snapshot: string;
+  from?: string | null;
+  pre_snapshot: boolean;
   note?: string | null;
 }
 
