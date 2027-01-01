@@ -504,6 +504,8 @@ export interface Plan {
   suggest?: string[];
   can_arm?: boolean;
   require_armed?: boolean;
+  preflight?: Gen.PreflightFinding[];
+  preflight_timed_out?: boolean;
 }
 
 export interface PlanDetail extends Plan, Pick<Gen.Plan, "status" | "service_action"> {

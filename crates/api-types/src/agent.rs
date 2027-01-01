@@ -286,6 +286,9 @@ pub enum AgentMsg {
     forward_target_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     egress_v2: bool,
+    /// 支持计划空跑只读校验（端口监听、磁盘余量、挂载目录、Compose 语法，不拉镜像、不建容器、不写宿主机）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plan_preflight_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -987,6 +990,8 @@ pub enum AgentOp {
   },
   /// 启动共享目标容器网络命名空间的只读临时排障容器，结果是 [ServiceDebugResult]。
   ServiceDebug(ServiceDebugJob),
+  /// 计划空跑只读校验（端口监听、磁盘余量、挂载目录、Compose 语法），不拉镜像、不建容器、不写宿主机。结果是 [PlanPreflightResult]。
+  PlanPreflight(PlanPreflightJob),
 }
 
 #[derive(
@@ -1710,6 +1715,7 @@ mod compat_tests {
         safe_upgrade: false,
         upgrade_pull_v2: false,
         egress_v2: false,
+        plan_preflight_v1: false,
         ..
       }
     ));

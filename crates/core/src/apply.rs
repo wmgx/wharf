@@ -719,6 +719,9 @@ pub(crate) async fn start_with_actor(
       .suggest("wharf plan"),
     );
   }
+  if plan.has_preflight_blockers() {
+    return Err(crate::plan_preflight::block_apply_error(plan));
+  }
   crate::dependent_confirm::check_apply(
     state.as_ref(),
     plan,
@@ -7085,6 +7088,8 @@ mod tests {
       notes: vec![],
       can_arm: false,
       require_armed: false,
+      preflight: vec![],
+      preflight_timed_out: false,
     };
     assert_eq!(
       crate::host_access::require_plan_host(

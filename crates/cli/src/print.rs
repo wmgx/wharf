@@ -329,6 +329,34 @@ pub fn plan_with(p: &Plan, next_step: bool) {
       }
     }
   }
+  if !p.preflight.is_empty() || p.preflight_timed_out {
+    let suffix = if p.preflight_timed_out {
+      "（总超时，返回已完成部分）"
+    } else {
+      ""
+    };
+    println!("空跑校验{suffix}：");
+    for item in &p.preflight {
+      let loc = item
+        .server
+        .as_deref()
+        .map(|s| format!(" @{s}"))
+        .unwrap_or_default();
+      println!(
+        "  [{}][{}] {}{loc}  {}",
+        item.level.label(),
+        item.check.label(),
+        item.address,
+        item.message,
+      );
+      if let Some(hint) = &item.hint {
+        println!("      提示：{hint}");
+      }
+    }
+    if p.has_preflight_blockers() {
+      println!("存在确定会失败的校验项，已阻止执行。");
+    }
+  }
   for w in &p.warnings {
     println!("提醒：{w}");
   }

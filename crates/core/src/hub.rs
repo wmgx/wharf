@@ -154,6 +154,7 @@ struct Conn {
   alpine_secdb_v1: bool,
   forward_target_v1: bool,
   egress_v2: bool,
+  plan_preflight_v1: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
 }
@@ -922,6 +923,14 @@ impl Hub {
   pub fn supports_backfill(&self, server: &str) -> bool {
     lock(&self.conns).get(server).is_some_and(|c| {
       !c.closed.is_cancelled() && !c.upgrade_only && c.backfill
+    })
+  }
+
+  pub fn supports_plan_preflight(&self, server: &str) -> bool {
+    lock(&self.conns).get(server).is_some_and(|c| {
+      !c.closed.is_cancelled()
+        && !c.upgrade_only
+        && c.plan_preflight_v1
     })
   }
 
@@ -2219,6 +2228,19 @@ impl Hub {
         .suggest(format!("wharf server upgrade {server}")),
       );
     }
+    if matches!(&op, AgentOp::PlanPreflight(_))
+      && (conn.upgrade_only || !conn.plan_preflight_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持计划空跑校验"
+          ),
+        )
+        .suggest(format!("wharf server upgrade {server}")),
+      );
+    }
     if matches!(&op, AgentOp::Forward(_)) && !conn.forward {
       return Err(
         ApiError::new(
@@ -2586,6 +2608,7 @@ async fn handle_socket(
     alpine_secdb_v1,
     forward_target_v1,
     egress_v2,
+    plan_preflight_v1,
   } = hello
   else {
     anyhow::bail!("agent 没有先发 hello");
@@ -2812,6 +2835,7 @@ async fn handle_socket(
     alpine_secdb_v1,
     forward_target_v1,
     egress_v2,
+    plan_preflight_v1,
     upgrade_only,
   };
   let write = state.core_move.background_write("登记 agent 公钥");

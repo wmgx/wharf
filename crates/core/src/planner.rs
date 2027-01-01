@@ -107,6 +107,8 @@ pub(crate) async fn make_plan_for_service(
     true,
     Some(BTreeSet::from([service.to_string()])),
     false,
+    true,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
@@ -114,12 +116,16 @@ pub(crate) async fn make_plan_for_service(
 pub(crate) async fn pending_plan(
   state: &AppState,
 ) -> Result<Planned, ApiError> {
-  make_plan_inner(
+  make_plan_scoped(
     state,
     PlanRequest::default(),
     snapshot::load(&state.db).await?,
     false,
     true,
+    None,
+    false,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
@@ -209,10 +215,33 @@ pub(crate) async fn make_plan_inner(
     admin,
     None,
     false,
+    true,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await?;
   planned.undo_of = undo_of;
   Ok(planned)
+}
+
+#[cfg(test)]
+pub(crate) async fn make_plan_with_preflight_timeout(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  preflight_timeout: Duration,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    true,
+    true,
+    None,
+    false,
+    true,
+    preflight_timeout,
+  )
+  .await
 }
 
 pub(crate) async fn make_plan_full(
@@ -230,10 +259,13 @@ pub(crate) async fn make_plan_full(
     admin,
     None,
     true,
+    true,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn make_plan_scoped(
   state: &AppState,
   mut req: PlanRequest,
@@ -242,6 +274,8 @@ async fn make_plan_scoped(
   admin: bool,
   service_targets: Option<BTreeSet<String>>,
   full_baseline: bool,
+  run_preflight: bool,
+  preflight_timeout: Duration,
 ) -> Result<Planned, ApiError> {
   if req.service_action.is_some() {
     return make_service_action_plan(state, req, snap, None, admin)
@@ -758,15 +792,23 @@ async fn make_plan_scoped(
     } else {
       None
     };
-  let resolved = crate::pins::resolve(
+  let preflight_deadline =
+    tokio::time::Instant::now() + preflight_timeout;
+  let pins_budget =
+    preflight_timeout.mul_f32(0.7).max(Duration::from_millis(1));
+  let resolved = crate::pins::resolve_with_budget(
     state,
     &snap,
     &mut desired,
     &refresh,
     check_migrated_images,
     resolve_targets.as_ref(),
+    pins_budget,
+    crate::plan_preflight::MAX_CONCURRENCY,
   )
   .await?;
+  let resolved_observations = resolved.observations;
+  let resolved_timed_out = resolved.timed_out;
   warnings.extend(resolved.warnings);
   for name in &refresh {
     if let Some(why) = desired
@@ -1439,6 +1481,25 @@ async fn make_plan_scoped(
       }
     }
   }
+  if run_preflight {
+    let preflight = crate::plan_preflight::run(
+      state,
+      &snap,
+      &current,
+      &desired,
+      &net,
+      &status,
+      &b.steps,
+      &b.items,
+      &resolved_observations,
+      resolved_timed_out,
+      preflight_deadline,
+    )
+    .await;
+    b.preflight = preflight.findings;
+    b.preflight_timed_out = preflight.timed_out;
+    mark("空跑校验");
+  }
   tracing::info!(
     "生成计划用时 {}ms：{}",
     started.elapsed().as_millis(),
@@ -1534,7 +1595,10 @@ pub(crate) fn finish_plan(
   }
   needs_confirm.sort();
   needs_confirm.dedup();
-  let suggest = if b.items.is_empty() {
+  let has_preflight_blockers = b.preflight.iter().any(|item| {
+    item.level == wharf_api_types::plan::PreflightLevel::WillFail
+  });
+  let suggest = if b.items.is_empty() || has_preflight_blockers {
     vec![]
   } else {
     let confirms: String = needs_confirm
@@ -1654,6 +1718,8 @@ pub(crate) fn finish_plan(
     notes,
     can_arm,
     require_armed,
+    preflight: b.preflight,
+    preflight_timed_out: b.preflight_timed_out,
   };
   Planned {
     undo_of: None,

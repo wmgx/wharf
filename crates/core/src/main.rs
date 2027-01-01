@@ -134,6 +134,7 @@ mod pending;
 mod ping;
 mod pins;
 mod plan_baseline;
+mod plan_preflight;
 mod planner;
 mod probe;
 mod project_files;

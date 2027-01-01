@@ -169,6 +169,30 @@ export function ObservePlansPanel() {
                   {detail.warnings.join("；")}
                 </div>
               )}
+              {!!detail.preflight?.length && (
+                <div className="divide-y rounded-lg border">
+                  {detail.preflight.map((f, i) => {
+                    const [tone, label]: ["error" | "warn" | "idle", string] =
+                      f.level === "will_fail"
+                        ? ["error", "会失败"]
+                        : f.level === "may_fail"
+                          ? ["warn", "可能失败"]
+                          : ["idle", "未检查"];
+                    return (
+                      <div key={`${f.address}-${f.check}-${i}`} className="flex items-start justify-between gap-2 p-2.5">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-mono text-[11px] text-muted-foreground">
+                            {formatPlanAddress(f.address)}
+                            {f.server ? ` @${f.server}` : ""}
+                          </div>
+                          <div className="wrap-anywhere">{f.message}</div>
+                        </div>
+                        <StatusBadge tone={tone} text={label} />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <div className="divide-y rounded-lg border">
                 {detail.items.map((it) => {
                   const action = PLAN_ACTION_META[it.action];

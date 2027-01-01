@@ -499,6 +499,9 @@ pub(crate) struct Builder {
   pub(super) route_effects: crate::token_scope::RouteEffects,
   pub(crate) dns_foreign: BTreeSet<crate::dns_records::ForeignRecord>,
   pub(crate) warnings: Vec<String>,
+  /// 计划空跑校验结果与是否超时。
+  pub(crate) preflight: Vec<wharf_api_types::plan::PreflightFinding>,
+  pub(crate) preflight_timed_out: bool,
   /// 这次计划查到的镜像 ID：服务 → 镜像 → `sha256:…`。
   pub(super) image_ids: BTreeMap<String, BTreeMap<String, String>>,
   pub(super) explicit_pins: BTreeSet<String>,

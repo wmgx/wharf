@@ -232,6 +232,10 @@ async fn make_batch_plan(
     status.insert(server, Some(projects));
   }
   let mut runtime = BTreeSet::new();
+  let mut resolved_observations = Vec::new();
+  let mut resolved_timed_out = false;
+  let preflight_deadline = tokio::time::Instant::now()
+    + crate::plan_preflight::DEFAULT_TIMEOUT;
   if action == ServiceActionKind::Update {
     desired.apply_changes(&refresh_changes)?;
     let refresh = refresh_changes
@@ -243,17 +247,23 @@ async fn make_batch_plan(
         _ => None,
       })
       .collect();
-    let resolved = crate::pins::resolve(
+    let resolved = crate::pins::resolve_with_budget(
       state,
       &snap,
       &mut desired,
       &refresh,
       false,
       Some(&active),
+      crate::plan_preflight::DEFAULT_TIMEOUT
+        .mul_f32(0.7)
+        .max(Duration::from_millis(1)),
+      crate::plan_preflight::MAX_CONCURRENCY,
     )
     .await?;
     b.image_ids = resolved.image_ids;
     b.warnings.extend(resolved.warnings);
+    resolved_observations = resolved.observations;
+    resolved_timed_out = resolved.timed_out;
     crate::pins::resolve_commits(
       state,
       &snap,
@@ -350,11 +360,11 @@ async fn make_batch_plan(
   }
   let writes = desired.writes_from(current);
   config_items(&mut b, current, &desired, &writes);
+  let net = snap.net(&desired);
   match action {
     ServiceActionKind::Update => {
       b.explicit_pins.clone_from(&runtime);
       b.service_targets = Some(runtime);
-      let net = snap.net(&desired);
       service_items(
         &mut b, &snap, current, &desired, &net, &status, &writes,
       )?;
@@ -399,6 +409,22 @@ async fn make_batch_plan(
     }
   }
   crate::wait_for::validate_steps(&desired, &b.steps)?;
+  let preflight = crate::plan_preflight::run(
+    state,
+    &snap,
+    current,
+    &desired,
+    &net,
+    &status,
+    &b.steps,
+    &b.items,
+    &resolved_observations,
+    resolved_timed_out,
+    preflight_deadline,
+  )
+  .await;
+  b.preflight = preflight.findings;
+  b.preflight_timed_out = preflight.timed_out;
   b.service_targets = Some(targets.iter().cloned().collect());
   let mut planned = finish_plan(
     &snap,

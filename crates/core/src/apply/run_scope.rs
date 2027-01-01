@@ -127,6 +127,7 @@ pub async fn load_plan_for(
       Some(allowed),
       &routes,
     );
+    crate::plan_preflight::project_scoped(&mut plan, Some(allowed));
     token_scope::redact_plan_baseline(auth, &mut plan, &routes);
     plan.can_arm = false;
   }

@@ -55,6 +55,8 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     notes: vec![],
     can_arm: false,
     require_armed: false,
+    preflight: vec![],
+    preflight_timed_out: false,
   }
 }
 

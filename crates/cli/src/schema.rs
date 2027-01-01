@@ -21,6 +21,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("change", schema_for!(spec::Change)),
     ("plan", schema_for!(plan::Plan)),
     ("plan_note", schema_for!(plan::PlanNote)),
+    ("preflight_finding", schema_for!(plan::PreflightFinding)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
     ("run", schema_for!(plan::Run)),
@@ -650,6 +651,11 @@ mod tests {
       super::paths(&plan_schema)
         .iter()
         .any(|row| row["path"] == "notes[].address")
+    );
+    assert!(
+      super::paths(&plan_schema)
+        .iter()
+        .any(|row| row["path"] == "preflight[].level")
     );
     let brief_schema = serde_json::to_value(&all["brief"]).unwrap();
     assert!(

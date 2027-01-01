@@ -100,6 +100,8 @@ fn plan(
     notes: vec![],
     can_arm: false,
     require_armed: false,
+    preflight: vec![],
+    preflight_timed_out: false,
   }
 }
 

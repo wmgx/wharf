@@ -269,6 +269,10 @@ pub(crate) async fn standard_plan(
     auth.services.as_ref(),
     &visible_routes,
   );
+  crate::plan_preflight::project_scoped(
+    &mut plan,
+    auth.services.as_ref(),
+  );
   crate::token_scope::redact_plan_baseline(
     &auth,
     &mut plan,

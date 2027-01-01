@@ -976,6 +976,9 @@ impl Ops {
           crate::service_debug::run(&self.docker, job, ctx).await?,
         )
       }
+      AgentOp::PlanPreflight(job) => to_value(
+        crate::preflight::run(&self.docker, &job, ctx).await?,
+      ),
       // 要接收输入，由连接那边直接处理。
       AgentOp::Terminal(_)
       | AgentOp::HostTerminal { .. }

@@ -81,7 +81,7 @@ wharf wait service app --json
 
 局部意图文件用 `--partial`；完整意图会让未列出的对象进入删除计划。用 `wharf plan validate app.toml --json` 离线检查文件。
 
-核对 `plan show` 并取得授权后执行 `wharf apply <计划ID> --json`，它会立即启动执行。随后用 `run show` 和 `wait service` 检查结果。
+核对 `plan show`（含 `preflight` 空跑校验，`will_fail` 阻断执行、`may_fail`/`unchecked` 不阻断）并取得授权后执行 `wharf apply <计划ID> --json`，它会立即启动执行。随后用 `run show` 和 `wait service` 检查结果。
 高风险变更可加 `--confirm-within <30s..=1800s>` 开启带保险执行（完成后需 `wharf run confirm`，超时或断线自动回滚，状态查 `wharf run armed`）；锁冲突可加 `--wait-lock <秒>` 排队并用 `wharf run queue` 查看。
 `wharf undo --list` 列出记录，`wharf undo --status [run_id]` 查状态。`wharf undo [run_id]` 默认预览，加 `--apply` 执行。省略编号会逐次撤回尚未撤销的原执行，遇到冲突或不可逆变更就停下。指定撤销执行的编号可恢复。控制面升级前先 `wharf ops upgrade --dry-run` 体检，异常时可用 `wharf ops core rollback --dry-run` 预览回滚。
 

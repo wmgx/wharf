@@ -1716,6 +1716,44 @@ async fn finish_prepared_plan(
     }
     return Ok(());
   }
+  if plan.has_preflight_blockers() {
+    if !j && !print::is_quiet() {
+      print::plan(&plan);
+    }
+    let blockers: Vec<_> = plan
+      .preflight
+      .iter()
+      .filter(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      })
+      .collect();
+    let summary = blockers
+      .iter()
+      .take(3)
+      .map(|item| item.message.as_str())
+      .collect::<Vec<_>>()
+      .join("；");
+    let mut err = ApiError::new(
+      ErrorCode::Conflict,
+      format!(
+        "计划空跑校验发现确定会失败的问题，已阻止执行：{summary}"
+      ),
+    )
+    .with_hint("修正上述问题后重新生成计划再执行")
+    .with_details(json!({
+      "plan_id": plan.plan_id,
+      "preflight": blockers,
+    }));
+    if let Some((key, value)) = context {
+      let mut details = err
+        .details
+        .take()
+        .unwrap_or_else(|| json!({"plan_id": plan.plan_id}));
+      details[key] = value;
+      err = err.with_details(details);
+    }
+    return Err(err.into());
+  }
   let verify_before_dns = flags.dns_verify.mode();
   let missing: Vec<&String> = plan
     .needs_confirm

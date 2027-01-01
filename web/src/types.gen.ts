@@ -3411,6 +3411,14 @@ export interface Plan {
   notes?: PlanNote[];
   plan_id: string;
   /**
+   * 计划空跑校验结果（会失败、可能失败、未检查）。旧计划没有。
+   */
+  preflight?: PreflightFinding[];
+  /**
+   * 空跑校验是否达到总超时而提前返回已完成部分。
+   */
+  preflight_timed_out?: boolean;
+  /**
    * 本次计划是否必须带保险执行（高危保护操作）。
    */
   require_armed?: boolean;
@@ -3522,6 +3530,28 @@ export interface PortSpec {
    */
   udp?: boolean;
 }
+
+/**
+ * 计划空跑校验类别。
+ */
+export type PreflightCheck = "image" | "port" | "disk" | "mount" | "compose";
+
+/**
+ * 单条计划空跑校验结果。
+ */
+export interface PreflightFinding {
+  address: string;
+  check: PreflightCheck;
+  hint?: string | null;
+  level: PreflightLevel;
+  message: string;
+  server?: string | null;
+}
+
+/**
+ * 计划空跑校验结论分级。
+ */
+export type PreflightLevel = "will_fail" | "may_fail" | "unchecked";
 
 /**
  * 服务器之间互相访问用的地址：网关跨机器访问服务时连它，
