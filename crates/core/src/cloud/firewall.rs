@@ -12,7 +12,7 @@ use rules::Mutation;
 use serde_json::Value;
 use std::{collections::BTreeMap, net::IpAddr};
 pub(in crate::cloud) use watch::run;
-pub(crate) use watch::{decide, resume, show};
+pub(crate) use watch::{decide, is_unconfirmed, resume, show};
 use wharf_api_types::cloud::AliyunIdentity;
 use wharf_providers::aliyun::Session as Ecs;
 

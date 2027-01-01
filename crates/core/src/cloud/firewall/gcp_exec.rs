@@ -19,13 +19,21 @@ pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) enum OpOutcome {
   Done,
   Rejected(String),
+  Cancelled,
   Unconfirmed(String),
 }
 
 pub(super) enum ApplyErr {
   Denied,
+  Cancelled,
   Uncertain(String),
   Failed(ApiError),
+}
+
+pub(super) enum LiveState {
+  After,
+  Before,
+  Manual(String),
 }
 
 fn conflict() -> ApiError {
@@ -46,7 +54,7 @@ pub(super) async fn wait_op(
 ) -> OpOutcome {
   let waited = tokio::select! {
     _ = cancel.cancelled() => {
-      return OpOutcome::Unconfirmed("执行被取消，云端操作结果未确认".into());
+      return OpOutcome::Cancelled;
     }
     res = client.wait_operation(
       "global",
@@ -98,6 +106,9 @@ where
     .to_owned();
   *pending_op = Some(op_name.clone());
   if let Err(e) = checkpoint(m.clone(), Some(op_name.clone())).await {
+    if e.code == ErrorCode::Cancelled {
+      return Err(ApplyErr::Cancelled);
+    }
     return Err(ApplyErr::Uncertain(format!(
       "已提交云端操作 {op_name}，{}",
       e.message
@@ -115,7 +126,11 @@ where
   {
     OpOutcome::Done => {
       *pending_op = None;
-      let _ = checkpoint(m.clone(), None).await;
+      if let Err(e) = checkpoint(m.clone(), None).await
+        && e.code == ErrorCode::Cancelled
+      {
+        return Err(ApplyErr::Cancelled);
+      }
       Ok(())
     }
     OpOutcome::Rejected(msg) => {
@@ -126,6 +141,7 @@ where
           .with_hint("请在 Google Cloud 控制台核对防火墙规则"),
       ))
     }
+    OpOutcome::Cancelled => Err(ApplyErr::Cancelled),
     OpOutcome::Unconfirmed(msg) => Err(ApplyErr::Uncertain(msg)),
   }
 }
@@ -178,9 +194,13 @@ where
       .ok_or_else(|| ApplyErr::Failed(conflict()))?
       .to_owned();
     m.new_id = Some(new_name.clone());
-    checkpoint(m.clone(), None)
-      .await
-      .map_err(ApplyErr::Failed)?;
+    checkpoint(m.clone(), None).await.map_err(|e| {
+      if e.code == ErrorCode::Cancelled {
+        ApplyErr::Cancelled
+      } else {
+        ApplyErr::Failed(e)
+      }
+    })?;
     submit_and_wait(
       client,
       client.create_firewall(new, &request_id(seed, "add")).await,
@@ -223,9 +243,13 @@ where
       }
     }
     m.removing = true;
-    checkpoint(m.clone(), None)
-      .await
-      .map_err(ApplyErr::Failed)?;
+    checkpoint(m.clone(), None).await.map_err(|e| {
+      if e.code == ErrorCode::Cancelled {
+        ApplyErr::Cancelled
+      } else {
+        ApplyErr::Failed(e)
+      }
+    })?;
     submit_and_wait(
       client,
       client
@@ -284,6 +308,102 @@ pub(super) async fn applied(
     );
   }
   Ok(true)
+}
+
+pub(super) async fn inspect_state(
+  client: &Session,
+  m: &rules::Mutation,
+) -> Result<LiveState, ApiError> {
+  let project = &client.project;
+  match (&m.before, &m.after, m.replace) {
+    (None, Some(new), _) => {
+      let new_name = m
+        .new_id
+        .as_deref()
+        .or_else(|| new["name"].as_str())
+        .ok_or_else(conflict)?;
+      let live = read(client.get_firewall(new_name)).await?;
+      Ok(match live {
+        Some(v) if gcp_rules::same_content(&v, new, project) => {
+          LiveState::After
+        }
+        None => LiveState::Before,
+        Some(_) => LiveState::Manual(format!(
+          "规则 {new_name} 的内容与变更前和本次变更均不一致"
+        )),
+      })
+    }
+    (Some(old), None, _) => {
+      let old_name = old["name"].as_str().ok_or_else(conflict)?;
+      let restore = gcp_rules::clean_restore_body(old, project);
+      let live = read(client.get_firewall(old_name)).await?;
+      Ok(match live {
+        None => LiveState::After,
+        Some(v)
+          if restore.as_ref().is_some_and(|r| {
+            gcp_rules::same_content(&v, r, project)
+          }) =>
+        {
+          LiveState::Before
+        }
+        Some(_) => {
+          LiveState::Manual(format!("规则 {old_name} 的内容已被修改"))
+        }
+      })
+    }
+    (Some(old), Some(new), false) => {
+      let old_name = old["name"].as_str().ok_or_else(conflict)?;
+      let restore = gcp_rules::clean_restore_body(old, project);
+      let live = read(client.get_firewall(old_name)).await?;
+      Ok(match live {
+        Some(v) if gcp_rules::same_content(&v, new, project) => {
+          LiveState::After
+        }
+        Some(v)
+          if restore.as_ref().is_some_and(|r| {
+            gcp_rules::same_content(&v, r, project)
+          }) =>
+        {
+          LiveState::Before
+        }
+        None => {
+          LiveState::Manual(format!("规则 {old_name} 已不存在"))
+        }
+        Some(_) => LiveState::Manual(format!(
+          "规则 {old_name} 的内容与变更前和本次变更均不一致"
+        )),
+      })
+    }
+    (Some(old), Some(new), true) => {
+      let old_name = old["name"].as_str().ok_or_else(conflict)?;
+      let new_name = m
+        .new_id
+        .as_deref()
+        .or_else(|| new["name"].as_str())
+        .ok_or_else(conflict)?;
+      let restore = gcp_rules::clean_restore_body(old, project);
+      let live_old = read(client.get_firewall(old_name)).await?;
+      let live_new = read(client.get_firewall(new_name)).await?;
+      let old_before = live_old.as_ref().is_some_and(|v| {
+        restore
+          .as_ref()
+          .is_some_and(|r| gcp_rules::same_content(v, r, project))
+      });
+      let new_after = live_new
+        .as_ref()
+        .is_some_and(|v| gcp_rules::same_content(v, new, project));
+      Ok(if live_old.is_none() && new_after {
+        LiveState::After
+      } else if old_before && live_new.is_none() {
+        LiveState::Before
+      } else {
+        LiveState::Manual(format!(
+          "替换涉及的旧规则 {old_name} 与新规则 {new_name} 处于人工调整或中间状态"
+        ))
+      })
+    }
+    (None, None, _) => Ok(LiveState::Before),
+  }
 }
 
 pub(super) async fn rollback_mutation(

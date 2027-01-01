@@ -27,6 +27,10 @@ struct FakeGcpState {
   patch_bodies: Vec<(String, Value)>,
   post_503_delayed: bool,
   op_404: Option<String>,
+  delayed_ops: BTreeMap<String, (usize, Option<(String, Value)>)>,
+  post_notify: Option<Arc<tokio::sync::Notify>>,
+  post_delay_polls: usize,
+  post_op_404: bool,
 }
 
 impl FakeGcpState {
@@ -43,6 +47,10 @@ impl FakeGcpState {
       patch_bodies: vec![],
       post_503_delayed: false,
       op_404: None,
+      delayed_ops: BTreeMap::new(),
+      post_notify: None,
+      post_delay_polls: 0,
+      post_op_404: false,
     }
   }
 }
@@ -212,6 +220,23 @@ async fn start_fake_gcp(
     }
     if method == "GET" && path.contains("/global/operations/") {
       let op = path.rsplit('/').next().unwrap_or("op");
+      let op_finished = if let Some((remaining, pending_rule)) =
+        g.delayed_ops.get_mut(op)
+      {
+        if *remaining > 0 {
+          *remaining -= 1;
+          return (200, json!({"name": op, "status": "RUNNING"}));
+        }
+        Some(pending_rule.take())
+      } else {
+        None
+      };
+      if let Some(rule_opt) = op_finished {
+        g.delayed_ops.remove(op);
+        if let Some((name, rule)) = rule_opt {
+          g.rules.insert(name, rule);
+        }
+      }
       if g.op_404.as_deref() == Some(op) {
         return (404, json!({}));
       }
@@ -231,6 +256,7 @@ async fn start_fake_gcp(
           let name = body["name"].as_str().unwrap().to_owned();
           let stored = gce_defaults(body);
           g.writes.push(("POST".into(), name.clone()));
+          let notify = g.post_notify.clone();
           if g.post_503_delayed {
             let st = store_delay.clone();
             let delayed_name = name.clone();
@@ -238,15 +264,31 @@ async fn start_fake_gcp(
               tokio::time::sleep(Duration::from_millis(30)).await;
               st.lock().unwrap().rules.insert(delayed_name, stored);
             });
+            if let Some(n) = notify {
+              n.notify_one();
+            }
             return (
               503,
               json!({"error": {"message": "backend timeout"}}),
             );
           }
-          g.rules.insert(name.clone(), stored);
+          let op_name = format!("op-add-{name}");
+          if g.post_op_404 {
+            g.op_404 = Some(op_name.clone());
+          }
+          if g.post_delay_polls > 0 {
+            let polls = g.post_delay_polls;
+            g.delayed_ops
+              .insert(op_name.clone(), (polls, Some((name, stored))));
+          } else {
+            g.rules.insert(name, stored);
+          }
+          if let Some(n) = notify {
+            n.notify_one();
+          }
           return (
             200,
-            json!({"name": format!("op-add-{name}"), "status": "RUNNING"}),
+            json!({"name": op_name, "status": "RUNNING"}),
           );
         }
         ("PATCH", Some(name)) => {

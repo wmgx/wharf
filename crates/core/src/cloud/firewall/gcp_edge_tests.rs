@@ -321,3 +321,400 @@ async fn gcp_firewall_uncertain_write_and_unconfirmed_op_never_report_rolled_bac
 
   handle.abort();
 }
+
+fn admin_auth() -> crate::auth::Auth {
+  crate::auth::Auth {
+    name: "admin-test".into(),
+    perms: std::collections::BTreeSet::from([
+      wharf_api_types::view::Perm::Admin,
+      wharf_api_types::view::Perm::Apply,
+      wharf_api_types::view::Perm::Read,
+    ]),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: true,
+  }
+}
+
+async fn wait_run_done(
+  state: &AppState,
+  run_id: &str,
+) -> wharf_api_types::plan::Run {
+  for _ in 0..300 {
+    if !state.runs.is_active(run_id)
+      && let Ok(run) = crate::apply::load_run(state, run_id).await
+      && run.status.finished()
+    {
+      tokio::time::sleep(Duration::from_millis(20)).await;
+      return run;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  panic!("等待 apply 执行 {run_id} 结束超时");
+}
+
+async fn start_add_rule(
+  state: &Arc<AppState>,
+  auth: &crate::auth::Auth,
+  ports: &str,
+  description: &str,
+) -> String {
+  let planned = fw_plan(
+    state,
+    CloudPlan {
+      cloud: CloudAction::Firewall {
+        server: "s1".into(),
+        group: None,
+        rule: None,
+        value: Some(FirewallRule {
+          proto: "tcp".into(),
+          ports: ports.into(),
+          source: "203.0.113.0/24".into(),
+          policy: "allow".into(),
+          description: description.into(),
+          priority: 1000,
+        }),
+      },
+      note: None,
+    },
+  )
+  .await
+  .unwrap();
+  crate::planner::save(state, &planned).await.unwrap();
+  crate::apply::start(
+    state.clone(),
+    wharf_api_types::plan::ApplyRequest {
+      plan_id: planned.plan.plan_id.clone(),
+      confirm: planned.plan.needs_confirm.clone(),
+      skip_snapshot: false,
+      verify_before_dns: None,
+      confirm_within_secs: None,
+      wait_lock_secs: None,
+    },
+    &auth.perms,
+    Some((auth, "127.0.0.1".into())),
+  )
+  .await
+  .unwrap()
+  .run_id
+}
+
+#[tokio::test]
+async fn gcp_firewall_unconfirmed_lifecycle_through_real_apply_and_decide()
+ {
+  let _lock = connect::TEST_GCP_LOCK.lock().await;
+  let store = Arc::new(Mutex::new(FakeGcpState::new(
+    connect::GCP_FIREWALL_WRITE_PERMS
+      .iter()
+      .map(|s| (*s).to_owned())
+      .collect(),
+    BTreeMap::from([("allow-http".into(), base_http_rule())]),
+    vec![],
+  )));
+  let (base, handle) = start_fake_gcp(store.clone()).await;
+  let _ep = EndpointGuard::set(base);
+  let state = crate::rules::tests::test_state();
+  setup_two_gcp_servers(&state).await;
+  let auth = admin_auth();
+
+  // 1. 经真实 apply::start 触发 POST 503 延迟落盘：apply 收尾和 recover_cloud 都不得清理记录。
+  store.lock().unwrap().post_503_delayed = true;
+  let run_id =
+    start_add_rule(&state, &auth, "8080", "delayed-real-apply").await;
+  let run = wait_run_done(&state, &run_id).await;
+  assert_eq!(run.status, wharf_api_types::plan::RunStatus::Failed);
+
+  let rec_key = format!("cloud.firewall.{run_id}");
+  let k1 = rec_key.clone();
+  let raw = state
+    .db
+    .call(move |c| db::setting(c, &k1))
+    .await
+    .unwrap()
+    .expect("apply 收尾不得清理 Unconfirmed 记录");
+  assert!(raw.contains("\"Unconfirmed\""));
+
+  // 重启恢复也不得清理 Unconfirmed 记录。
+  crate::apply::recover_cloud(&state).await.unwrap();
+  let k2 = rec_key.clone();
+  assert!(
+    state
+      .db
+      .call(move |c| db::setting(c, &k2))
+      .await
+      .unwrap()
+      .is_some(),
+    "recover_cloud 不得清理 Unconfirmed 记录"
+  );
+
+  // inventory/observations 暴露 unconfirmed 状态，且新预览被拒绝并给出 confirm/rollback 提示。
+  let inv = crate::cloud::firewall::inventory(&state, "s1")
+    .await
+    .unwrap();
+  let obs = inv["observations"].as_array().unwrap();
+  assert_eq!(obs.len(), 1);
+  assert_eq!(obs[0]["run_id"], run_id);
+  assert_eq!(obs[0]["unconfirmed"], true);
+  assert_eq!(obs[0]["watching"], false);
+
+  let busy = fw_plan(
+    &state,
+    CloudPlan {
+      cloud: CloudAction::Firewall {
+        server: "s1".into(),
+        group: None,
+        rule: None,
+        value: Some(FirewallRule {
+          proto: "tcp".into(),
+          ports: "8081".into(),
+          source: "203.0.113.0/24".into(),
+          policy: "allow".into(),
+          description: "blocked-while-unconfirmed".into(),
+          priority: 1000,
+        }),
+      },
+      note: None,
+    },
+  )
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(busy.code, ErrorCode::Busy);
+  assert!(busy.hint.as_deref().is_some_and(|h| {
+    h.contains("confirm")
+      && h.contains("rollback")
+      && h.contains(&run_id)
+  }));
+
+  // 等延迟落盘完成后，调用 confirm 确认已生效并清理记录，不再永久锁死。
+  for _ in 0..25 {
+    if store.lock().unwrap().rules.len() == 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert_eq!(store.lock().unwrap().rules.len(), 2);
+
+  let confirmed = watch::decide_inner(
+    &state,
+    &run_id,
+    watch::Decision {
+      server: "s1".into(),
+      rollback: false,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(confirmed["state"], "after");
+  assert_eq!(confirmed["unconfirmed"], false);
+  let k3 = rec_key.clone();
+  assert!(
+    state
+      .db
+      .call(move |c| db::setting(c, &k3))
+      .await
+      .unwrap()
+      .is_none(),
+    "confirm 结束后应清理记录"
+  );
+
+  // 2. 云端被人工改成第三种内容：rollback 拒绝覆盖并提示 confirm；confirm 明确提示后按现状结束。
+  let run_id2 =
+    start_add_rule(&state, &auth, "8082", "manual-third-state").await;
+  let run2 = wait_run_done(&state, &run_id2).await;
+  assert_eq!(run2.status, wharf_api_types::plan::RunStatus::Failed);
+  for _ in 0..25 {
+    if store.lock().unwrap().rules.len() == 3 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  {
+    let mut g = store.lock().unwrap();
+    let added = g
+      .writes
+      .last()
+      .map(|(_, name)| name.clone())
+      .expect("应有第二次 POST");
+    g.rules.get_mut(&added).unwrap()["sourceRanges"] =
+      json!(["198.51.100.0/24"]);
+  }
+  let rb_err = watch::decide_inner(
+    &state,
+    &run_id2,
+    watch::Decision {
+      server: "s1".into(),
+      rollback: true,
+    },
+  )
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(rb_err.code, ErrorCode::Conflict);
+  assert!(
+    rb_err
+      .hint
+      .as_deref()
+      .is_some_and(|h| h.contains("confirm"))
+  );
+
+  let manual = watch::decide_inner(
+    &state,
+    &run_id2,
+    watch::Decision {
+      server: "s1".into(),
+      rollback: false,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(manual["state"], "manual");
+  assert!(
+    manual["message"]
+      .as_str()
+      .is_some_and(|m| m.contains("人工"))
+  );
+  let key2 = format!("cloud.firewall.{run_id2}");
+  assert!(
+    state
+      .db
+      .call(move |c| db::setting(c, &key2))
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  handle.abort();
+}
+
+#[tokio::test]
+async fn gcp_firewall_cancel_after_submit_reverts_or_marks_unconfirmed()
+ {
+  let _lock = connect::TEST_GCP_LOCK.lock().await;
+  let notify = Arc::new(tokio::sync::Notify::new());
+  let store = Arc::new(Mutex::new(FakeGcpState::new(
+    connect::GCP_FIREWALL_WRITE_PERMS
+      .iter()
+      .map(|s| (*s).to_owned())
+      .collect(),
+    BTreeMap::from([("allow-http".into(), base_http_rule())]),
+    vec![],
+  )));
+  {
+    let mut g = store.lock().unwrap();
+    g.post_notify = Some(notify.clone());
+    g.post_delay_polls = 3;
+  }
+  let (base, handle) = start_fake_gcp(store.clone()).await;
+  let _ep = EndpointGuard::set(base);
+  let state = crate::rules::tests::test_state();
+  setup_two_gcp_servers(&state).await;
+  let auth = admin_auth();
+
+  // 1. 写入已拿到 op_name 后取消：转 Revert，在不受外层 cancel 影响的等待里等终态后自动撤回。
+  let run_id =
+    start_add_rule(&state, &auth, "8085", "cancel-then-revert").await;
+  notify.notified().await;
+  assert!(state.runs.cancel(&run_id));
+  let run = wait_run_done(&state, &run_id).await;
+  assert_eq!(run.status, wharf_api_types::plan::RunStatus::Cancelled);
+  {
+    let g = store.lock().unwrap();
+    assert_eq!(g.rules.len(), 1);
+    assert!(g.rules.contains_key("allow-http"));
+    assert!(g.writes.iter().any(|(m, _)| m == "POST"));
+    assert!(g.writes.iter().any(|(m, _)| m == "DELETE"));
+  }
+  let key1 = format!("cloud.firewall.{run_id}");
+  assert!(
+    state
+      .db
+      .call(move |c| db::setting(c, &key1))
+      .await
+      .unwrap()
+      .is_none(),
+    "已安全回滚后应清理恢复记录"
+  );
+
+  // 2. 取消后 rollback 等待 op 终态仍 404：进入 Unconfirmed 且不被 clear_cloud 清理；
+  // 仍不明时 confirm 保持记录，op 恢复后 rollback 等待终态并安全撤回规则、清理记录。
+  {
+    let mut g = store.lock().unwrap();
+    g.post_delay_polls = 2;
+    g.post_op_404 = true;
+  }
+  let run_id2 =
+    start_add_rule(&state, &auth, "8086", "cancel-then-unconfirmed")
+      .await;
+  notify.notified().await;
+  assert!(state.runs.cancel(&run_id2));
+  let run2 = wait_run_done(&state, &run_id2).await;
+  assert_eq!(
+    run2.status,
+    wharf_api_types::plan::RunStatus::Cancelled
+  );
+  let key2 = format!("cloud.firewall.{run_id2}");
+  let k2a = key2.clone();
+  let raw2 = state
+    .db
+    .call(move |c| db::setting(c, &k2a))
+    .await
+    .unwrap()
+    .expect("取消后终态不明时必须保留 Unconfirmed 记录");
+  let saved2: Value = serde_json::from_str(&raw2).unwrap();
+  assert!(saved2["pending_op"].as_str().is_some());
+
+  // op 仍 404 时 confirm 必须报错并保持未确认记录与 pending_op。
+  let still_err = watch::decide_inner(
+    &state,
+    &run_id2,
+    watch::Decision {
+      server: "s1".into(),
+      rollback: false,
+    },
+  )
+  .await
+  .err()
+  .unwrap();
+  assert!(still_err.message.contains("云端状态未确认"));
+  let k2b = key2.clone();
+  assert!(
+    state
+      .db
+      .call(move |c| db::setting(c, &k2b))
+      .await
+      .unwrap()
+      .is_some(),
+    "操作仍不明时 confirm 不得清理记录"
+  );
+
+  // op 恢复可读后，通过 firewall rollback 等待终态并安全撤回规则、清理记录。
+  {
+    let mut g = store.lock().unwrap();
+    g.op_404 = None;
+    g.post_op_404 = false;
+  }
+  let rolled = watch::decide_inner(
+    &state,
+    &run_id2,
+    watch::Decision {
+      server: "s1".into(),
+      rollback: true,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(rolled["state"], "rolled_back");
+  assert_eq!(store.lock().unwrap().rules.len(), 1);
+  assert!(
+    state
+      .db
+      .call(move |c| db::setting(c, &key2))
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  handle.abort();
+}

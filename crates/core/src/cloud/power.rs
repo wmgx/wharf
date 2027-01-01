@@ -8,6 +8,106 @@ use wharf_api_types::cloud::PowerAction;
 use wharf_providers::{aliyun::Session as Ecs, error::code};
 
 const LIMIT_MS: i64 = 300_000;
+const DNS_HOLD_PREFIX: &str = "cloud.power_dns_hold.";
+pub(crate) const DNS_HOLD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PowerDnsHold {
+  pub(crate) created_at_ms: i64,
+}
+
+fn dns_hold_key(server: &str) -> String {
+  format!("{DNS_HOLD_PREFIX}{server}")
+}
+
+pub(crate) fn set_dns_hold_in(
+  c: &rusqlite::Connection,
+  server: &str,
+  now_ms: i64,
+) -> Result<(), ApiError> {
+  let hold = PowerDnsHold {
+    created_at_ms: now_ms,
+  };
+  let raw = serde_json::to_string(&hold).map_err(db::json_err)?;
+  db::set_setting(c, &dns_hold_key(server), Some(&raw))
+}
+
+pub(crate) fn clear_dns_hold_in(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<(), ApiError> {
+  db::set_setting(c, &dns_hold_key(server), None)
+}
+
+pub(crate) async fn clear_dns_hold(state: &AppState, server: &str) {
+  let name = server.to_owned();
+  if let Err(e) =
+    state.db.call(move |c| clear_dns_hold_in(c, &name)).await
+  {
+    tracing::warn!(
+      server,
+      "清理电源 DNS 抑制标记失败：{}",
+      e.message
+    );
+  }
+}
+
+pub(crate) fn load_dns_hold_in(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<Option<PowerDnsHold>, ApiError> {
+  let Some(raw) = db::setting(c, &dns_hold_key(server))? else {
+    return Ok(None);
+  };
+  match serde_json::from_str(&raw) {
+    Ok(hold) => Ok(Some(hold)),
+    Err(err) => {
+      tracing::warn!(server, "解析电源 DNS 抑制标记失败：{err}");
+      Ok(None)
+    }
+  }
+}
+
+pub(crate) fn has_active_power_record_in(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<bool, ApiError> {
+  let rows = db::settings_with_prefix(c, "cloud.power.")?;
+  for raw in rows.values() {
+    if let Ok(pending) = serde_json::from_str::<Pending>(raw)
+      && pending.power.server == server
+    {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+pub(crate) async fn clear_dns_hold_if_idle(
+  state: &AppState,
+  server: &str,
+) {
+  if state.locks.key_locked("power", server) {
+    return;
+  }
+  let name = server.to_owned();
+  if let Err(e) = state
+    .db
+    .call(move |c| {
+      if !has_active_power_record_in(c, &name)? {
+        clear_dns_hold_in(c, &name)?;
+      }
+      Ok(())
+    })
+    .await
+  {
+    tracing::warn!(
+      server,
+      "清理电源 DNS 抑制标记失败：{}",
+      e.message
+    );
+  }
+}
 
 fn is_false(v: &bool) -> bool {
   !*v

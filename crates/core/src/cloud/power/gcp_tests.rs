@@ -50,6 +50,14 @@ impl DnsProvider for ReadOnlyDns {
           marker: Some("wharf:l4:l4.example.test".into()),
         }]);
       }
+      if host == "app-public.example.test" {
+        return Ok(vec![RemoteRecord {
+          remote_id: "r3".into(),
+          scope: "z1".into(),
+          canonical: dns_canonical("A", "93.184.216.1", 1, false),
+          marker: Some("wharf:rt_pub".into()),
+        }]);
+      }
       Ok(vec![])
     })
   }
@@ -97,6 +105,27 @@ async fn setup_gcp_server(
   core_server: &str,
   public_ip: &str,
 ) {
+  setup_gcp_server_route(
+    state,
+    core_server,
+    public_ip,
+    "app.example.test",
+    "rt_app",
+    "cf-gcp-pwr",
+    "r1",
+  )
+  .await;
+}
+
+async fn setup_gcp_server_route(
+  state: &AppState,
+  core_server: &str,
+  public_ip: &str,
+  host: &str,
+  route_id: &str,
+  dns_account: &str,
+  remote_id: &str,
+) {
   let mut world = World::default();
   for name in ["s1", "core-node"] {
     world.servers.insert(
@@ -118,11 +147,11 @@ async fn setup_gcp_server(
     },
   );
   world.routes.insert(
-    "app.example.test".into(),
+    host.into(),
     RouteRow {
-      id: "rt_app".into(),
+      id: route_id.into(),
       spec: serde_json::from_value(json!({
-        "hostname":"app.example.test", "gateway":"gw", "upstream":"127.0.0.1:8080"
+        "hostname": host, "gateway": "gw", "upstream": "127.0.0.1:8080"
       }))
       .unwrap(),
       version: 1,
@@ -137,6 +166,10 @@ async fn setup_gcp_server(
   };
   let report =
     serde_json::to_string(&gcp_agent_report(public_ip)).unwrap();
+  let host_owned = host.to_owned();
+  let route_owned = route_id.to_owned();
+  let acct_owned = dns_account.to_owned();
+  let remote_owned = remote_id.to_owned();
   state
     .db
     .call(move |c| {
@@ -156,18 +189,18 @@ async fn setup_gcp_server(
       db::set_setting(c, crate::core_node::SERVER_KEY, Some(&core_name))?;
       db::set_setting(c, crate::core_node::PUBKEY_KEY, Some(core_key))?;
       c.execute(
-        r#"INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES ('cf-gcp-pwr','cloudflare','','["example.test"]','[]',0)"#,
-        [],
+        r#"INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES (?1,'cloudflare','','["example.test"]','[]',0)"#,
+        [&acct_owned],
       )
       .map_err(db::sql_err)?;
       db::add_owned(
         c,
         &db::OwnedRecord {
-          route_id: "rt_app".into(),
-          hostname: "app.example.test".into(),
-          account: "cf-gcp-pwr".into(),
+          route_id: route_owned,
+          hostname: host_owned,
+          account: acct_owned,
           scope: "z1".into(),
-          remote_id: "r1".into(),
+          remote_id: remote_owned,
         },
       )
     })
@@ -539,3 +572,6 @@ async fn gcp_power_forbids_core_stop_and_insufficient_permission() {
 
   handle.abort();
 }
+
+#[path = "gcp_hold_tests.rs"]
+mod hold_tests;

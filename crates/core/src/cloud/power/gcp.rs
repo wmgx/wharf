@@ -448,6 +448,7 @@ async fn wait_gcp(
           let note = if p.ephemeral_ip {
             "实例已停止，临时公网 IP 已释放，下次开机将分配新 IP"
           } else {
+            super::clear_dns_hold(state, &p.server).await;
             "实例已停止"
           };
           progress(note.into());
@@ -488,6 +489,7 @@ async fn wait_gcp(
           )
           .await;
         }
+        super::clear_dns_hold(state, &p.server).await;
         return Ok(());
       }
       Err(e) if e.code == code::AUTH_FAILED => {
@@ -584,6 +586,7 @@ pub(super) async fn run(
     let key = format!("cloud.power.{run_id}");
     let server = p.server.clone();
     let action = p.action;
+    let hold_at = db::now_ms();
     state
       .db
       .call(move |c| {
@@ -597,7 +600,8 @@ pub(super) async fn run(
         if now_core != core || now_via != api_via {
           return Err(stale());
         }
-        db::set_setting(c, &key, Some(&data))
+        db::set_setting(c, &key, Some(&data))?;
+        super::set_dns_hold_in(c, &server, hold_at)
       })
       .await?;
 
@@ -640,9 +644,11 @@ pub(super) async fn run(
         true
       }
       Err(e) if e.code == code::AUTH_FAILED => {
+        super::clear_dns_hold(state, &p.server).await;
         return Err(connect::gcp_power_denied(&p.server));
       }
       Err(e) if !unknown_result(&e) => {
+        super::clear_dns_hold(state, &p.server).await;
         return Err(
           provider(e).with_hint("请核对实例状态后重新预览"),
         );
