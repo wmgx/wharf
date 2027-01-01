@@ -83,7 +83,10 @@ pub struct ServerSettings {
   /// 由 Wharf 管理的 Tailscale 容器发布的子网 CIDR。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tailscale_routes: Option<Vec<String>>,
-  /// 允许从页面打开宿主机 root 终端。
+  /// 宿主机交互终端的默认登录用户，留空用 root。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub shell_user: Option<String>,
+  /// 允许从页面打开宿主机终端。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub host_terminal: bool,
   /// 允许通过 API 在宿主机执行命令。
