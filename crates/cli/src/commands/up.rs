@@ -185,8 +185,9 @@ pub(crate) async fn run(
     print_detected(&prepared.detected);
   }
 
+  let ensure_upload = prepared.should_ensure_upload(args.apply.apply);
   let mut cli_warnings = prepared.warnings;
-  if prepared.should_ensure_upload(args.apply.apply) {
+  if ensure_upload {
     match upload_packed(c, prepared.packed, !j).await {
       Ok(_) => {}
       Err(CliError::Api(e))
