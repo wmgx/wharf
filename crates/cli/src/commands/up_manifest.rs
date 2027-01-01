@@ -11,7 +11,6 @@ use serde_json::json;
 use wharf_api_types::{
   ApiError, build, normalize_host,
   references::{parse_placeholder, placeholders},
-  secret_detect,
   spec::{
     BuildSource, LinkMode, PortSpec, RouteDnsMode, RouteProfile,
     RouteSpec, SsoMode, SsoSpec, VolumeSpec, parse_uid_gid,
@@ -108,7 +107,10 @@ impl UpBuildSpec {
       && self.build_secrets.as_ref().is_none_or(BTreeMap::is_empty)
   }
 
-  pub(crate) fn from_build_source(b: &BuildSource) -> Option<Self> {
+  pub(crate) fn from_build_source(
+    b: &BuildSource,
+    safe_build_args: BTreeMap<String, String>,
+  ) -> Option<Self> {
     let spec = Self {
       path: b.path.clone(),
       dockerfile: b.dockerfile.clone(),
@@ -119,8 +121,8 @@ impl UpBuildSpec {
       start: b.start.clone(),
       target: b.target.clone(),
       push_to: b.push_to.clone(),
-      build_args: (!b.build_args.is_empty())
-        .then(|| b.build_args.clone()),
+      build_args: (!safe_build_args.is_empty())
+        .then_some(safe_build_args),
       build_secrets: (!b.build_secrets.is_empty())
         .then(|| b.build_secrets.clone()),
     };
@@ -216,8 +218,37 @@ pub(crate) fn detect_env_plaintext_secret(
   key: &str,
   value: &str,
 ) -> Option<&'static str> {
-  secret_detect::detect_secret_value(value)
-    .or_else(|| secret_detect::env_secret_reason(key, value))
+  super::secret::detect_plaintext_secret(key, value)
+}
+
+/// 规范化 `build.path`：`.` 与 `./` 表示项目根目录，规范化为 `None`；
+/// 子目录返回去除 `./` 后的相对路径；空字符串、绝对路径、含 `..` 或 `\` 返回错误。
+pub(crate) fn normalize_build_path(
+  raw: &str,
+) -> Result<Option<String>, &'static str> {
+  if raw.trim().is_empty() {
+    return Err("不能为空");
+  }
+  if raw.starts_with('/') || raw.contains('\\') {
+    return Err("须为项目内相对路径");
+  }
+  let rel = check_relative_entry(Path::new(raw))
+    .map_err(|_| "须为项目内相对路径（不能包含 .. 或绝对路径）")?;
+  if rel.as_os_str().is_empty() {
+    return Ok(None);
+  }
+  let parts: Vec<&str> = rel
+    .components()
+    .filter_map(|c| match c {
+      std::path::Component::Normal(s) => s.to_str(),
+      _ => None,
+    })
+    .collect();
+  if parts.is_empty() {
+    Ok(None)
+  } else {
+    Ok(Some(parts.join("/")))
+  }
 }
 
 /// 校验项目目录存在，只读 `<dir>/wharf.toml`，绝不向上级目录递归查找。
@@ -551,20 +582,19 @@ fn validate_service_name(name: &str, errors: &mut Vec<String>) {
 }
 
 fn validate_build(b: &UpBuildSpec, errors: &mut Vec<String>) {
-  for (field, rel) in
-    [("path", &b.path), ("dockerfile", &b.dockerfile)]
+  if let Some(raw) = &b.path
+    && normalize_build_path(raw).is_err()
   {
-    if let Some(raw) = rel {
-      let trimmed = raw.trim_start_matches("./");
-      if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || check_relative_entry(Path::new(trimmed)).is_err()
-      {
-        errors.push(format!(
-          "build.{field} 路径 {raw:?} 不合法，须为项目内相对路径"
-        ));
-      }
-    }
+    errors.push(format!(
+      "build.path 路径 {raw:?} 不合法，须为项目内相对路径（根目录可写 \".\" 或 \"./\"）"
+    ));
+  }
+  if let Some(raw) = &b.dockerfile
+    && !matches!(normalize_build_path(raw), Ok(Some(_)))
+  {
+    errors.push(format!(
+      "build.dockerfile 路径 {raw:?} 不合法，须为项目内相对文件路径"
+    ));
   }
   let template_opts = b.template.is_some()
     || b.base.is_some()
@@ -633,7 +663,11 @@ fn validate_build(b: &UpBuildSpec, errors: &mut Vec<String>) {
       if v.contains('\0') || v.len() > build::MAX_BUILD_ARG_VALUE {
         errors.push(format!("build.build_args.{k} 的值不合法或过长"));
       }
-      if placeholders(v).next().is_some() {
+      if let Some(reason) = detect_env_plaintext_secret(k, v) {
+        errors.push(format!(
+          "build.build_args.{k} 疑似明文密钥（{reason}）；敏感构建凭据请改用 build.build_secrets"
+        ));
+      } else if placeholders(v).next().is_some() {
         errors.push(format!(
           "build.build_args.{k} 不能引用密钥占位符，敏感构建凭据请改用 build.build_secrets"
         ));

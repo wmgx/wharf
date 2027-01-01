@@ -5,8 +5,8 @@ use wharf_api_types::{
   ErrorCode,
   spec::{
     BuildSource, Change, Limits, LoginSpec, LoginStep, LoginWrite,
-    OidcClientSpec, PortSpec, RouteSpec, ServiceSpec, Source,
-    SsoMode, SsoSpec, VolumeSpec,
+    OidcClientSpec, PortSpec, RouteDnsMode, RouteSpec, ServiceSpec,
+    Source, SsoMode, SsoSpec, VolumeSpec,
   },
   view::{RouteView, ServiceView},
 };
@@ -68,7 +68,7 @@ fn reverse_generated_manifest_has_zero_diff_on_immediate_up() {
   let mut build_secrets = BTreeMap::new();
   build_secrets.insert("pip".into(), "PIP_TOKEN".into());
 
-  let mut spec = super::empty_service_spec(
+  let mut spec = super::preserved::empty_service_spec(
     "s1".into(),
     Source::Build(BuildSource {
       upload: Some(original_packed.sha256.clone()),
@@ -111,6 +111,7 @@ fn reverse_generated_manifest_has_zero_diff_on_immediate_up() {
     hostname: "demo.example.test".into(),
     service: "demo-api".into(),
     port: Some("http".into()),
+    dns: RouteDnsMode::Manual,
     sso: Some(SsoSpec {
       login: None,
       header: None,
@@ -175,25 +176,38 @@ fn reverse_generated_manifest_has_zero_diff_on_immediate_up() {
   )
   .unwrap();
   assert_eq!(prepared.packed.sha256, original_packed.sha256);
+  assert!(!prepared.has_changes);
+  assert!(prepared.request.fleet.is_none());
+  assert!(prepared.request.partial.is_none());
   assert_eq!(prepared.request.changes.len(), 2);
   match &prepared.request.changes[0] {
     Change::UpsertService {
       name,
       spec: desired,
-      ..
+      no_defaults,
+      adopt,
+      pins,
+      commit,
+      migrate,
     } => {
       assert_eq!(name, "demo-api");
       assert_eq!(desired, &spec);
+      assert!(!no_defaults);
+      assert!(adopt.is_none());
+      assert!(pins.is_none());
+      assert!(commit.is_none());
+      assert!(migrate.is_none());
     }
     other => panic!("unexpected change: {other:?}"),
   }
   match &prepared.request.changes[1] {
     Change::UpsertRoute {
       spec: desired_route,
+      basic_auth,
       sso_account,
-      ..
     } => {
       assert_eq!(desired_route, &route_spec);
+      assert!(basic_auth.is_none());
       assert!(sso_account.is_none());
     }
     other => panic!("unexpected change: {other:?}"),
@@ -337,7 +351,7 @@ fn does_not_recurse_parent_and_warns_without_deleting_unlisted_routes()
   let (path, manifest) = load_manifest(&child).unwrap();
   let existing = sample_service_view(
     "site",
-    super::empty_service_spec(
+    super::preserved::empty_service_spec(
       "s1".into(),
       Source::Build(BuildSource::default()),
     ),

@@ -6,6 +6,8 @@ mod manifest;
 mod preserved;
 #[path = "up_render.rs"]
 mod render;
+#[path = "up_secret.rs"]
+mod secret;
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -15,11 +17,11 @@ use std::{
 use clap::Args;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use wharf_api_types::{
   ApiError, ErrorCode, normalize_host,
   plan::{Plan, PlanRequest, Run},
-  spec::{BuildSource, Change, RouteSpec, ServiceSpec, Source},
+  spec::{AutoUpdatePolicy, BuildSource, Change, Source},
   symlink::check_relative_entry,
   view::{RouteView, ServiceView},
 };
@@ -34,7 +36,11 @@ use crate::{
 
 use manifest::{MANIFEST_FILE, load_manifest, manifest_path_in_dir};
 pub use manifest::{UpBuildSpec, UpRouteSpec, WharfManifest};
-use preserved::collect_preserved_fields;
+use preserved::{
+  collect_field_disposition, describe_route_owner,
+  empty_service_spec, is_owned_normal_route, merge_build,
+  merge_route, service_route_map,
+};
 use render::{
   default_port_spec, manifest_from_service, render_from_toml,
   render_init_toml, write_manifest_exclusive,
@@ -77,6 +83,10 @@ pub struct UpContext {
   pub manifest: String,
   pub source_sha256: String,
   pub detected: Value,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_switch: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub cleared: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub preserved: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -109,6 +119,8 @@ pub struct UpInitResult {
   pub routes: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub skipped_secret_envs: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub skipped_secret_build_args: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub preserved_online_fields: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,24 +183,15 @@ pub(crate) async fn run(
     print_detected(&prepared.detected);
   }
 
-  let existing_upload =
-    existing.as_ref().and_then(|view| match &view.spec.source {
-      Source::Build(b) => b.upload.as_deref(),
-      _ => None,
-    });
-  let need_upload = existing_upload
-    != Some(prepared.packed.sha256.as_str())
-    || args.apply.apply;
-
   let mut cli_warnings = prepared.warnings;
-  if need_upload {
+  if prepared.has_changes {
     match upload_packed(c, prepared.packed, !j).await {
       Ok(_) => {}
       Err(CliError::Api(e))
         if !args.apply.apply && e.code == ErrorCode::Forbidden =>
       {
         cli_warnings.push(
-          "当前令牌缺少 apply 权限，跳过代码包上传；预览可继续，执行部署需使用含 apply 权限的令牌"
+          "当前令牌缺少上传代码包的 apply 权限，源码包尚未上传到控制面（仅完成预览）；执行部署请改用含 apply 权限的令牌运行 wharf up --apply，不要直接 apply 本计划"
             .into(),
         );
       }
@@ -214,14 +217,25 @@ pub(crate) async fn run(
     }
   }
 
-  if !j
-    && !print::is_quiet()
-    && !prepared.context.preserved.is_empty()
-  {
-    println!(
-      "保持线上现值（{MANIFEST_FILE} 未写出）：{}",
-      prepared.context.preserved.join("、")
-    );
+  if !j && !print::is_quiet() {
+    if let Some(switch) = &prepared.context.source_switch {
+      println!(
+        "【注意：来源切换】服务 {}：{switch}",
+        prepared.context.service
+      );
+    }
+    if !prepared.context.cleared.is_empty() {
+      println!(
+        "将清空（来源或配置切换后不再适用）：{}",
+        prepared.context.cleared.join("、")
+      );
+    }
+    if !prepared.context.preserved.is_empty() {
+      println!(
+        "保持线上现值（{MANIFEST_FILE} 未写出）：{}",
+        prepared.context.preserved.join("、")
+      );
+    }
   }
 
   let ctx = serde_json::to_value(&prepared.context)
@@ -287,6 +301,7 @@ pub(crate) fn init_new_project(
     detected: Some(inspected.detected.summary()),
     routes: Vec::new(),
     skipped_secret_envs: Vec::new(),
+    skipped_secret_build_args: Vec::new(),
     preserved_online_fields: Vec::new(),
     warnings: Vec::new(),
   })
@@ -310,11 +325,13 @@ pub(crate) fn init_from_service(
   }
   let rev = manifest_from_service(service, all_routes)?;
   let route_map = service_route_map(&service.name, all_routes);
-  let preserved = collect_preserved_fields(
+  let preserved = collect_field_disposition(
     &rev.manifest,
     &service.spec,
+    None,
     &route_map,
-  );
+  )
+  .preserved;
   let content = render_from_toml(&service.name, &rev, &preserved)?;
   write_manifest_exclusive(&manifest_path, &content)?;
   Ok(UpInitResult {
@@ -325,6 +342,11 @@ pub(crate) fn init_from_service(
     routes: rev.routes,
     skipped_secret_envs: rev
       .skipped_secret_envs
+      .into_iter()
+      .map(|(k, _)| k)
+      .collect(),
+    skipped_secret_build_args: rev
+      .skipped_secret_build_args
       .into_iter()
       .map(|(k, _)| k)
       .collect(),
@@ -358,6 +380,7 @@ pub(crate) struct PreparedUp {
   pub request: PlanRequest,
   pub context: UpContext,
   pub warnings: Vec<String>,
+  pub has_changes: bool,
 }
 
 struct InspectedProject {
@@ -416,6 +439,46 @@ pub(crate) fn prepare_up(
   all_routes: &[RouteView],
   no_defaults: bool,
 ) -> CliResult<PreparedUp> {
+  // 先校验清单域名归属冲突：已被非本服务普通路由占用的域名直接返回 Conflict，绝不上传或生成计划。
+  if let Some(routes) = &manifest.routes {
+    let all_route_map: BTreeMap<String, &RouteView> = all_routes
+      .iter()
+      .map(|r| (normalize_host(&r.spec.hostname), r))
+      .collect();
+    let mut conflicts = Vec::new();
+    let mut conflict_details = Vec::new();
+    for r in routes {
+      let host = normalize_host(&r.hostname);
+      if let Some(existing_route) = all_route_map.get(&host)
+        && !is_owned_normal_route(name, existing_route)
+      {
+        let owner = describe_route_owner(name, existing_route);
+        conflicts.push(format!("{host}（当前为{owner}）"));
+        conflict_details.push(json!({
+          "hostname": host,
+          "owner": owner,
+        }));
+      }
+    }
+    if !conflicts.is_empty() {
+      let mut message = format!(
+        "{MANIFEST_FILE} 声明的域名已存在且不属于服务 {name} 的普通路由，拒绝生成计划："
+      );
+      for item in &conflicts {
+        message.push_str("\n- ");
+        message.push_str(item);
+      }
+      return Err(
+        ApiError::new(ErrorCode::Conflict, message)
+          .with_details(json!({ "conflicts": conflict_details }))
+          .with_hint(
+            "请改用其他未占用域名，或先通过 wharf route 调整/释放原路由后再运行 wharf up",
+          )
+          .into(),
+      );
+    }
+  }
+
   let old_build = existing.and_then(|v| match &v.spec.source {
     Source::Build(b) => Some(b),
     _ => None,
@@ -442,6 +505,18 @@ pub(crate) fn prepare_up(
   let is_new = existing.is_none();
   let was_compose = existing
     .is_some_and(|v| matches!(v.spec.source, Source::Compose { .. }));
+  let source_switch =
+    existing.and_then(|view| match &view.spec.source {
+      Source::Image(img) => {
+        Some(format!("镜像（{img}）→ 本机源码构建"))
+      }
+      Source::Compose { .. } => Some("Compose → 本机源码构建".into()),
+      Source::Build(b) if b.git.is_some() && b.upload.is_none() => {
+        Some("Git 仓库构建 → 本机源码构建".into())
+      }
+      Source::Build(_) => None,
+    });
+
   let mut spec = match existing {
     Some(view) => {
       let mut spec = view.spec.clone();
@@ -450,6 +525,15 @@ pub(crate) fn prepare_up(
         Source::Build(build),
         false,
       );
+      if was_compose {
+        spec.compose_env = false;
+      }
+      if spec
+        .auto_update_policy
+        .is_some_and(|p| p != AutoUpdatePolicy::Digest)
+      {
+        spec.auto_update_policy = None;
+      }
       spec.server = server.to_string();
       spec
     }
@@ -460,12 +544,14 @@ pub(crate) fn prepare_up(
 
   if let Some(ports) = &manifest.ports {
     spec.ports = ports.clone();
-    spec
-      .port_checks
-      .retain(|pname, _| spec.ports.iter().any(|p| &p.name == pname));
   } else if (is_new || was_compose) && spec.ports.is_empty() {
     spec.ports =
       vec![default_port_spec(inspected.detected.default_port)];
+  }
+  if manifest.ports.is_some() || was_compose {
+    spec
+      .port_checks
+      .retain(|pname, _| spec.ports.iter().any(|p| &p.name == pname));
   }
 
   if let Some(env) = &manifest.env {
@@ -479,6 +565,20 @@ pub(crate) fn prepare_up(
   }
 
   let owned_routes = service_route_map(name, all_routes);
+  let disposition = existing
+    .map(|view| {
+      collect_field_disposition(
+        manifest,
+        &view.spec,
+        Some(&spec),
+        &owned_routes,
+      )
+    })
+    .unwrap_or_default();
+
+  let service_changed = existing.is_none_or(|view| view.spec != spec);
+  let mut routes_changed = false;
+
   let mut changes = vec![Change::UpsertService {
     name: name.to_string(),
     spec,
@@ -494,8 +594,13 @@ pub(crate) fn prepare_up(
     for r in routes {
       let host = normalize_host(&r.hostname);
       declared_hosts.insert(host.clone());
-      let merged_route =
-        merge_route(owned_routes.get(&host).copied(), name, &host, r);
+      let old_route = owned_routes.get(&host).copied();
+      let merged_route = merge_route(old_route, name, &host, r);
+      if r.sso_account.is_some()
+        || old_route.is_none_or(|old| *old != merged_route)
+      {
+        routes_changed = true;
+      }
       changes.push(Change::UpsertRoute {
         spec: merged_route,
         basic_auth: None,
@@ -506,6 +611,18 @@ pub(crate) fn prepare_up(
 
   let mut unlisted_routes = Vec::new();
   let mut warnings = Vec::new();
+  if let Some(switch) = &source_switch {
+    let mut msg = format!(
+      "【来源切换】服务 {name} 将从 {switch}；请确认这符合预期"
+    );
+    if !disposition.cleared.is_empty() {
+      msg.push_str(&format!(
+        "，并将清空不再适用的字段：{}",
+        disposition.cleared.join("、")
+      ));
+    }
+    warnings.push(msg);
+  }
   if manifest.routes.is_some() {
     for host in owned_routes.keys() {
       if !declared_hosts.contains(host) {
@@ -517,18 +634,14 @@ pub(crate) fn prepare_up(
     }
   }
 
-  let preserved = existing
-    .map(|view| {
-      collect_preserved_fields(manifest, &view.spec, &owned_routes)
-    })
-    .unwrap_or_default();
-
   let context = UpContext {
     service: name.to_string(),
     manifest: manifest_path.display().to_string(),
     source_sha256: sha256,
     detected: inspected.detected.summary(),
-    preserved,
+    source_switch,
+    cleared: disposition.cleared,
+    preserved: disposition.preserved,
     unlisted_routes,
   };
 
@@ -541,235 +654,13 @@ pub(crate) fn prepare_up(
     },
     context,
     warnings,
+    has_changes: service_changed || routes_changed,
   })
 }
 
-fn merge_build(
-  old: Option<&BuildSource>,
-  over: Option<&UpBuildSpec>,
-) -> BuildSource {
-  let mut b = BuildSource {
-    upload: None,
-    git: None,
-    ..old.cloned().unwrap_or_default()
-  };
-  let Some(o) = over else {
-    return b;
-  };
-  if let Some(p) = &o.path {
-    b.path = Some(p.clone());
-  }
-  let template_opts = o.template.is_some()
-    || o.base.is_some()
-    || o.install.is_some()
-    || o.start.is_some();
-  if let Some(content) = &o.dockerfile_content {
-    b.dockerfile_content = Some(content.clone());
-    b.dockerfile = None;
-    b.template = None;
-    b.base = None;
-    b.install = None;
-    b.start = None;
-  } else {
-    if let Some(df) = &o.dockerfile {
-      b.dockerfile = Some(df.clone());
-      b.dockerfile_content = None;
-      b.template = None;
-      b.base = None;
-      b.install = None;
-      b.start = None;
-    }
-    if template_opts {
-      b.dockerfile = None;
-      b.dockerfile_content = None;
-      b.target = None;
-    }
-    match o.template.as_deref() {
-      Some("auto") => b.template = None,
-      Some(t) => b.template = Some(t.to_string()),
-      None => {}
-    }
-    if let Some(v) = &o.base {
-      b.base = Some(v.clone());
-    }
-    if let Some(v) = &o.install {
-      b.install = Some(v.clone());
-    }
-    if let Some(v) = &o.start {
-      b.start = Some(v.clone());
-    }
-  }
-  if let Some(v) = &o.target {
-    b.target = Some(v.trim().to_string());
-  }
-  if let Some(v) = &o.push_to {
-    b.push_to = Some(v.trim().to_string());
-  }
-  if let Some(args) = &o.build_args {
-    b.build_args = args.clone();
-  }
-  if let Some(secrets) = &o.build_secrets {
-    b.build_secrets = secrets.clone();
-  }
-  b
-}
-
-fn merge_route(
-  old: Option<&RouteSpec>,
-  service: &str,
-  host: &str,
-  r: &UpRouteSpec,
-) -> RouteSpec {
-  let mut spec = old.cloned().unwrap_or_else(|| RouteSpec {
-    hostname: host.to_string(),
-    service: service.to_string(),
-    ..Default::default()
-  });
-  spec.hostname = host.to_string();
-  spec.service = service.to_string();
-  spec.upstream = None;
-  spec.redirect = None;
-  if let Some(v) = &r.port {
-    spec.port = Some(v.clone());
-  }
-  if let Some(v) = &r.gateway {
-    spec.gateway = Some(v.clone());
-  }
-  if let Some(v) = &r.backup_gateway {
-    spec.backup_gateway = Some(v.clone());
-  }
-  if let Some(v) = r.failover_minutes {
-    spec.failover_minutes = Some(v);
-  }
-  if let Some(v) = r.dns_ttl {
-    spec.dns_ttl = Some(v);
-  }
-  if let Some(v) = r.dns {
-    spec.dns = v;
-  }
-  if let Some(v) = r.link {
-    spec.link = v;
-  }
-  if let Some(v) = r.auth {
-    spec.auth = v;
-  }
-  if let Some(v) = r.internal {
-    spec.internal = v;
-  }
-  if let Some(v) = r.rate_limit {
-    spec.rate_limit = Some(v);
-  }
-  if let Some(v) = r.block_scanners {
-    spec.block_scanners = v;
-  }
-  if let Some(v) = r.cf_origin_only {
-    spec.cf_origin_only = v;
-  }
-  if let Some(v) = r.disabled {
-    spec.disabled = v;
-  }
-  if let Some(v) = r.security_headers {
-    spec.security_headers = v;
-  }
-  if let Some(v) = r.noindex {
-    spec.noindex = v;
-  }
-  if let Some(v) = r.compress {
-    spec.compress = v;
-  }
-  if let Some(v) = r.cache_static {
-    spec.cache_static = v;
-  }
-  if let Some(v) = r.mask_5xx {
-    spec.mask_5xx = v;
-  }
-  if let Some(v) = r.profile {
-    spec.profile = Some(v);
-  }
-  if let Some(v) = &r.default_path {
-    spec.default_path = Some(v.clone());
-  }
-  if let Some(v) = &r.sso {
-    spec.sso = Some(v.clone());
-  }
-  spec
-}
-
-fn service_route_map<'a>(
-  service: &str,
-  all_routes: &'a [RouteView],
-) -> BTreeMap<String, &'a RouteSpec> {
-  all_routes
-    .iter()
-    .filter(|r| {
-      r.spec.service == service
-        && r.spec.upstream.is_none()
-        && r.spec.redirect.is_none()
-        && r.spec.expires_at.is_none()
-    })
-    .map(|r| (normalize_host(&r.spec.hostname), &r.spec))
-    .collect()
-}
-
-fn empty_service_spec(server: String, source: Source) -> ServiceSpec {
-  ServiceSpec {
-    server,
-    source,
-    ports: Vec::new(),
-    env: BTreeMap::new(),
-    volumes: Vec::new(),
-    backup: None,
-    stopped: false,
-    actions: None,
-    monitor: None,
-    start_timeout_secs: None,
-    log_alerts: Vec::new(),
-    port_checks: BTreeMap::new(),
-    heartbeat: None,
-    limits: None,
-    auto_update: false,
-    auto_update_policy: None,
-    auto_update_allow_stateful: false,
-    auto_update_backup: false,
-    update_ignore: Vec::new(),
-    container: None,
-    files: Vec::new(),
-    stop_grace_secs: None,
-    stop_signal: None,
-    init_cmd: None,
-    init_timeout_secs: None,
-    tags: BTreeSet::new(),
-    crash_guard: false,
-    lan: None,
-    extra_hosts: BTreeMap::new(),
-    self_refs: false,
-    compose_env: false,
-    user: None,
-    use_egress: false,
-    networks: BTreeMap::new(),
-    command: None,
-    shm_size: None,
-    cap_add: Vec::new(),
-    ulimits: BTreeMap::new(),
-    init: None,
-    group_add: Vec::new(),
-    hostname: None,
-    tmpfs: BTreeMap::new(),
-    timezone: None,
-    pull_policy: None,
-    log_max: None,
-    container_limits: BTreeMap::new(),
-    extra_logs: Vec::new(),
-    wait_for: BTreeMap::new(),
-    wait_for_timeout_secs: None,
-    restart_schedule: None,
-    display_name: None,
-    group: None,
-    hidden: false,
-    primary_domain: None,
-  }
-}
-
+#[cfg(test)]
+#[path = "up_rework_tests.rs"]
+mod rework_tests;
 #[cfg(test)]
 #[path = "up_tests.rs"]
 mod tests;

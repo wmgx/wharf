@@ -17,6 +17,7 @@ use super::manifest::{
   MANIFEST_FILE, UpBuildSpec, UpRouteSpec, WharfManifest,
   detect_env_plaintext_secret,
 };
+use super::preserved::is_owned_normal_route;
 
 /// 在 TOML 原文中按 `serde_ignored` 路径定位 1-based 行号。
 pub(crate) fn find_key_line(text: &str, path: &str) -> Option<usize> {
@@ -185,6 +186,7 @@ fn parse_dotted_keys(raw: &str) -> Vec<String> {
 pub(crate) struct ReverseBuild {
   pub manifest: WharfManifest,
   pub skipped_secret_envs: Vec<(String, &'static str)>,
+  pub skipped_secret_build_args: Vec<(String, &'static str)>,
   pub warnings: Vec<String>,
   pub routes: Vec<String>,
 }
@@ -240,14 +242,22 @@ pub(crate) fn manifest_from_service(
     }
   }
 
+  let mut safe_build_args = BTreeMap::new();
+  let mut skipped_secret_build_args = Vec::new();
+  for (key, value) in &build_src.build_args {
+    if let Some(reason) = detect_env_plaintext_secret(key, value) {
+      skipped_secret_build_args.push((key.clone(), reason));
+      warnings.push(format!(
+        "构建参数 build.build_args.{key} 的值疑似明文密钥（{reason}），未写入 {MANIFEST_FILE}；建议先 wharf secret set <名> 后改用 build.build_secrets"
+      ));
+    } else {
+      safe_build_args.insert(key.clone(), value.clone());
+    }
+  }
+
   let mut matched_routes: Vec<&RouteView> = all_routes
     .iter()
-    .filter(|r| {
-      r.spec.service == service.name
-        && r.spec.upstream.is_none()
-        && r.spec.redirect.is_none()
-        && r.spec.expires_at.is_none()
-    })
+    .filter(|r| is_owned_normal_route(&service.name, r))
     .collect();
   matched_routes
     .sort_by(|a, b| a.spec.hostname.cmp(&b.spec.hostname));
@@ -264,7 +274,7 @@ pub(crate) fn manifest_from_service(
   let manifest = WharfManifest {
     name: Some(service.name.clone()),
     server: Some(service.spec.server.clone()),
-    build: UpBuildSpec::from_build_source(build_src),
+    build: UpBuildSpec::from_build_source(build_src, safe_build_args),
     ports: (!service.spec.ports.is_empty())
       .then(|| service.spec.ports.clone()),
     env: (!safe_env.is_empty()).then_some(safe_env),
@@ -276,6 +286,7 @@ pub(crate) fn manifest_from_service(
   Ok(ReverseBuild {
     manifest,
     skipped_secret_envs,
+    skipped_secret_build_args,
     warnings,
     routes: route_hosts,
   })
@@ -375,6 +386,16 @@ pub(crate) fn render_from_toml(
     for (key, reason) in &rev.skipped_secret_envs {
       out.push_str(&format!(
         "#   - {key}（{reason}）：建议 wharf secret set <名> 后改为 {key} = \"[[<名>]]\"\n"
+      ));
+    }
+  }
+  if !rev.skipped_secret_build_args.is_empty() {
+    out.push_str(
+      "# 以下线上明文构建参数疑似密钥，已跳过未写出值（wharf up 默认保持线上现值）：\n",
+    );
+    for (key, reason) in &rev.skipped_secret_build_args {
+      out.push_str(&format!(
+        "#   - build.build_args.{key}（{reason}）：建议 wharf secret set <名> 后改用 build.build_secrets\n"
       ));
     }
   }

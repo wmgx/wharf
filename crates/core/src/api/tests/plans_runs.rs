@@ -676,3 +676,330 @@ async fn plan_aggregates_missing_server_accounts_secrets_and_gateway_together()
   assert!(has("account", "no-env-acc"), "{missing:?}");
   assert!(has("account", "no-sso-acc"), "{missing:?}");
 }
+
+#[tokio::test]
+async fn scoped_token_cannot_hijack_or_probe_hidden_routes_via_up_plan()
+ {
+  let s = crate::rules::tests::test_state();
+  let future_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+  s.db
+    .call(|c| {
+      for (kind, name, spec) in [
+        ("server", "s1", json!({"public_ip": "203.0.113.10"})),
+        (
+          "gateway",
+          "edge",
+          json!({"kind": "caddy", "server": "s1", "default": true}),
+        ),
+        (
+          "service",
+          "app",
+          json!({"server": "s1", "source": {"image": "fixture:1"}, "ports": [{"name": "http", "container": 8000}]}),
+        ),
+        (
+          "service",
+          "secret-billing",
+          json!({"server": "s1", "source": {"image": "fixture:1"}, "ports": [{"name": "http", "container": 8000}]}),
+        ),
+        (
+          "route",
+          "svc-b.example.test",
+          json!({"hostname": "svc-b.example.test", "service": "secret-billing", "port": "http", "dns": "manual"}),
+        ),
+        (
+          "route",
+          "ext.example.test",
+          json!({"hostname": "ext.example.test", "upstream": "127.0.0.1:9000", "dns": "manual"}),
+        ),
+        (
+          "route",
+          "redir.example.test",
+          json!({"hostname": "redir.example.test", "redirect": "https://target.example.test", "dns": "manual"}),
+        ),
+        (
+          "route",
+          "share-b.example.test",
+          json!({"hostname": "share-b.example.test", "service": "secret-billing", "port": "http", "dns": "manual", "expires_at": future_ms}),
+        ),
+        (
+          "route",
+          "gone.example.test",
+          json!({"hostname": "gone.example.test", "offline": true, "offline_page": "<h1>maintenance</h1>", "dns": "manual"}),
+        ),
+      ] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: kind.into(),
+            name: name.into(),
+            spec,
+            meta: json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let scoped_auth = || Auth {
+    name: "app-bot".into(),
+    perms: [Perm::Read, Perm::Plan].into(),
+    services: Some(["app".into()].into()),
+    expires_at: None,
+    allowed_from: vec![],
+    human: false,
+  };
+
+  // 受限令牌调用 GET /api/routes 看不到上述任何非本服务路由，不会泄露归属。
+  let Json(visible) = super::super::gateways::list_routes(
+    State(s.clone()),
+    scoped_auth(),
+    Query(super::super::gateways::RouteListQuery::default()),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  assert!(
+    visible.is_empty(),
+    "scoped token leaked routes: {visible:?}"
+  );
+
+  // 受限令牌即使绕过客户端检查直接发 UpsertRoute，控制面也必须以 Forbidden 拦截，
+  // 不得生成计划，且错误文本不得泄露隐藏路由的真实归属。
+  for host in [
+    "svc-b.example.test",
+    "ext.example.test",
+    "redir.example.test",
+    "share-b.example.test",
+    "gone.example.test",
+  ] {
+    let req: PlanRequest = serde_json::from_value(json!({
+      "changes": [{
+        "op": "upsert_route",
+        "spec": {
+          "hostname": host,
+          "service": "app",
+          "port": "http",
+          "dns": "manual"
+        }
+      }]
+    }))
+    .unwrap();
+    let error = make_plan(
+      State(s.clone()),
+      scoped_auth(),
+      Query(BriefQuery::default()),
+      axum::Extension(crate::audit::AuditSlot::default()),
+      HeaderMap::new(),
+      Json(PlanInput::Standard(Box::new(req))),
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert_eq!(
+      error.code,
+      ErrorCode::Forbidden,
+      "host {host}: {error:?}"
+    );
+    let payload = serde_json::to_string(&error).unwrap();
+    for secret_owner in [
+      "secret-billing",
+      "127.0.0.1:9000",
+      "target.example.test",
+      "maintenance",
+      "临时分享",
+    ] {
+      assert!(
+        !payload.contains(secret_owner),
+        "host {host} leaked {secret_owner} in {payload}"
+      );
+    }
+  }
+
+  s.db
+    .call(|c| {
+      let count: i64 = c
+        .query_row("SELECT count(*) FROM plans", [], |r| r.get(0))
+        .map_err(sql_err)?;
+      assert_eq!(count, 0);
+      Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// 验证 `wharf up --init --from` 反向生成后立刻 `wharf up` 提交到 `make_plan_inner` 为零 items。
+///
+/// 跨 crate 等价性由两条测试共同闭环保证：
+/// 1. CLI 侧 `commands::up::tests::reverse_generated_manifest_has_zero_diff_on_immediate_up`
+///    证明：同一服务与路由样例经 `init_from_service` -> 写 `wharf.toml` -> `load_manifest` -> `prepare_up`
+///    产出的 `PlanRequest` 严格满足：`fleet = None`、`partial = None`、`changes = [UpsertService {
+///    name: "demo-api", spec == existing_view.spec, no_defaults: false, adopt: None, pins: None,
+///    commit: None, migrate: None }, UpsertRoute { spec == existing_route.spec, basic_auth: None,
+///    sso_account: None }]`。
+/// 2. 本测试使用与 CLI 侧完全一致的服务与路由配置，先经 `make_plan_inner`（`no_defaults = false`）
+///    落库（触发真实服务默认值与 `frozen_defaults`），再从 `snapshot::load` 读回线上 `ServiceSpec`
+///    与 `RouteSpec`（即 `GET /api/services/{name}` 与 `GET /api/routes` 返回给 CLI 的精确结构），
+///    组装上述等价 `PlanRequest` 再次送入 `make_plan_inner`，断言 `plan.items`、`writes`、`steps` 全部为空。
+#[tokio::test]
+async fn reverse_generated_up_request_produces_zero_plan_items() {
+  crate::gate::with_test_render_context(
+    "test-gate-public-key",
+    "https://core.example.test",
+    async {
+      let s = crate::rules::tests::test_state();
+      s.db
+        .call_credentials(|c, key| {
+          for (kind, name, spec) in [
+            ("server", "s1", json!({"public_ip": "203.0.113.10"})),
+            (
+              "gateway",
+              "edge",
+              json!({"kind": "caddy", "server": "s1", "default": true}),
+            ),
+          ] {
+            db::apply_write(
+              c,
+              &db::Write::Upsert {
+                kind: kind.into(),
+                name: name.into(),
+                spec,
+                meta: json!({}),
+              },
+            )?;
+          }
+          key.put_secret(c, "MY_API_KEY", "fixture-api-key", 1, false)?;
+          key.put_secret(c, "PIP_TOKEN", "fixture-pip-token", 1, false)?;
+          Ok(())
+        })
+        .await
+        .unwrap();
+
+      let sha = "c".repeat(64);
+      let initial_service: wharf_api_types::spec::ServiceSpec =
+        serde_json::from_value(json!({
+          "server": "s1",
+          "source": {
+            "build": {
+              "upload": sha,
+              "template": "python",
+              "base": "python:3.13-slim",
+              "start": "uvicorn main:app --host 0.0.0.0 --port $PORT",
+              "build_args": { "MODE": "prod" },
+              "build_secrets": { "pip": "PIP_TOKEN" }
+            }
+          },
+          "ports": [{ "name": "http", "container": 8000 }],
+          "env": {
+            "APP_ENV": "production",
+            "API_KEY": "[[MY_API_KEY]]",
+            "RAW_DB_PASSWORD": "super-plain-secret-42"
+          },
+          "volumes": [{ "name": "data", "target": "/data" }],
+          "limits": { "memory_mb": 512 },
+          "tags": ["web"],
+          "timezone": "Asia/Shanghai"
+        }))
+        .unwrap();
+      let initial_route: wharf_api_types::spec::RouteSpec =
+        serde_json::from_value(json!({
+          "hostname": "demo.example.test",
+          "service": "demo-api",
+          "port": "http",
+          "dns": "manual",
+          "sso": { "mode": "gate", "skip_paths": ["/health"] },
+          "allow_ips": ["100.64.0.1"]
+        }))
+        .unwrap();
+
+      let seed_req = PlanRequest {
+        changes: vec![
+          wharf_api_types::spec::Change::UpsertService {
+            name: "demo-api".into(),
+            spec: initial_service,
+            no_defaults: false,
+            adopt: None,
+            pins: None,
+            commit: None,
+            migrate: None,
+          },
+          wharf_api_types::spec::Change::UpsertRoute {
+            spec: initial_route,
+            basic_auth: None,
+            sso_account: None,
+          },
+        ],
+        ..Default::default()
+      };
+      let snap = snapshot::load(&s.db).await.unwrap();
+      let seeded =
+        planner::make_plan_inner(&s, seed_req, snap, true, true)
+          .await
+          .unwrap();
+      assert!(!seeded.plan.items.is_empty());
+      let plan_copy = seeded.plan;
+      let writes_copy = seeded.writes;
+      s.db
+        .call_credentials(move |c, key| {
+          let tx = c.transaction().map_err(sql_err)?;
+          apply::apply_writes_with_key(
+            &tx,
+            Some(key),
+            &plan_copy,
+            &writes_copy,
+            true,
+            None,
+          )?;
+          tx.commit().map_err(sql_err)?;
+          Ok(())
+        })
+        .await
+        .unwrap();
+
+      // 读回控制面已存的 ServiceSpec 与 RouteSpec，组装与 CLI 反向生成后立刻 `wharf up` 完全等价的 PlanRequest。
+      let snap = snapshot::load(&s.db).await.unwrap();
+      let stored_service =
+        snap.world.services["demo-api"].spec.clone();
+      let stored_route =
+        snap.world.routes["demo.example.test"].spec.clone();
+      let equivalent_up_req = PlanRequest {
+        changes: vec![
+          wharf_api_types::spec::Change::UpsertService {
+            name: "demo-api".into(),
+            spec: stored_service,
+            no_defaults: false,
+            adopt: None,
+            pins: None,
+            commit: None,
+            migrate: None,
+          },
+          wharf_api_types::spec::Change::UpsertRoute {
+            spec: stored_route,
+            basic_auth: None,
+            sso_account: None,
+          },
+        ],
+        ..Default::default()
+      };
+
+      let replay = planner::make_plan_inner(
+        &s,
+        equivalent_up_req,
+        snap,
+        true,
+        true,
+      )
+      .await
+      .unwrap();
+      assert!(
+        replay.plan.items.is_empty(),
+        "expected zero items, got: {:?}",
+        replay.plan.items
+      );
+      assert!(replay.writes.is_empty());
+      assert!(replay.steps.is_empty());
+    },
+  )
+  .await;
+}
