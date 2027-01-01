@@ -411,6 +411,7 @@ pub(crate) fn build_up_outcome(
 ) -> (UpRun, i32) {
   let service = up.service.clone();
   let run_id = run.run_id.clone();
+  let deploy_succeeded = run.status == RunStatus::Succeeded;
   match outcome {
     UpVerifyOutcome::DeployFailed => (
       UpRun {
@@ -429,7 +430,7 @@ pub(crate) fn build_up_outcome(
         plan,
         run,
         up,
-        deploy_succeeded: run.status == RunStatus::Succeeded,
+        deploy_succeeded,
         verify_skipped: true,
         verify: None,
         error: None,

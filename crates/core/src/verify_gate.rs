@@ -506,15 +506,15 @@ async fn verify_ungated_or_basic_auth_route(
           if ctx.spec.sso.as_ref().is_some_and(|s| s.public) {
             (
               VerifyItemStatus::Skip,
-              "公开站点（sso.public = true），未启用入口门禁".into(),
+              "公开站点（sso.public = true），未启用入口门禁",
             )
           } else if ctx.has_allow_ips && info.status == 403 {
             (
               VerifyItemStatus::Pass,
-              "来源 IP 白名单已生效（HTTP 403）".into(),
+              "来源 IP 白名单已生效（HTTP 403）",
             )
           } else {
-            (VerifyItemStatus::Skip, "未配置门禁".into())
+            (VerifyItemStatus::Skip, "未配置门禁")
           };
         items.push(make_item(
           "gate", ctx.host, g_status, g_detail, None,
