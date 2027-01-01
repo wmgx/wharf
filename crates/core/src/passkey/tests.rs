@@ -248,6 +248,14 @@ fn rp_context_enforces_localhost_or_trusted_https_and_rejects_ip() {
   bad_plain_http
     .insert(header::HOST, "core.example.test".parse().unwrap());
   assert!(resolve_rp_context(peer, &bad_plain_http).is_err());
+
+  let untrusted: IpAddr = "203.0.113.10".parse().unwrap();
+  let mut spoofed = HeaderMap::new();
+  spoofed.insert(header::HOST, "core.example.test".parse().unwrap());
+  spoofed.insert("x-forwarded-proto", "https".parse().unwrap());
+  spoofed
+    .insert("x-forwarded-host", "core.example.test".parse().unwrap());
+  assert!(resolve_rp_context(untrusted, &spoofed).is_err());
 }
 
 #[tokio::test]
@@ -620,7 +628,73 @@ async fn admin_passkey_main_path_and_security_guards() {
   assert_eq!(no_uv_resp.status(), StatusCode::UNAUTHORIZED);
   lockout::clear(LockScope::AdminLogin, "127.0.0.1");
 
-  // 9. 删除前重验密码 + TOTP
+  // 8b. 登录阶段错误 origin 被拒
+  let begin_orig = admin_login_begin(
+    State(s.clone()),
+    ConnectInfo(peer),
+    local_headers(None),
+  )
+  .await
+  .unwrap();
+  let (orig_cookie, orig_started, orig_chal) =
+    parse_challenge(begin_orig).await;
+  let bad_orig_resp = admin_login_finish(
+    State(s.clone()),
+    ConnectInfo(peer),
+    local_headers(Some(&orig_cookie)),
+    Json(LoginFinishRequest {
+      challenge_id: orig_started.challenge_id,
+      credential: dev.assert_login(
+        "localhost",
+        "https://evil.example.test",
+        &orig_chal,
+        &user_handle,
+        true,
+        3,
+      ),
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(bad_orig_resp.status(), StatusCode::UNAUTHORIZED);
+  assert!(
+    extract_cookie_pair(&bad_orig_resp, login::COOKIE).is_none()
+  );
+  lockout::clear(LockScope::AdminLogin, "127.0.0.1");
+
+  // 9. 删除缺密码或 TOTP 被拒，正确密码 + TOTP 才放行
+  reset_totp_step().await;
+  let del_no_pw = admin_delete(
+    State(s.clone()),
+    auth(true),
+    ConnectInfo(peer),
+    local_headers(Some(&session_pair)),
+    Path(created.id.clone()),
+    Json(PasskeyDeleteRequest {
+      password: String::new(),
+      code: code_now(),
+    }),
+  )
+  .await;
+  assert_eq!(del_no_pw.unwrap_err().0.code, ErrorCode::Forbidden);
+  lockout::clear(LockScope::AdminLogin, "127.0.0.1");
+
+  reset_totp_step().await;
+  let del_no_totp = admin_delete(
+    State(s.clone()),
+    auth(true),
+    ConnectInfo(peer),
+    local_headers(Some(&session_pair)),
+    Path(created.id.clone()),
+    Json(PasskeyDeleteRequest {
+      password: pw.into(),
+      code: String::new(),
+    }),
+  )
+  .await;
+  assert_eq!(del_no_totp.unwrap_err().0.code, ErrorCode::Forbidden);
+  lockout::clear(LockScope::AdminLogin, "127.0.0.1");
+
   reset_totp_step().await;
   let Json(deleted) = admin_delete(
     State(s.clone()),

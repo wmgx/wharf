@@ -19,6 +19,7 @@ use super::{
   *,
 };
 use crate::{
+  db::sql_err,
   lockout::{self, LockScope},
   login,
   rules::tests::{TEST_LOCK, reset_memory, test_state},
@@ -192,6 +193,117 @@ async fn sso_user_passkey_gate_oidc_isolation_and_disabled_rejection()
       .is_some()
   );
   assert!(extract_cookie_pair(&gate_done, login::COOKIE).is_none());
+
+  // 4b. 同步型凭据（sign_count == 0）在登录验签与提交之间被删时拒绝签发会话
+  let Json(started2) = self_service::user_register_begin(
+    State(s.clone()),
+    ConnectInfo(peer),
+    local_headers(Some(&sso_pair)),
+    Json(PasskeyRegisterBeginRequest {
+      name: "iPad Synced".into(),
+      password: "AlicePass123!".into(),
+      code: String::new(),
+    }),
+  )
+  .await
+  .unwrap();
+  let chal2 = started2.options["publicKey"]["challenge"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let dev2 = SoftAuthenticator::new(b"alice-cred-sync-2".to_vec());
+  let Json(created2) = self_service::user_register_finish(
+    State(s.clone()),
+    ConnectInfo(peer),
+    local_headers(Some(&sso_pair)),
+    Json(RegisterFinishRequest {
+      challenge_id: started2.challenge_id,
+      credential: dev2.register(
+        "localhost",
+        "http://localhost:7700",
+        &chal2,
+        true,
+        0,
+      ),
+    }),
+  )
+  .await
+  .unwrap();
+  let race_begin = gate_login_begin(
+    State(s.clone()),
+    ConnectInfo(peer),
+    local_headers(None),
+    Json(GateLoginBeginRequest { next: next.into() }),
+  )
+  .await
+  .unwrap();
+  let (_, race_started, race_chal) =
+    parse_challenge(race_begin).await;
+  let race_entry =
+    take_login_challenge(&race_started.challenge_id).unwrap();
+  let race_ctx =
+    resolve_rp_context(peer.ip(), &local_headers(None)).unwrap();
+  let race_wa = race_ctx.webauthn().unwrap();
+  let race_assert = dev2.assert_login(
+    "localhost",
+    "http://localhost:7700",
+    &race_chal,
+    &user_handle,
+    true,
+    0,
+  );
+  let verified = login_flow::verify_discoverable_assertion(
+    &s.db,
+    &race_wa,
+    &race_ctx.rp_id,
+    race_entry.state,
+    &race_assert,
+    true,
+  )
+  .await
+  .ok()
+  .unwrap();
+  let del_sub = user.sub.clone();
+  let del_id = created2.id.clone();
+  s.db
+    .call(move |c| {
+      delete_passkey_on(c, OwnerKind::SsoUser, &del_sub, &del_id)
+    })
+    .await
+    .unwrap();
+  let before_sessions: i64 = s
+    .db
+    .call(|c| {
+      c.query_row("SELECT COUNT(*) FROM sso_user_sessions", [], |r| {
+        r.get(0)
+      })
+      .map_err(sql_err)
+    })
+    .await
+    .unwrap();
+  assert!(
+    login_flow::commit_verified_login(
+      &s.db,
+      verified,
+      true,
+      "127.0.0.1".into(),
+      "",
+    )
+    .await
+    .unwrap()
+    .is_err()
+  );
+  let after_sessions: i64 = s
+    .db
+    .call(|c| {
+      c.query_row("SELECT COUNT(*) FROM sso_user_sessions", [], |r| {
+        r.get(0)
+      })
+      .map_err(sql_err)
+    })
+    .await
+    .unwrap();
+  assert_eq!(before_sessions, after_sessions);
 
   // 5. 停用账号后拒绝登录且不泄露账号状态
   let _ = crate::sso_users::update(
@@ -410,8 +522,9 @@ async fn challenge_purpose_session_binding_expiry_and_reset_admin_cleanup()
   let (exp_cookie, exp_started, exp_chal) =
     parse_challenge(exp_begin).await;
   {
-    let mut map =
-      PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = challenges::PENDING_LOGIN_CHALLENGES
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
     if let Some(item) = map.get_mut(&exp_started.challenge_id) {
       item.expires_at = Instant::now() - Duration::from_secs(1);
     }

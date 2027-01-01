@@ -36,7 +36,8 @@ function CredentialsForm({ mode, onDone: finish }: { mode: "login" | "setup"; on
       !!next &&
       (next.startsWith("/gate/login?") || next.startsWith("/oidc/authorize?")) &&
       !next.startsWith("//") &&
-      !next.includes("\\");
+      !next.includes("\\") &&
+      !/[\u0000-\u001f\u007f]/.test(next);
     if (validNext) window.location.assign(next);
     else finish(session);
   };

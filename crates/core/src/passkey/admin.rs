@@ -11,6 +11,7 @@ use axum::{
   extract::{ConnectInfo, Path, State},
   http::{HeaderMap, Method},
 };
+use rusqlite::params;
 use wharf_api_types::{
   ApiError, ErrorCode,
   view::{
@@ -23,20 +24,21 @@ use wharf_api_types::{
 use crate::{
   api::{ApiResult, AppError},
   auth::{Auth, hash_token, require_same_origin},
-  db::sql_err,
+  db::{self, now_ms, sql_err},
   lockout::{self, LockScope},
   login,
   state::AppState,
 };
 
 use super::{
-  ADMIN_OWNER_KEY, CHALLENGE_TTL, ChallengePurpose, ChallengeState,
-  MAX_PASSKEYS_PER_OWNER, OwnerKind, PendingChallenge,
-  RegisterFinishRequest, clean_name, count_for_owner_on,
-  delete_passkey_on, ensure_admin_uid_on, existing_cred_ids_on,
-  insert_challenge, list_for_owner_on, map_register_err,
-  registration_options_json, rename_passkey_on, resolve_rp_context,
-  save_registered_passkey_on, take_challenge,
+  ADMIN_OWNER_KEY, ADMIN_UID_SETTING, CHALLENGE_TTL,
+  MAX_PASSKEYS_PER_OWNER, OwnerKind, PendingRegisterChallenge,
+  RegisterFinishRequest, RegisterPurpose, clean_name,
+  count_for_owner_on, delete_passkey_on, ensure_admin_uid_on,
+  existing_cred_ids_on, insert_register_challenge, list_for_owner_on,
+  map_register_err, registration_options_json, rename_passkey_on,
+  resolve_rp_context, save_registered_passkey_on,
+  take_register_challenge,
 };
 
 /// 管理员操作通行密钥前的密码 + TOTP（若已启用）二次验证。
@@ -198,20 +200,20 @@ pub async fn admin_register_begin(
   let (options, reg_state) = registration_options_json(
     &webauthn, user_uuid, &username, &username, exclude,
   )?;
-  let challenge_id = insert_challenge(PendingChallenge {
-    purpose: ChallengePurpose::AdminRegister,
-    rp_id: ctx.rp_id,
-    rp_origin: ctx.rp_origin,
-    session_binding: session_hash,
-    expires_at: Instant::now() + CHALLENGE_TTL,
-    state: ChallengeState::Register {
+  let challenge_id =
+    insert_register_challenge(PendingRegisterChallenge {
+      purpose: RegisterPurpose::Admin,
+      rp_id: ctx.rp_id,
+      rp_origin: ctx.rp_origin,
+      session_binding: session_hash,
+      seq: 0,
+      expires_at: Instant::now() + CHALLENGE_TTL,
       state: reg_state,
       owner_kind: OwnerKind::Admin,
       owner_key: ADMIN_OWNER_KEY.into(),
       user_uuid,
       name,
-    },
-  })?;
+    });
   Ok(Json(PasskeyChallengeResponse {
     challenge_id,
     options,
@@ -235,10 +237,11 @@ pub async fn admin_register_finish(
     );
   };
   let ctx = resolve_rp_context(peer.ip(), &headers)?;
-  let entry = take_challenge(&req.challenge_id).ok_or_else(|| {
-    ApiError::invalid("通行密钥注册挑战已过期或已使用，请重试")
-  })?;
-  if entry.purpose != ChallengePurpose::AdminRegister
+  let entry =
+    take_register_challenge(&req.challenge_id).ok_or_else(|| {
+      ApiError::invalid("通行密钥注册挑战已过期或已使用，请重试")
+    })?;
+  if entry.purpose != RegisterPurpose::Admin
     || entry.session_binding != session_hash
     || entry.rp_id != ctx.rp_id
     || entry.rp_origin != ctx.rp_origin
@@ -248,37 +251,62 @@ pub async fn admin_register_finish(
         .into(),
     );
   }
-  let ChallengeState::Register {
-    state: reg_state,
-    owner_kind,
-    owner_key,
-    user_uuid,
-    name,
-  } = entry.state
-  else {
-    return Err(
-      ApiError::new(ErrorCode::Forbidden, "通行密钥挑战用途不匹配")
-        .into(),
-    );
-  };
   let webauthn = ctx.webauthn()?;
   let passkey = webauthn
-    .finish_passkey_registration(&req.credential, &reg_state)
+    .finish_passkey_registration(&req.credential, &entry.state)
     .map_err(map_register_err)?;
   let rp_id = ctx.rp_id;
-  let saved_name = name.clone();
+  let saved_name = entry.name.clone();
+  let owner_kind = entry.owner_kind;
+  let owner_key = entry.owner_key;
+  let user_uuid = entry.user_uuid;
+  let name = entry.name;
   let view = s
     .db
     .call(move |c| {
-      save_registered_passkey_on(
-        c,
+      let tx = c.unchecked_transaction().map_err(sql_err)?;
+      let now = now_ms();
+      let session_alive: bool = tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM sessions WHERE hash = ?1 AND expires_at > ?2)",
+          params![session_hash, now],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+      if !session_alive {
+        return Err(ApiError::new(
+          ErrorCode::Unauthorized,
+          "登录会话已失效，请重新登录",
+        ));
+      }
+      let admin_exists: bool = tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM admin WHERE id = 1)",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+      let admin_uid = db::setting(&tx, ADMIN_UID_SETTING)?;
+      let expected_uid = user_uuid.to_string();
+      if !admin_exists
+        || admin_uid.as_deref() != Some(expected_uid.as_str())
+      {
+        return Err(ApiError::new(
+          ErrorCode::Unauthorized,
+          "管理员状态已变更，请重新登录后再试",
+        ));
+      }
+      let view = save_registered_passkey_on(
+        &tx,
         owner_kind,
         &owner_key,
         user_uuid,
         &saved_name,
         &rp_id,
         &passkey,
-      )
+      )?;
+      tx.commit().map_err(sql_err)?;
+      Ok(view)
     })
     .await?;
   let src = login::source(peer.ip(), &headers);

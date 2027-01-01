@@ -26,18 +26,19 @@ use wharf_api_types::{
 use crate::{
   api::AppError,
   auth::{hash_token, new_token, require_same_origin},
-  db::{Db, now_ms, sql_err},
+  db::{self, Db, now_ms, sql_err},
   lockout::{self, LockScope},
   login,
   state::AppState,
 };
 
 use super::{
-  CHALLENGE_TTL, ChallengePurpose, ChallengeState,
-  GateLoginBeginRequest, LoginFinishRequest, OwnerKind,
-  PendingChallenge, challenge_cookie, challenge_cookie_value,
+  ADMIN_UID_SETTING, CHALLENGE_TTL, GateLoginBeginRequest,
+  LoginFinishRequest, LoginPurpose, OwnerKind, PendingLoginChallenge,
+  challenge_cookie, challenge_cookie_value,
   discoverable_login_options_json, expired_challenge_cookie,
-  insert_challenge, resolve_rp_context, take_challenge, with_cookie,
+  insert_login_challenge, login_source_bucket, resolve_rp_context,
+  take_login_challenge, with_cookie,
 };
 
 struct StoredPasskeyRow {
@@ -50,24 +51,36 @@ struct StoredPasskeyRow {
   sign_count: i64,
 }
 
-enum VerifiedActor {
-  Admin { username: String },
-  SsoUser { username: String },
+pub(super) struct VerifiedAssertion {
+  passkey_id: String,
+  owner_kind: OwnerKind,
+  owner_key: String,
+  user_uuid: String,
+  rp_id: String,
+  old_count: i64,
+  new_count: i64,
+  updated_json: String,
+  actor_hint: String,
 }
 
-enum AuthFail {
+pub(super) enum CommittedSession {
+  Admin { username: String, cookie: String },
+  SsoUser { username: String, cookie: String },
+}
+
+pub(super) enum AuthFail {
   Generic { actor: String },
   CounterAnomaly { actor: String },
 }
 
-async fn verify_discoverable_assertion(
+pub(super) async fn verify_discoverable_assertion(
   db: &Db,
   webauthn: &Webauthn,
   rp_id: &str,
   auth_state: DiscoverableAuthentication,
   credential: &PublicKeyCredential,
   allow_sso_user: bool,
-) -> Result<VerifiedActor, AuthFail> {
+) -> Result<VerifiedAssertion, AuthFail> {
   let unknown = || AuthFail::Generic {
     actor: "未知用户".into(),
   };
@@ -128,13 +141,13 @@ async fn verify_discoverable_assertion(
   if row.user_uuid != user_uuid.to_string() || row.rp_id != rp_id {
     return Err(unknown());
   }
-  let resolved = match row.owner_kind {
+  let actor_name = match row.owner_kind {
     OwnerKind::Admin => {
       let Some((username, _)) = login::admin(db).await.ok().flatten()
       else {
         return Err(unknown());
       };
-      VerifiedActor::Admin { username }
+      username
     }
     OwnerKind::SsoUser => {
       if !allow_sso_user {
@@ -154,14 +167,8 @@ async fn verify_discoverable_assertion(
           actor: user.username,
         });
       }
-      VerifiedActor::SsoUser {
-        username: user.username,
-      }
+      user.username
     }
-  };
-  let actor_name = match &resolved {
-    VerifiedActor::Admin { username }
-    | VerifiedActor::SsoUser { username } => username.clone(),
   };
   let Ok(mut passkey) =
     serde_json::from_str::<Passkey>(&row.credential_json)
@@ -188,40 +195,198 @@ async fn verify_discoverable_assertion(
   if !auth_res.user_verified() {
     return Err(AuthFail::Generic { actor: actor_name });
   }
+  let new_count = i64::from(auth_res.counter());
+  if (row.sign_count > 0 || new_count > 0)
+    && new_count <= row.sign_count
+  {
+    tracing::warn!(
+      passkey_id = %row.id,
+      actor = %actor_name,
+      "检测到通行密钥签名计数未递增，已拒绝登录"
+    );
+    return Err(AuthFail::CounterAnomaly { actor: actor_name });
+  }
   let _ = passkey.update_credential(&auth_res);
   let Ok(updated_json) = serde_json::to_string(&passkey) else {
     return Err(AuthFail::Generic { actor: actor_name });
   };
-  let new_count = i64::from(auth_res.counter());
-  let old_count = row.sign_count;
-  let pk_id = row.id;
-  let now = now_ms();
-  let saved = db
-    .call(move |c| {
-      if old_count > 0 || new_count > 0 {
-        let n = c
+  Ok(VerifiedAssertion {
+    passkey_id: row.id,
+    owner_kind: row.owner_kind,
+    owner_key: row.owner_key,
+    user_uuid: row.user_uuid,
+    rp_id: row.rp_id,
+    old_count: row.sign_count,
+    new_count,
+    updated_json,
+    actor_hint: actor_name,
+  })
+}
+
+/// 单事务原子提交：复查凭据仍在、计数无回退、账号仍启用 → CAS 更新计数 → 写入会话。
+pub(super) async fn commit_verified_login(
+  db: &Db,
+  verified: VerifiedAssertion,
+  allow_sso_user: bool,
+  source: String,
+  secure: &'static str,
+) -> Result<Result<CommittedSession, AuthFail>, ApiError> {
+  db.call(move |c| {
+    let tx = c.unchecked_transaction().map_err(sql_err)?;
+    let cur: Option<(String, String, String, String, i64)> = tx
+      .query_row(
+        "SELECT owner_kind, owner_key, user_uuid, rp_id, sign_count
+         FROM passkeys WHERE id = ?1",
+        [&verified.passkey_id],
+        |r| {
+          Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+          ))
+        },
+      )
+      .optional()
+      .map_err(sql_err)?;
+    let Some((kind_raw, owner_key, user_uuid, rp_id, cur_count)) =
+      cur
+    else {
+      return Ok(Err(AuthFail::Generic {
+        actor: verified.actor_hint,
+      }));
+    };
+    if OwnerKind::parse(&kind_raw) != Some(verified.owner_kind)
+      || owner_key != verified.owner_key
+      || user_uuid != verified.user_uuid
+      || rp_id != verified.rp_id
+    {
+      return Ok(Err(AuthFail::Generic {
+        actor: verified.actor_hint,
+      }));
+    }
+    if cur_count != verified.old_count
+      || ((cur_count > 0 || verified.new_count > 0)
+        && verified.new_count <= cur_count)
+    {
+      tracing::warn!(
+        passkey_id = %verified.passkey_id,
+        actor = %verified.actor_hint,
+        "检测到通行密钥并发签名计数异常，已拒绝登录"
+      );
+      return Ok(Err(AuthFail::CounterAnomaly {
+        actor: verified.actor_hint,
+      }));
+    }
+    let now = now_ms();
+    match verified.owner_kind {
+      OwnerKind::Admin => {
+        let admin_name: Option<String> = tx
+          .query_row(
+            "SELECT username FROM admin WHERE id = 1",
+            [],
+            |r| r.get(0),
+          )
+          .optional()
+          .map_err(sql_err)?;
+        let admin_uid = db::setting(&tx, ADMIN_UID_SETTING)?;
+        let Some(username) = admin_name else {
+          return Ok(Err(AuthFail::Generic {
+            actor: verified.actor_hint,
+          }));
+        };
+        if admin_uid.as_deref() != Some(verified.user_uuid.as_str()) {
+          return Ok(Err(AuthFail::Generic { actor: username }));
+        }
+        let changed = tx
           .execute(
-            "UPDATE passkeys SET credential_json = ?1, sign_count = ?2, last_used_at = ?3
+            "UPDATE passkeys
+             SET credential_json = ?1, sign_count = ?2, last_used_at = ?3
              WHERE id = ?4 AND sign_count = ?5",
-            params![updated_json, new_count, now, pk_id, old_count],
+            params![
+              verified.updated_json,
+              verified.new_count,
+              now,
+              verified.passkey_id,
+              cur_count,
+            ],
           )
           .map_err(sql_err)?;
-        Ok(n == 1)
-      } else {
-        c.execute(
-          "UPDATE passkeys SET credential_json = ?1, last_used_at = ?2 WHERE id = ?3",
-          params![updated_json, now, pk_id],
-        )
-        .map_err(sql_err)?;
-        Ok(true)
+        if changed != 1 {
+          return Ok(Err(AuthFail::CounterAnomaly {
+            actor: username,
+          }));
+        }
+        let cookie =
+          login::insert_session_on(&tx, &source, secure, now)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Ok(CommittedSession::Admin { username, cookie }))
       }
-    })
-    .await
-    .unwrap_or(false);
-  if !saved {
-    return Err(AuthFail::CounterAnomaly { actor: actor_name });
+      OwnerKind::SsoUser => {
+        if !allow_sso_user {
+          return Ok(Err(AuthFail::Generic {
+            actor: verified.actor_hint,
+          }));
+        }
+        let user_row: Option<(String, i64)> = tx
+          .query_row(
+            "SELECT username, enabled FROM sso_users WHERE sub = ?1",
+            [&verified.owner_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+          )
+          .optional()
+          .map_err(sql_err)?;
+        let Some((username, enabled)) = user_row else {
+          return Ok(Err(AuthFail::Generic {
+            actor: verified.actor_hint,
+          }));
+        };
+        if enabled == 0 {
+          return Ok(Err(AuthFail::Generic { actor: username }));
+        }
+        let changed = tx
+          .execute(
+            "UPDATE passkeys
+             SET credential_json = ?1, sign_count = ?2, last_used_at = ?3
+             WHERE id = ?4 AND sign_count = ?5",
+            params![
+              verified.updated_json,
+              verified.new_count,
+              now,
+              verified.passkey_id,
+              cur_count,
+            ],
+          )
+          .map_err(sql_err)?;
+        if changed != 1 {
+          return Ok(Err(AuthFail::CounterAnomaly {
+            actor: username,
+          }));
+        }
+        let cookie = crate::sso_users::insert_sso_session_on(
+          &tx, &username, &source, secure, now,
+        )?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Ok(CommittedSession::SsoUser { username, cookie }))
+      }
+    }
+  })
+  .await
+}
+
+fn challenge_stale_response(
+  clear_cookie: Option<String>,
+) -> Response {
+  let resp = AppError(ApiError::new(
+    ErrorCode::Unauthorized,
+    "登录挑战已过期或被覆盖，请重新点击通行密钥登录",
+  ))
+  .into_response();
+  match clear_cookie {
+    Some(cookie) => with_cookie(resp, cookie),
+    None => resp,
   }
-  Ok(resolved)
 }
 
 async fn login_fail_response(
@@ -307,17 +472,18 @@ pub async fn admin_login_begin(
   let (options, auth_state) =
     discoverable_login_options_json(&webauthn)?;
   let binding_secret = new_token();
-  let challenge_id = insert_challenge(PendingChallenge {
-    purpose: ChallengePurpose::AdminLogin,
+  let source_bucket = login_source_bucket(peer.ip(), &headers);
+  let challenge_id = insert_login_challenge(PendingLoginChallenge {
+    purpose: LoginPurpose::Admin,
     rp_id: ctx.rp_id,
     rp_origin: ctx.rp_origin,
     session_binding: hash_token(&binding_secret),
+    source_bucket,
+    seq: 0,
     expires_at: Instant::now() + CHALLENGE_TTL,
-    state: ChallengeState::Login {
-      state: auth_state,
-      next: None,
-    },
-  })?;
+    state: auth_state,
+    next: None,
+  });
   let cookie = challenge_cookie(&binding_secret, peer.ip(), &headers);
   Ok(with_cookie(
     Json(PasskeyChallengeResponse {
@@ -357,36 +523,32 @@ pub async fn admin_login_finish(
     }
   };
   let Some(binding_raw) = challenge_cookie_value(&headers) else {
-    return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
+    return Ok(challenge_stale_response(Some(clear)));
   };
-  let Some(entry) = take_challenge(&req.challenge_id) else {
-    return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
+  let Some(entry) = take_login_challenge(&req.challenge_id) else {
+    return Ok(challenge_stale_response(Some(clear)));
   };
-  if entry.purpose != ChallengePurpose::AdminLogin
-    || entry.session_binding != hash_token(binding_raw)
+  if entry.purpose != LoginPurpose::Admin
     || entry.rp_id != ctx.rp_id
     || entry.rp_origin != ctx.rp_origin
   {
     return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
   }
-  let ChallengeState::Login {
-    state: auth_state, ..
-  } = entry.state
-  else {
-    return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
-  };
+  if entry.session_binding != hash_token(binding_raw) {
+    return Ok(challenge_stale_response(None));
+  }
   let webauthn = ctx.webauthn()?;
   let verified = match verify_discoverable_assertion(
     &s.db,
     &webauthn,
     &ctx.rp_id,
-    auth_state,
+    entry.state,
     &req.credential,
     false,
   )
   .await
   {
-    Ok(actor) => actor,
+    Ok(v) => v,
     Err(fail) => {
       return Ok(
         login_fail_response(&s, peer.ip(), &headers, &key, fail)
@@ -394,17 +556,32 @@ pub async fn admin_login_finish(
       );
     }
   };
-  let VerifiedActor::Admin { username } = verified else {
+  let src = login::source(peer.ip(), &headers);
+  let secure = login::secure_attr(peer.ip(), &headers);
+  let committed = match commit_verified_login(
+    &s.db,
+    verified,
+    false,
+    src.clone(),
+    secure,
+  )
+  .await?
+  {
+    Ok(committed) => committed,
+    Err(fail) => {
+      return Ok(
+        login_fail_response(&s, peer.ip(), &headers, &key, fail)
+          .await,
+      );
+    }
+  };
+  let CommittedSession::Admin { username, cookie } = committed else {
     return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
   };
-  let src = login::source(peer.ip(), &headers);
   lockout::clear(LockScope::AdminLogin, &key);
   crate::sessions::notify_new(&s, &key, &headers).await;
-  crate::audit::login_event(&s, "login", &username, src.clone())
-    .await;
-  let resp =
-    login::start_session(&s, peer.ip(), &headers, username, src)
-      .await?;
+  crate::audit::login_event(&s, "login", &username, src).await;
+  let resp = login::session_response(username, cookie);
   Ok(with_cookie(resp, clear))
 }
 
@@ -435,17 +612,18 @@ pub async fn gate_login_begin(
   let (options, auth_state) =
     discoverable_login_options_json(&webauthn)?;
   let binding_secret = new_token();
-  let challenge_id = insert_challenge(PendingChallenge {
-    purpose: ChallengePurpose::GateLogin,
+  let source_bucket = login_source_bucket(peer.ip(), &headers);
+  let challenge_id = insert_login_challenge(PendingLoginChallenge {
+    purpose: LoginPurpose::Gate,
     rp_id: ctx.rp_id,
     rp_origin: ctx.rp_origin,
     session_binding: hash_token(&binding_secret),
+    source_bucket,
+    seq: 0,
     expires_at: Instant::now() + CHALLENGE_TTL,
-    state: ChallengeState::Login {
-      state: auth_state,
-      next: Some(req.next),
-    },
-  })?;
+    state: auth_state,
+    next: Some(req.next),
+  });
   let cookie = challenge_cookie(&binding_secret, peer.ip(), &headers);
   Ok(with_cookie(
     Json(PasskeyChallengeResponse {
@@ -485,23 +663,21 @@ pub async fn gate_login_finish(
     }
   };
   let Some(binding_raw) = challenge_cookie_value(&headers) else {
-    return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
+    return Ok(challenge_stale_response(Some(clear)));
   };
-  let Some(entry) = take_challenge(&req.challenge_id) else {
-    return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
+  let Some(entry) = take_login_challenge(&req.challenge_id) else {
+    return Ok(challenge_stale_response(Some(clear)));
   };
-  if entry.purpose != ChallengePurpose::GateLogin
-    || entry.session_binding != hash_token(binding_raw)
+  if entry.purpose != LoginPurpose::Gate
     || entry.rp_id != ctx.rp_id
     || entry.rp_origin != ctx.rp_origin
   {
     return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
   }
-  let ChallengeState::Login {
-    state: auth_state,
-    next: Some(next),
-  } = entry.state
-  else {
+  if entry.session_binding != hash_token(binding_raw) {
+    return Ok(challenge_stale_response(None));
+  }
+  let Some(next) = entry.next else {
     return Ok(unknown_fail(&s, peer.ip(), &headers, &key).await);
   };
   if !crate::sso_users::valid_next(&next) {
@@ -515,13 +691,13 @@ pub async fn gate_login_finish(
     &s.db,
     &webauthn,
     &ctx.rp_id,
-    auth_state,
+    entry.state,
     &req.credential,
     true,
   )
   .await
   {
-    Ok(actor) => actor,
+    Ok(v) => v,
     Err(fail) => {
       return Ok(
         login_fail_response(&s, peer.ip(), &headers, &key, fail)
@@ -530,37 +706,42 @@ pub async fn gate_login_finish(
     }
   };
   let src = login::source(peer.ip(), &headers);
+  let secure = login::secure_attr(peer.ip(), &headers);
+  let committed = match commit_verified_login(
+    &s.db,
+    verified,
+    true,
+    src.clone(),
+    secure,
+  )
+  .await?
+  {
+    Ok(committed) => committed,
+    Err(fail) => {
+      return Ok(
+        login_fail_response(&s, peer.ip(), &headers, &key, fail)
+          .await,
+      );
+    }
+  };
   lockout::clear(LockScope::AdminLogin, &key);
   let mut resp = Json(json!({ "redirect": next })).into_response();
   resp.headers_mut().insert(
     header::REFERRER_POLICY,
     HeaderValue::from_static("no-referrer"),
   );
-  match verified {
-    VerifiedActor::Admin { username } => {
+  match committed {
+    CommittedSession::Admin { username, cookie } => {
       crate::sessions::notify_new(&s, &key, &headers).await;
-      crate::audit::login_event(&s, "login", &username, src.clone())
-        .await;
-      let admin_cookie =
-        login::create_session_cookie(&s, peer.ip(), &headers, src)
-          .await?;
+      crate::audit::login_event(&s, "login", &username, src).await;
       let clear_sso =
         crate::sso_users::expired_sso_cookie(peer.ip(), &headers);
-      resp = with_cookie(resp, admin_cookie);
+      resp = with_cookie(resp, cookie);
       resp = with_cookie(resp, clear_sso);
     }
-    VerifiedActor::SsoUser { username } => {
-      crate::audit::login_event(&s, "login", &username, src.clone())
-        .await;
-      let sso_cookie = crate::sso_users::create_sso_session(
-        &s,
-        username,
-        peer.ip(),
-        &headers,
-        src,
-      )
-      .await?;
-      resp = with_cookie(resp, sso_cookie);
+    CommittedSession::SsoUser { username, cookie } => {
+      crate::audit::login_event(&s, "login", &username, src).await;
+      resp = with_cookie(resp, cookie);
     }
   }
   Ok(with_cookie(resp, clear))

@@ -75,6 +75,7 @@ export function SsoUsers({
   const [totpErr, setTotpErr] = useState<unknown>(null);
   const [pkTarget, setPkTarget] = useState<SsoUserView | null>(null);
   const [pkRows, setPkRows] = useState<PasskeyView[]>([]);
+  const [pkRemoving, setPkRemoving] = useState<PasskeyView | null>(null);
   const [pkBusy, setPkBusy] = useState(false);
   const [pkErr, setPkErr] = useState<unknown>(null);
 
@@ -263,6 +264,7 @@ export function SsoUsers({
   const openPasskeys = async (u: SsoUserView) => {
     setPkTarget(u);
     setPkRows([]);
+    setPkRemoving(null);
     setPkErr(null);
     setPkBusy(true);
     try {
@@ -291,6 +293,7 @@ export function SsoUsers({
     } catch (e) {
       setPkErr(e);
     } finally {
+      setPkRemoving(null);
       setPkBusy(false);
     }
   };
@@ -611,7 +614,15 @@ export function SsoUsers({
         该账号的活跃会话和 OIDC 刷新令牌会立即失效。
       </ConfirmDialog>
 
-      <Dialog open={!!pkTarget} onOpenChange={(open) => !open && setPkTarget(null)}>
+      <Dialog
+        open={!!pkTarget}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPkTarget(null);
+            setPkRemoving(null);
+          }
+        }}
+      >
         <DialogContent aria-describedby={undefined} className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>通行密钥 · {pkTarget?.username}</DialogTitle>
@@ -642,7 +653,7 @@ export function SsoUsers({
                       size="xs"
                       className="text-destructive shrink-0"
                       disabled={pkBusy}
-                      onClick={() => void removeUserPasskey(p.id)}
+                      onClick={() => setPkRemoving(p)}
                     >
                       删除
                     </Button>
@@ -658,6 +669,17 @@ export function SsoUsers({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={!!pkRemoving}
+        title={`删除 ${pkTarget?.username ?? ""} 的通行密钥 ${pkRemoving?.name ?? ""}？`}
+        confirmText="删除"
+        busy={pkBusy}
+        onCancel={() => setPkRemoving(null)}
+        onConfirm={() => {
+          if (pkRemoving) void removeUserPasskey(pkRemoving.id);
+        }}
+      />
     </div>
   );
 }

@@ -4,12 +4,7 @@
 //! - RP ID 严格绑定控制面自身域名（不含端口，不扩大到上级域或下游门禁域）；
 //! - 强制用户验证（UV required）、一次性 5 分钟挑战、绑定会话与用途。
 
-use std::{
-  collections::BTreeMap,
-  net::IpAddr,
-  sync::{LazyLock, Mutex},
-  time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 use axum::{
   http::{HeaderMap, HeaderValue, header},
@@ -32,12 +27,12 @@ use wharf_api_types::{
 };
 
 use crate::{
-  auth::new_token,
   db::{self, now_ms, sql_err},
   login, source_trust,
 };
 
 pub(crate) mod admin;
+pub(crate) mod challenges;
 pub(crate) mod login_flow;
 pub(crate) mod self_service;
 
@@ -50,6 +45,14 @@ pub(crate) use admin::{
   admin_delete, admin_list, admin_register_begin,
   admin_register_finish, admin_rename, sso_user_admin_delete,
   sso_user_admin_list,
+};
+pub(crate) use challenges::{
+  LoginPurpose, PendingLoginChallenge, PendingRegisterChallenge,
+  RegisterPurpose, clear_all_challenges,
+  clear_other_session_challenges, clear_owner_challenges,
+  clear_session_challenges, clear_session_challenges_by_prefix,
+  insert_login_challenge, insert_register_challenge,
+  login_source_bucket, take_login_challenge, take_register_challenge,
 };
 pub(crate) use login_flow::{
   admin_login_begin, admin_login_finish, gate_login_begin,
@@ -75,11 +78,10 @@ CREATE INDEX passkeys_user_uuid_idx ON passkeys (user_uuid);
 "#;
 
 pub(crate) const ADMIN_OWNER_KEY: &str = "admin";
-const ADMIN_UID_SETTING: &str = "passkey.admin_uid";
+pub(crate) const ADMIN_UID_SETTING: &str = "passkey.admin_uid";
 pub(crate) const CHALLENGE_COOKIE: &str = "wharf_pk_chal";
 pub(crate) const CHALLENGE_TTL: Duration =
   Duration::from_secs(5 * 60);
-const MAX_PENDING_CHALLENGES: usize = 1024;
 pub(crate) const MAX_PASSKEYS_PER_OWNER: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,41 +106,6 @@ impl OwnerKind {
     }
   }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChallengePurpose {
-  AdminRegister,
-  SsoUserRegister,
-  AdminLogin,
-  GateLogin,
-}
-
-pub(crate) enum ChallengeState {
-  Register {
-    state: PasskeyRegistration,
-    owner_kind: OwnerKind,
-    owner_key: String,
-    user_uuid: Uuid,
-    name: String,
-  },
-  Login {
-    state: DiscoverableAuthentication,
-    next: Option<String>,
-  },
-}
-
-pub(crate) struct PendingChallenge {
-  pub(crate) purpose: ChallengePurpose,
-  pub(crate) rp_id: String,
-  pub(crate) rp_origin: Url,
-  pub(crate) session_binding: String,
-  pub(crate) expires_at: Instant,
-  pub(crate) state: ChallengeState,
-}
-
-pub(crate) static PENDING_CHALLENGES: LazyLock<
-  Mutex<BTreeMap<String, PendingChallenge>>,
-> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 #[derive(Deserialize)]
 pub struct RegisterFinishRequest {
@@ -302,85 +269,6 @@ pub(crate) fn with_cookie(
     resp.headers_mut().append(header::SET_COOKIE, val);
   }
   resp
-}
-
-pub(crate) fn insert_challenge(
-  entry: PendingChallenge,
-) -> Result<String, ApiError> {
-  let mut map =
-    PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
-  let now = Instant::now();
-  map.retain(|_, item| item.expires_at > now);
-  if map.len() >= MAX_PENDING_CHALLENGES {
-    return Err(ApiError::new(
-      ErrorCode::Busy,
-      "待验证的通行密钥请求太多，请稍后再试",
-    ));
-  }
-  let id = new_token();
-  map.insert(id.clone(), entry);
-  Ok(id)
-}
-
-/// 原子取出一次性挑战：无论后续验证是否成功，该挑战均立即作废防重放。
-pub(crate) fn take_challenge(id: &str) -> Option<PendingChallenge> {
-  let mut map =
-    PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
-  let now = Instant::now();
-  map.retain(|_, item| item.expires_at > now);
-  map.remove(id).filter(|item| item.expires_at > now)
-}
-
-pub(crate) fn clear_all_challenges() {
-  PENDING_CHALLENGES
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
-    .clear();
-}
-
-pub(crate) fn clear_owner_challenges(
-  kind: OwnerKind,
-  owner_key: &str,
-) {
-  let mut map =
-    PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
-  map.retain(|_, item| match &item.state {
-    ChallengeState::Register {
-      owner_kind,
-      owner_key: key,
-      ..
-    } => !(*owner_kind == kind && key == owner_key),
-    ChallengeState::Login { .. } => true,
-  });
-}
-
-pub(crate) fn clear_session_challenges(session_hash: &str) {
-  let mut map =
-    PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
-  map.retain(|_, item| item.session_binding != session_hash);
-}
-
-pub(crate) fn clear_session_challenges_by_prefix(prefix: &str) {
-  let mut map =
-    PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
-  map.retain(|_, item| {
-    !matches!(
-      item.purpose,
-      ChallengePurpose::AdminRegister
-        | ChallengePurpose::SsoUserRegister
-    ) || !item.session_binding.starts_with(prefix)
-  });
-}
-
-pub(crate) fn clear_other_session_challenges(
-  keep_session_hash: &str,
-) {
-  let mut map =
-    PENDING_CHALLENGES.lock().unwrap_or_else(|e| e.into_inner());
-  map.retain(|_, item| {
-    item.purpose != ChallengePurpose::AdminRegister
-      || item.session_binding == keep_session_hash
-  });
 }
 
 fn has_passkeys_table(c: &Connection) -> Result<bool, ApiError> {

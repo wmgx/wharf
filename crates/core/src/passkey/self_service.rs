@@ -15,7 +15,7 @@ use axum::{
   http::{HeaderMap, HeaderValue, Method, StatusCode, header},
   response::{IntoResponse, Response},
 };
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params};
 use wharf_api_types::{
   ApiError, ErrorCode,
   view::{
@@ -28,7 +28,7 @@ use wharf_api_types::{
 use crate::{
   api::{ApiResult, AppError},
   auth::{hash_token, require_same_origin},
-  db::sql_err,
+  db::{now_ms, sql_err},
   gate::{
     passes::{escape_html, html_page},
     response, rt_key,
@@ -40,13 +40,13 @@ use crate::{
 };
 
 use super::{
-  CHALLENGE_TTL, ChallengePurpose, ChallengeState,
-  MAX_PASSKEYS_PER_OWNER, OwnerKind, PendingChallenge,
-  RegisterFinishRequest, clean_name, count_for_owner_on,
-  delete_passkey_on, existing_cred_ids_on, insert_challenge,
-  list_for_owner_on, map_register_err, registration_options_json,
-  rename_passkey_on, resolve_rp_context, save_registered_passkey_on,
-  sso_user_uid, take_challenge,
+  CHALLENGE_TTL, MAX_PASSKEYS_PER_OWNER, OwnerKind,
+  PendingRegisterChallenge, RegisterFinishRequest, RegisterPurpose,
+  clean_name, count_for_owner_on, delete_passkey_on,
+  existing_cred_ids_on, insert_register_challenge, list_for_owner_on,
+  map_register_err, registration_options_json, rename_passkey_on,
+  resolve_rp_context, save_registered_passkey_on, sso_user_uid,
+  take_register_challenge,
 };
 
 pub(crate) const GATE_SCRIPT_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'";
@@ -333,20 +333,20 @@ pub async fn user_register_begin(
     display,
     exclude,
   )?;
-  let challenge_id = insert_challenge(PendingChallenge {
-    purpose: ChallengePurpose::SsoUserRegister,
-    rp_id: ctx.rp_id,
-    rp_origin: ctx.rp_origin,
-    session_binding: session_hash,
-    expires_at: Instant::now() + CHALLENGE_TTL,
-    state: ChallengeState::Register {
+  let challenge_id =
+    insert_register_challenge(PendingRegisterChallenge {
+      purpose: RegisterPurpose::SsoUser,
+      rp_id: ctx.rp_id,
+      rp_origin: ctx.rp_origin,
+      session_binding: session_hash,
+      seq: 0,
+      expires_at: Instant::now() + CHALLENGE_TTL,
       state: reg_state,
       owner_kind: OwnerKind::SsoUser,
       owner_key: user.sub,
       user_uuid,
       name,
-    },
-  })?;
+    });
   Ok(Json(PasskeyChallengeResponse {
     challenge_id,
     options,
@@ -362,10 +362,11 @@ pub async fn user_register_finish(
   require_same_origin(&Method::POST, Some(peer.ip()), &headers)?;
   let (user, session_hash) = require_sso_user(&s, &headers).await?;
   let ctx = resolve_rp_context(peer.ip(), &headers)?;
-  let entry = take_challenge(&req.challenge_id).ok_or_else(|| {
-    ApiError::invalid("通行密钥注册挑战已过期或已使用，请重试")
-  })?;
-  if entry.purpose != ChallengePurpose::SsoUserRegister
+  let entry =
+    take_register_challenge(&req.challenge_id).ok_or_else(|| {
+      ApiError::invalid("通行密钥注册挑战已过期或已使用，请重试")
+    })?;
+  if entry.purpose != RegisterPurpose::SsoUser
     || entry.session_binding != session_hash
     || entry.rp_id != ctx.rp_id
     || entry.rp_origin != ctx.rp_origin
@@ -375,20 +376,9 @@ pub async fn user_register_finish(
         .into(),
     );
   }
-  let ChallengeState::Register {
-    state: reg_state,
-    owner_kind,
-    owner_key,
-    user_uuid,
-    name,
-  } = entry.state
-  else {
-    return Err(
-      ApiError::new(ErrorCode::Forbidden, "通行密钥挑战用途不匹配")
-        .into(),
-    );
-  };
-  if owner_kind != OwnerKind::SsoUser || owner_key != user.sub {
+  if entry.owner_kind != OwnerKind::SsoUser
+    || entry.owner_key != user.sub
+  {
     return Err(
       ApiError::new(ErrorCode::Forbidden, "通行密钥归属不匹配")
         .into(),
@@ -396,15 +386,56 @@ pub async fn user_register_finish(
   }
   let webauthn = ctx.webauthn()?;
   let passkey = webauthn
-    .finish_passkey_registration(&req.credential, &reg_state)
+    .finish_passkey_registration(&req.credential, &entry.state)
     .map_err(map_register_err)?;
   let rp_id = ctx.rp_id;
+  let owner_kind = entry.owner_kind;
+  let owner_key = entry.owner_key;
+  let user_uuid = entry.user_uuid;
+  let name = entry.name;
+  let username = user.username.clone();
   let view = s
     .db
     .call(move |c| {
-      save_registered_passkey_on(
-        c, owner_kind, &owner_key, user_uuid, &name, &rp_id, &passkey,
-      )
+      let tx = c.unchecked_transaction().map_err(sql_err)?;
+      let now = now_ms();
+      let session_alive: bool = tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM sso_user_sessions WHERE hash = ?1 AND username = ?2 AND expires_at > ?3)",
+          params![session_hash, username, now],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+      if !session_alive {
+        return Err(ApiError::new(
+          ErrorCode::Unauthorized,
+          "登录会话已失效，请重新登录",
+        ));
+      }
+      let user_enabled: bool = tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM sso_users WHERE sub = ?1 AND username = ?2 AND enabled = 1)",
+          params![&owner_key, &username],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+      if !user_enabled {
+        return Err(ApiError::new(
+          ErrorCode::Unauthorized,
+          "账号不可用",
+        ));
+      }
+      let view = save_registered_passkey_on(
+        &tx,
+        owner_kind,
+        &owner_key,
+        user_uuid,
+        &name,
+        &rp_id,
+        &passkey,
+      )?;
+      tx.commit().map_err(sql_err)?;
+      Ok(view)
     })
     .await?;
   crate::audit::login_event(

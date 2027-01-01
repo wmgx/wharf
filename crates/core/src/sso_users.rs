@@ -1268,18 +1268,6 @@ fn render_auth_form(
   r
 }
 
-fn sso_session_cookie(
-  token: &str,
-  peer: IpAddr,
-  headers: &HeaderMap,
-) -> String {
-  format!(
-    "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
-    SESSION_TTL.as_secs(),
-    login::secure_attr(peer, headers),
-  )
-}
-
 pub(crate) fn expired_sso_cookie(
   peer: IpAddr,
   headers: &HeaderMap,
@@ -1290,6 +1278,33 @@ pub(crate) fn expired_sso_cookie(
   )
 }
 
+pub(crate) fn insert_sso_session_on(
+  c: &Connection,
+  username: &str,
+  source: &str,
+  secure: &'static str,
+  now: i64,
+) -> Result<String, ApiError> {
+  let token = new_token();
+  let hash = hash_token(&token);
+  let expires = now + SESSION_TTL.as_millis() as i64;
+  c.execute(
+    "DELETE FROM sso_user_sessions WHERE expires_at <= ?1",
+    [now],
+  )
+  .map_err(sql_err)?;
+  c.execute(
+    "INSERT INTO sso_user_sessions (hash, username, created_at, expires_at, source, last_seen_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
+    params![hash, username, now, expires, source],
+  )
+  .map_err(sql_err)?;
+  Ok(format!(
+    "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+    SESSION_TTL.as_secs(),
+  ))
+}
+
 pub(crate) async fn create_sso_session(
   state: &AppState,
   username: String,
@@ -1297,28 +1312,14 @@ pub(crate) async fn create_sso_session(
   headers: &HeaderMap,
   source: String,
 ) -> Result<String, ApiError> {
-  let token = new_token();
-  let hash = hash_token(&token);
+  let secure = login::secure_attr(peer, headers);
   let now = now_ms();
-  let expires = now + SESSION_TTL.as_millis() as i64;
   state
     .db
     .call(move |c| {
-      c.execute(
-        "DELETE FROM sso_user_sessions WHERE expires_at <= ?1",
-        [now],
-      )
-      .map_err(sql_err)?;
-      c.execute(
-        "INSERT INTO sso_user_sessions (hash, username, created_at, expires_at, source, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
-        params![hash, username, now, expires, source],
-      )
-      .map_err(sql_err)?;
-      Ok(())
+      insert_sso_session_on(c, &username, &source, secure, now)
     })
-    .await?;
-  Ok(sso_session_cookie(&token, peer, headers))
+    .await
 }
 
 #[derive(Deserialize)]
