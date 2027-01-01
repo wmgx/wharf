@@ -376,7 +376,7 @@ async fn handshake(
     extra_logs_v1: true,
     build_v3: true,
     files_upload_v2: true,
-    host_files_v1: true,
+    host_files_v2: true,
     host_ops_v1: true,
     service_sessions: true,
     registry_v1: true,

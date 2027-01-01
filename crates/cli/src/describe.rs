@@ -495,7 +495,7 @@ fn effect(
     "task runtime rm" => {
       return ("direct", &["apply", "exec", "confirm"]);
     }
-    "cp" => return ("direct", &["exec", "host"]),
+    "cp" | "edit" => return ("direct", &["exec", "host"]),
     "shell" => return ("direct", &["host", "admin"]),
     "service shell" => return ("direct", &["exec"]),
     "server rename" | "server rm" => return ("direct", &["admin"]),

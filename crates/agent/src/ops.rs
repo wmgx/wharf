@@ -717,7 +717,9 @@ impl Ops {
       AgentOp::Files(op) => {
         if matches!(
           op,
-          wharf_api_types::agent::FilesOp::HostRead { .. }
+          wharf_api_types::agent::FilesOp::HostInspect { .. }
+            | wharf_api_types::agent::FilesOp::HostMkdir { .. }
+            | wharf_api_types::agent::FilesOp::HostRead { .. }
             | wharf_api_types::agent::FilesOp::HostWrite { .. }
             | wharf_api_types::agent::FilesOp::HostAbort { .. }
         ) {

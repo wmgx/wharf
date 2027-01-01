@@ -87,7 +87,10 @@ pub(crate) async fn file(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
   }
-  let mount = if matches!(op, FilesOp::HostRead { .. }) {
+  let mount = if matches!(
+    op,
+    FilesOp::HostRead { .. } | FilesOp::HostInspect { .. }
+  ) {
     host_mount()
   } else {
     "type=bind,src=/,dst=/host"
@@ -136,12 +139,15 @@ pub(crate) fn file_cli() -> anyhow::Result<()> {
     .read_to_end(&mut input)?;
   let op: FilesOp = serde_json::from_slice(&input)?;
   let value = crate::files::handle_host(Path::new("/host"), op);
-  let json = serde_json::to_vec(&value)?;
+  let json = serde_json::to_string(&value)?;
   let mut stdout = std::io::stdout().lock();
   // 辅助容器输出按行限长，文件分块可能比一行大。
-  for chunk in json.chunks(8192) {
-    stdout.write_all(chunk)?;
+  let mut rest = json.as_str();
+  while !rest.is_empty() {
+    let (chunk, tail) = rest.split_at(rest.floor_char_boundary(8192));
+    stdout.write_all(chunk.as_bytes())?;
     stdout.write_all(b"\n")?;
+    rest = tail;
   }
   Ok(())
 }

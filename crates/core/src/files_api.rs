@@ -19,7 +19,7 @@ use wharf_api_types::{
   agent::{
     AgentOp, FILE_CHUNK, FileChunk, FileEntry, FileGrepResult,
     FileMkdirResult, FileMvResult, FileRmResult, FileTailResult,
-    FileVersion, FilesOp,
+    FileVersion, FilesOp, HostWriteOptions,
   },
   view::Perm,
 };
@@ -327,7 +327,15 @@ pub async fn upload(
   crate::crash_guard::require_data_writable(&s, &name).await?;
   let server = server_of(&s, &name).await?;
   crate::pending::source_changed(&s, &name).await?;
-  upload_file(s, server, Some(name), q.path, body).await
+  upload_file(
+    s,
+    server,
+    Some(name),
+    q.path,
+    body,
+    HostWriteOptions::default(),
+  )
+  .await
 }
 
 pub(crate) async fn upload_file(
@@ -336,6 +344,7 @@ pub(crate) async fn upload_file(
   service: Option<String>,
   path: String,
   body: Body,
+  options: HostWriteOptions,
 ) -> ApiResult<serde_json::Value> {
   let upload_id =
     if service.is_none() || s.hub.supports_files_upload_v2(&server) {
@@ -374,6 +383,7 @@ pub(crate) async fn upload_file(
         upload: upload_id.clone(),
       },
       None => FilesOp::HostWrite {
+        options: options.clone(),
         path: path.clone(),
         offset,
         data,
@@ -404,6 +414,11 @@ pub(crate) async fn upload_file(
       return Err(ApiError::invalid("文件超过 100 MiB 上限").into());
     }
     total += frame.len();
+    if options.edit_sha256.is_some() && total > 1 << 20 {
+      return Err(
+        ApiError::invalid("编辑文件超过 1 MiB 上限").into(),
+      );
+    }
     let mut rest = frame.as_ref();
     while !rest.is_empty() {
       if buf.len() == chunk_size {

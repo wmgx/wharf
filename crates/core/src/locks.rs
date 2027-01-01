@@ -141,6 +141,7 @@ impl LockState {
 
 pub enum LockSpec {
   Global,
+  HostFile(String, PathBuf),
   Apply {
     services: BTreeSet<String>,
     block_backups: bool,
@@ -167,6 +168,9 @@ impl LockSpec {
   fn conflicts(&self, other: &Self) -> bool {
     use LockSpec::*;
     match (self, other) {
+      // 不同文件可并发传输，和原来一样排斥其他运维操作。
+      (HostFile(s, a), HostFile(t, b)) => s == t && a == b,
+      (HostFile(..), _) | (_, HostFile(..)) => true,
       (Global, _) | (_, Global) => true,
       (
         Apply { .. } | CoreMaintenance,
@@ -314,10 +318,9 @@ impl OpLocks {
       .held
       .values()
       .any(|held| {
-        held
-          .specs
-          .iter()
-          .any(|spec| matches!(spec, LockSpec::Global))
+        held.specs.iter().any(|spec| {
+          matches!(spec, LockSpec::Global | LockSpec::HostFile(..))
+        })
       })
   }
 

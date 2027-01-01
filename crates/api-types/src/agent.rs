@@ -239,7 +239,7 @@ pub enum AgentMsg {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     files_upload_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    host_files_v1: bool,
+    host_files_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_ops_v1: bool,
     /// 支持服务容器终端会话列表与手动结束。
@@ -1008,10 +1008,56 @@ pub struct PackedUpload {
   pub files: usize,
 }
 
-/// 路径都相对于 `/srv/<service>/`，不能跳出去（含符号链接）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostInspect {
+  Stat,
+  List,
+  Hash,
+}
+
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKind {
+  File,
+  Dir,
+  Link,
+  Special,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HostEntry {
+  pub name: String,
+  pub kind: HostKind,
+  pub size: u64,
+  pub exec: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sha256: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostWriteOptions {
+  #[serde(default)]
+  pub exec: Option<u32>,
+  #[serde(default)]
+  pub edit_sha256: Option<String>,
+}
+
+/// Host 操作使用宿主机绝对路径，其余相对于 `/srv/<service>/`。都不跟随符号链接。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum FilesOp {
+  HostInspect {
+    path: String,
+    inspect: HostInspect,
+  },
+  HostMkdir {
+    path: String,
+  },
   HostRead {
     path: String,
     offset: u64,
@@ -1024,6 +1070,8 @@ pub enum FilesOp {
     data: String,
     last: bool,
     upload: String,
+    #[serde(default)]
+    options: HostWriteOptions,
   },
   HostAbort {
     path: String,
