@@ -196,6 +196,8 @@ fn parse_cloud_init(data: &[u8]) -> Option<AliyunIdentity> {
   }
   #[derive(serde::Deserialize)]
   struct Source {
+    // 文件里是 meta-data，cloud-init query 显示为 meta_data。
+    #[serde(rename = "meta-data", alias = "meta_data")]
     meta_data: Metadata,
   }
   #[derive(serde::Deserialize)]
@@ -723,7 +725,7 @@ mod tests {
 
   #[test]
   fn cloud_init_only_reports_valid_instance_identity() {
-    let mut cache = serde_json::json!({"ds":{"meta_data":{
+    let mut cache = serde_json::json!({"ds":{"meta-data":{
       "owner-account-id":"1234567890123456", "region-id":"cn-test",
       "instance-id":"i-s1", "public-keys":["private fixture"]
     }}});
@@ -740,10 +742,10 @@ mod tests {
       ("instance-id", "i-X"),
     ] {
       let mut invalid = cache.clone();
-      invalid["ds"]["meta_data"][key] = bad.into();
+      invalid["ds"]["meta-data"][key] = bad.into();
       assert!(parse(&invalid).is_none());
     }
-    cache["ds"]["meta_data"]["instance-id"] = serde_json::Value::Null;
+    cache["ds"]["meta-data"]["instance-id"] = serde_json::Value::Null;
     assert!(parse(&cache).is_none());
   }
 
