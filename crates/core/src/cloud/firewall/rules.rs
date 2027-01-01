@@ -313,9 +313,12 @@ fn desired(
     }
     _ => return Err(invalid("请选择 TCP、UDP 或全部协议")),
   };
-  let priority = match input.priority {
-    110 if original.and_then(priority) == Some(110) => 100,
-    n @ 1..=100 => n,
+  let priority = match (original.and_then(priority), input.priority) {
+    (Some(110), 100 | 110) => 100,
+    (Some(110), _) => {
+      return Err(invalid("云端默认规则首次修改时优先级须为 100"));
+    }
+    (_, n @ 1..=100) => n,
     _ => return Err(invalid("优先级范围为 1–100")),
   };
   if input.description.chars().count() > 512 {

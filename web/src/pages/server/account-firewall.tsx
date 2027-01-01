@@ -152,10 +152,10 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
         {group.rules.map((r) => {
           const [lo, hi = lo] = r.ports.split("-").map(Number);
           const used = exposure?.ports?.some((p) => (r.proto === "all" || p.proto === r.proto) && lo <= p.port && p.port <= hi);
-          const usage = !exposure?.checked_at ? "尚未核对" : used ? "有程序在用" : "没有程序在用";
+          const usage = !exposure?.checked_at || exposure.outdated ? "尚未核对" : used ? "本机有程序在用" : "本机没有程序在用";
           return <div key={r.choice} className="space-y-1.5 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono">{r.policy === "allow" ? "允许" : "拒绝"} {r.proto === "all" ? "全部协议" : r.proto + "/" + r.ports}</span>
+              <span className="font-mono">{r.policy === "allow" ? "允许" : r.policy === "deny" ? "拒绝" : "未知"} {r.proto === "all" ? "全部协议" : r.proto + "/" + r.ports}</span>
               <span className="text-meta text-muted-foreground">优先级 {r.priority}</span>
             </div>
             <p>来源 {r.source}{r.source_ports && " · 源端口 " + r.source_ports}{r.destination && " · 目标 " + r.destination}</p>
@@ -172,18 +172,18 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
         })}
       </section>;
     })}
-    {draft && <RuleDialog group={draft.group.name} value={draft.value} modifying={!!draft.rule}
+    {draft && <RuleDialog group={draft.group.name} value={draft.value} rule={draft.rule}
       change={(value) => edit({ ...draft, value })} close={() => edit(undefined)}
       preview={() => preview(draft.group, draft.rule, draft.value)} />}
   </>;
 }
 
-function RuleDialog({ group, value, modifying, change, close, preview }: {
-  group: string; value: FirewallRule; modifying: boolean; change: (v: FirewallRule) => void; close: () => void; preview: () => void;
+function RuleDialog({ group, value, rule, change, close, preview }: {
+  group: string; value: FirewallRule; rule?: Ingress; change: (v: FirewallRule) => void; close: () => void; preview: () => void;
 }) {
   return <Dialog open onOpenChange={(open) => !open && close()}>
     <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto wrap-anywhere" aria-describedby={undefined}>
-      <DialogHeader><DialogTitle>{modifying ? "修改" : "新增"}入站规则 · {group}</DialogTitle></DialogHeader>
+      <DialogHeader><DialogTitle>{rule ? "修改" : "新增"}入站规则 · {group}</DialogTitle></DialogHeader>
       <Field label="协议" htmlFor="fw-proto">
         <AppSelect id="fw-proto" value={value.proto} onValueChange={(proto) => change({ ...value, proto, ports: proto === "all" ? "1-65535" : value.proto === "all" ? "" : value.ports })}
           options={[{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "all", label: "全部协议" }]} />
@@ -203,8 +203,8 @@ function RuleDialog({ group, value, modifying, change, close, preview }: {
       </Field>
       <details className="min-w-0 space-y-2">
         <summary className="cursor-pointer text-body">更多</summary>
-        <Field label="优先级" htmlFor="fw-priority" help="1–100，数字越小越优先">
-          <Input id="fw-priority" type="number" min={1} max={100} value={value.priority || ""} onChange={(e) => change({ ...value, priority: Number(e.target.value) })} />
+        <Field label="优先级" htmlFor="fw-priority" help={rule?.priority === 110 ? "默认规则首次修改时按 100 写入" : "1–100，数字越小越优先"}>
+          <Input id="fw-priority" type="number" min={1} max={100} disabled={rule?.priority === 110} value={value.priority || ""} onChange={(e) => change({ ...value, priority: Number(e.target.value) })} />
         </Field>
       </details>
       <DialogFooter>
