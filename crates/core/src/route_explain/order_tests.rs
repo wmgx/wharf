@@ -1,8 +1,12 @@
 //! 把 `route explain` 推演顺序与 `render.rs` 真实渲染出的 Caddyfile 指令执行顺序绑定。
 
+use std::{cmp::Reverse, collections::BTreeMap};
+
 use serde_json::json;
 use wharf_api_types::{
-  route_explain::{RouteExplainHeader, RouteExplainRequest},
+  route_explain::{
+    RouteExplainHeader, RouteExplainOutcomeKind, RouteExplainRequest,
+  },
   view::IpBanScopeKind,
 };
 
@@ -77,7 +81,9 @@ fn parse_rendered_caddy_order(
     .iter()
     .position(|l| l.trim() == site_header)
     .unwrap_or_else(|| panic!("找不到站点块 {host}"));
-  let mut found: Vec<(&str, &'static str, usize)> = Vec::new();
+  let mut named_single_paths: BTreeMap<&str, &str> = BTreeMap::new();
+  let mut found: Vec<(&str, &'static str, Option<&str>, usize)> =
+    Vec::new();
   let mut site_depth = 1usize;
   let mut heredoc_end: Option<&str> = None;
   let mut i = start + 1;
@@ -95,7 +101,7 @@ fn parse_rendered_caddy_order(
       if site_depth == 1
         && trimmed.starts_with("respond <<WHARF_ERROR_PAGE")
       {
-        found.push(("respond", "offline", i));
+        found.push(("respond", "offline", None, i));
       }
       i += 1;
       continue;
@@ -104,77 +110,105 @@ fn parse_rendered_caddy_order(
       heredoc_end = Some("WHARF_WELL_KNOWN");
       if site_depth == 1 && trimmed.starts_with("respond @wharf_wk_")
       {
-        found.push(("respond", "well_known", i));
+        found.push(("respond", "well_known", None, i));
       }
       i += 1;
       continue;
     }
     if site_depth == 1 {
+      if trimmed.starts_with('@') {
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if let [name, "path", single] = parts.as_slice() {
+          named_single_paths.insert(*name, *single);
+        }
+      }
       let item = match trimmed {
         "abort" | "abort @wharf_non_cf" => {
-          Some(("abort", "cf_origin_only"))
+          Some(("abort", "cf_origin_only", None))
         }
         "abort @wharf_core_outside" => {
-          Some(("abort", "core_mesh_only"))
+          Some(("abort", "core_mesh_only", None))
         }
-        "abort @wharf_ban" => Some(("abort", "ip_ban")),
-        "abort @wharf_expired" => Some(("abort", "share_expired")),
-        "abort @wharf_outside" => Some(("abort", "internal_only")),
-        "import wharf_disabled" => Some(("respond", "disabled")),
-        "import wharf_offline" => Some(("respond", "offline")),
+        "abort @wharf_ban" => Some(("abort", "ip_ban", None)),
+        "abort @wharf_expired" => {
+          Some(("abort", "share_expired", None))
+        }
+        "abort @wharf_outside" => {
+          Some(("abort", "internal_only", None))
+        }
+        "import wharf_disabled" => {
+          Some(("respond", "disabled", None))
+        }
+        "import wharf_offline" => Some(("respond", "offline", None)),
         "respond 403" | "respond @wharf_allow_ips 403" => {
-          Some(("respond", "allow_ips"))
+          Some(("respond", "allow_ips", None))
         }
         "respond @wharf_internal_paths 403" => {
-          Some(("respond", "internal_paths"))
+          Some(("respond", "internal_paths", None))
         }
         "respond @wharf_disallow_method 405" => {
-          Some(("respond", "allow_methods"))
+          Some(("respond", "allow_methods", None))
         }
         "respond @wharf_bad_referer 403" => {
-          Some(("respond", "allow_referers"))
+          Some(("respond", "allow_referers", None))
         }
         "respond @wharf_cors_preflight 204" => {
-          Some(("respond", "cors"))
+          Some(("respond", "cors", None))
         }
         "import wharf_scanners" => {
-          Some(("respond", "block_scanners"))
+          Some(("respond", "block_scanners", None))
         }
-        "rate_limit {" => Some(("rate_limit", "rate_limit")),
-        "wharf_sso {" => Some(("wharf_sso", "sso_gate")),
-        "wharf_bearer {" => Some(("wharf_bearer", "oidc_bearer")),
-        "basic_auth {" => Some(("basic_auth", "basic_auth")),
-        "handle @wharf_site {" => {
-          Some(("handle", "gate_site_endpoints"))
+        "rate_limit {" => Some(("rate_limit", "rate_limit", None)),
+        "wharf_sso {" => Some(("wharf_sso", "sso_gate", None)),
+        "wharf_bearer {" => {
+          Some(("wharf_bearer", "oidc_bearer", None))
         }
-        "handle / {" => Some(("handle", "default_path")),
+        "basic_auth {" => Some(("basic_auth", "basic_auth", None)),
+        "handle @wharf_site {" => Some((
+          "handle",
+          "gate_site_endpoints",
+          named_single_paths.get("@wharf_site").copied(),
+        )),
+        "handle / {" => Some(("handle", "default_path", Some("/"))),
         s if s.starts_with("redir ") => {
-          Some(("redir", "site_redirect"))
+          Some(("redir", "site_redirect", None))
         }
         s if s.starts_with("respond @wharf_deny_path ") => {
-          Some(("respond", "deny_paths"))
+          Some(("respond", "deny_paths", None))
         }
         s if s.starts_with("wharf_inflight ") => {
-          Some(("wharf_inflight", "max_in_flight"))
+          Some(("wharf_inflight", "max_in_flight", None))
         }
         s if s.starts_with("reverse_proxy /") => {
-          Some(("reverse_proxy", "path_routes"))
+          let single = s.split_whitespace().nth(1);
+          Some(("reverse_proxy", "path_routes", single))
         }
         s if s.starts_with("reverse_proxy ") => {
-          Some(("reverse_proxy", "primary_upstream"))
+          Some(("reverse_proxy", "primary_upstream", None))
         }
         s if s.starts_with("handle ") && s.ends_with('{') => {
+          let matcher = s
+            .strip_prefix("handle ")
+            .and_then(|rest| rest.strip_suffix('{'))
+            .map(str::trim);
+          let single = matcher.and_then(|m| {
+            if m.starts_with('/') {
+              Some(m)
+            } else {
+              named_single_paths.get(m).copied()
+            }
+          });
           let mut sub_depth = 1usize;
           let mut j = i + 1;
           let mut kind = None;
           while j < lines.len() && sub_depth > 0 {
             let sub = lines[j].trim();
             if sub.starts_with("redir ") {
-              kind = Some(("handle", "path_redirects"));
+              kind = Some(("handle", "path_redirects", single));
             } else if sub.starts_with("reverse_proxy ")
               && kind.is_none()
             {
-              kind = Some(("handle", "path_routes"));
+              kind = Some(("handle", "path_routes", single));
             }
             if sub.ends_with('{') {
               sub_depth += 1;
@@ -187,8 +221,8 @@ fn parse_rendered_caddy_order(
         }
         _ => None,
       };
-      if let Some((dir, rule)) = item {
-        found.push((dir, rule, i));
+      if let Some((dir, rule, single_path)) = item {
+        found.push((dir, rule, single_path, i));
       }
     }
     if trimmed.ends_with('{') {
@@ -199,13 +233,17 @@ fn parse_rendered_caddy_order(
     i += 1;
   }
 
-  found.sort_by_key(|(dir, _, line)| {
+  found.sort_by_key(|(dir, _, single_path, line)| {
     let rank =
       order.iter().position(|&d| d == *dir).unwrap_or(order.len());
-    (rank, *line)
+    let path_rank = match single_path {
+      Some(p) => (0u8, Reverse(p.len())),
+      None => (1u8, Reverse(0usize)),
+    };
+    (rank, path_rank, *line)
   });
   let mut rules = Vec::new();
-  for (_, rule, _) in found {
+  for (_, rule, _, _) in found {
     if rules.last() != Some(&rule) {
       rules.push(rule);
     }
@@ -365,4 +403,136 @@ fn explain_order_matches_rendered_caddyfile_order() {
     .map(|s| s.rule.as_str())
     .collect();
   assert_eq!(explained_dis, rendered_dis);
+}
+
+#[test]
+fn cross_length_handles_match_caddy_sort_routes() {
+  let (mut world, net) = base_world();
+  let cross_host = "cross.example.test";
+  add_route(
+    &mut world,
+    serde_json::from_value(json!({
+      "hostname": cross_host,
+      "service": "app",
+      "default_path": "/ui/",
+      "path_redirects": [
+        { "from": "/api/*", "to": "/v2/*" }
+      ],
+      "paths": [
+        { "path": "/api/v1/*", "service": "api", "strip_prefix": true }
+      ]
+    }))
+    .unwrap(),
+  );
+  let catchall_host = "catchall.example.test";
+  add_route(
+    &mut world,
+    serde_json::from_value(json!({
+      "hostname": catchall_host,
+      "service": "app",
+      "default_path": "/ui/",
+      "paths": [
+        { "path": "/*", "service": "api" }
+      ]
+    }))
+    .unwrap(),
+  );
+
+  let rendered = gateway_render(&world, &net, "gw1").unwrap();
+  let rendered_cross =
+    parse_rendered_caddy_order(&rendered.config, cross_host);
+  assert_eq!(
+    rendered_cross,
+    [
+      "path_routes",
+      "path_redirects",
+      "default_path",
+      "primary_upstream"
+    ]
+  );
+
+  // 未命中任何 handle 时，步骤顺序与 Caddy sortRoutes 完全一致。
+  let miss_view = explain(
+    &world,
+    &net,
+    RouteExplainRequest {
+      url: format!("https://{cross_host}/home"),
+      ..Default::default()
+    },
+  );
+  let miss_order: Vec<&str> = miss_view
+    .steps
+    .iter()
+    .filter(|s| s.rule != "gateway_failover")
+    .map(|s| s.rule.as_str())
+    .collect();
+  assert_eq!(miss_order, rendered_cross);
+
+  // /api/v1/*（长 9）排在 /api/*（长 6）前，实际转发上游而非 301 跳转。
+  let api_v1 = explain(
+    &world,
+    &net,
+    RouteExplainRequest {
+      url: format!("https://{cross_host}/api/v1/users"),
+      ..Default::default()
+    },
+  );
+  assert_eq!(
+    api_v1.destination.kind,
+    RouteExplainOutcomeKind::Upstream
+  );
+  assert_eq!(api_v1.destination.service.as_deref(), Some("api"));
+  assert_eq!(
+    api_v1.destination.upstream_path.as_deref(),
+    Some("/users")
+  );
+  assert_eq!(
+    api_v1
+      .steps
+      .iter()
+      .filter(|s| s.rule != "gateway_failover")
+      .map(|s| s.rule.as_str())
+      .collect::<Vec<_>>(),
+    ["path_routes"]
+  );
+
+  // /api/v2/users 跳过 /api/v1/* 后命中 /api/* 跳转。
+  let api_v2 = explain(
+    &world,
+    &net,
+    RouteExplainRequest {
+      url: format!("https://{cross_host}/api/v2/users"),
+      ..Default::default()
+    },
+  );
+  assert_eq!(
+    api_v2.destination.kind,
+    RouteExplainOutcomeKind::Redirect
+  );
+  assert_eq!(api_v2.destination.http_status, Some(301));
+  assert_eq!(
+    api_v2.destination.target.as_deref(),
+    Some("/v2/v2/users")
+  );
+
+  // handle /*（长 2）排在 handle /（长 1）前，访问根路径应转发到 api 而非 default_path 302。
+  let rendered_catchall =
+    parse_rendered_caddy_order(&rendered.config, catchall_host);
+  assert_eq!(
+    rendered_catchall,
+    ["path_routes", "default_path", "primary_upstream"]
+  );
+  let root = explain(
+    &world,
+    &net,
+    RouteExplainRequest {
+      url: format!("https://{catchall_host}/"),
+      ..Default::default()
+    },
+  );
+  assert_eq!(
+    root.destination.kind,
+    RouteExplainOutcomeKind::Upstream
+  );
+  assert_eq!(root.destination.service.as_deref(), Some("api"));
 }

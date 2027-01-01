@@ -39,6 +39,8 @@ mod routing;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod tests;
 
 use input::{BearerCredKind, sanitize_referer_origin};

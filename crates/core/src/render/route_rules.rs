@@ -297,20 +297,23 @@ pub(crate) fn expand_guard_paths(paths: &[String]) -> Vec<String> {
   out
 }
 
-/// 与 Caddy `path` 匹配器一致的路径匹配（支持精确匹配、前缀 `/*`、后缀 `*.ext` 与通用 `*` 通配）。
+/// 与 Caddy `path` 匹配器一致的 ASCII 大小写不敏感路径匹配（仅用于 `route explain`）。
+/// 调用方应先将请求路径按 Caddy `MatchPath` 规则完成非 `%2F` 解码与 `//` 清洗。
 pub(crate) fn caddy_path_matches(
   pattern: &str,
   req_path: &str,
 ) -> bool {
-  if !pattern.contains('*') {
-    return req_path == pattern;
+  let pat = pattern.to_ascii_lowercase();
+  let path = req_path.to_ascii_lowercase();
+  if !pat.contains('*') {
+    return path == pat;
   }
-  let mut parts = pattern.split('*');
+  let mut parts = pat.split('*');
   let first = parts.next().unwrap_or("");
-  if !req_path.starts_with(first) {
+  if !path.starts_with(first) {
     return false;
   }
-  let mut rest = &req_path[first.len()..];
+  let mut rest = &path[first.len()..];
   let Some(last) = parts.next_back() else {
     return true;
   };

@@ -113,7 +113,7 @@ pub(super) fn collect_modifiers(
       detail: parts.join("；"),
     });
   }
-  if site.compress {
+  if proxied && site.compress {
     let detail = if route_rules::effective_compress(site) {
       "启用响应实时压缩（encode zstd gzip）".to_string()
     } else {
@@ -127,18 +127,28 @@ pub(super) fn collect_modifiers(
     });
   }
   if site.cache_static {
-    let hit = matches!(ctx.req.method.as_str(), "GET" | "HEAD")
-      && route_rules::STATIC_CACHE_PATTERNS.iter().any(|pat| {
-        route_rules::caddy_path_matches(pat, &ctx.req.path)
-      });
+    let detail = if !matches!(ctx.req.method.as_str(), "GET" | "HEAD")
+    {
+      "开启了静态资源缓存预设，本次请求非 GET/HEAD 未命中".into()
+    } else if let Some(caddy_path) = ctx.req.caddy_path.as_deref() {
+      let hit = route_rules::STATIC_CACHE_PATTERNS
+        .iter()
+        .any(|pat| route_rules::caddy_path_matches(pat, caddy_path));
+      if hit {
+        "命中静态资源缓存预设（缺失时补 Cache-Control: public, max-age=604800）".into()
+      } else {
+        "开启了静态资源缓存预设，本次请求未命中静态扩展名".into()
+      }
+    } else {
+      format!(
+        "开启了静态资源缓存预设，{}，无法静态判断是否命中",
+        ctx.req.caddy_path_issue_text()
+      )
+    };
     mods.push(RouteExplainModifier {
       rule: "cache_static".into(),
       fields: vec!["cache_static".into()],
-      detail: if hit {
-        "命中静态资源缓存预设（缺失时补 Cache-Control: public, max-age=604800）".into()
-      } else {
-        "开启了静态资源缓存预设，本次请求未命中静态扩展名或非 GET/HEAD".into()
-      },
+      detail,
     });
   }
   if proxied {

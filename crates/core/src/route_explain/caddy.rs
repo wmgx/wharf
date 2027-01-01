@@ -40,6 +40,33 @@ pub(super) fn explain_caddy(
   );
   let use_client_ip = !trusted_proxies.is_empty();
 
+  // 显式以 https:// 请求关闭了 TLS 的 Caddy 网关：该网关仅监听 HTTP（auto_https off）。
+  if ctx.req.explicit_scheme
+    && ctx.req.scheme == "https"
+    && ctx.gw_spec.tls == GatewayTls::Off
+  {
+    steps.push(step_hit(
+      "tls_disabled",
+      "网关未启用 HTTPS",
+      &["gateway.tls"],
+      format!(
+        "网关 {} 配置了 tls=off（auto_https off），仅监听 HTTP（http://{}），不接受 HTTPS 请求（改用 http:// 可继续推演后续规则）",
+        ctx.gateway_name, ctx.req.hostname
+      ),
+      None,
+      None,
+      true,
+    ));
+    return finalize_view(
+      ctx,
+      effective_scheme,
+      failover,
+      steps,
+      vec![],
+      abort_dest(),
+    );
+  }
+
   // 显式以 http:// 请求开启了 TLS 的 Caddy 网关：先执行 SiteProtection（若开启），随后 308 跳 HTTPS。
   if ctx.req.explicit_scheme
     && ctx.req.scheme == "http"
@@ -62,8 +89,10 @@ pub(super) fn explain_caddy(
       .https_port
       .filter(|p| *p != 443)
       .map_or_else(String::new, |p| format!(":{p}"));
-    let target =
-      format!("https://{}{port}{}", ctx.req.hostname, ctx.req.path);
+    let target = format!(
+      "https://{}{port}{}",
+      ctx.req.hostname, ctx.req.raw_path
+    );
     steps.push(step_hit(
       "http_to_https",
       "HTTP 跳转 HTTPS",
@@ -191,7 +220,7 @@ pub(super) fn explain_caddy(
     if site.redirect_status.is_some() {
       fields.push("redirect_status");
     }
-    let target = format!("{redirect}{}", ctx.req.path);
+    let target = format!("{redirect}{}", ctx.req.raw_path);
     let q_note = if ctx.req.has_query {
       "（保留原始查询参数）"
     } else {
@@ -410,14 +439,14 @@ fn eval_protection(
     let re =
       Regex::new(&crate::entry_protection::core_public_paths_regex())
         .expect("内置控制面公开路径正则合法");
-    if re.is_match(&req.path) {
+    if re.is_match(&req.raw_path) {
       steps.push(step_miss(
         "core_mesh_only",
         "控制面组网来源限制",
         &["core_mesh_only"],
         format!(
-          "路径 {} 命中控制面允许公网访问的内置路径，不受组网来源限制",
-          req.path
+          "原始路径 {} 命中控制面允许公网访问的内置路径，不受组网来源限制",
+          req.raw_path
         ),
       ));
     } else {

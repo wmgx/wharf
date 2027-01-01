@@ -1488,40 +1488,48 @@ fn build_route_site_inner(
   }
   let mut gate_login_missing = false;
   let gate = if let Some(sso) = route.spec.sso.as_ref() {
-    let login_res = net
+    let (login, core) = match net
       .gate_login
       .as_ref()
       .filter(|u| u.starts_with("https://"))
-      .and_then(|u| {
-        reqwest::Url::parse(u).ok().map(|parsed| (u, parsed))
-      });
-    let (login, core) = match login_res {
-      Some((login, url)) => {
-        if url.host_str() == Some(host)
-          || crate::gate::is_core_host(world, net, host)
-        {
+    {
+      Some(login) => match reqwest::Url::parse(login) {
+        Ok(url) => {
+          if url.host_str() == Some(host)
+            || crate::gate::is_core_host(world, net, host)
+          {
+            return Err(ApiError::invalid(
+              "控制面自己的域名不能开门禁",
+            ));
+          }
+          let core = url
+            .host_str()
+            .and_then(|h| world.routes.get(h))
+            .filter(|r| world.route_gateways(&r.spec).contains(&name))
+            .map(|r| {
+              world.route_upstream(
+                net,
+                gw_spec,
+                &r.spec.hostname,
+                &r.spec,
+              )
+            })
+            .transpose()?
+            .map(|u| format!("http://{u}"))
+            .or_else(|| gate_core_direct(net, &gw_spec.server))
+            .unwrap_or_else(|| login.clone());
+          (login.clone(), core)
+        }
+        Err(_) if !mode.is_strict() => {
+          gate_login_missing = true;
+          (String::new(), String::new())
+        }
+        Err(_) => {
           return Err(ApiError::invalid(
-            "控制面自己的域名不能开门禁",
+            "控制面还没有公网域名，开不了门禁",
           ));
         }
-        let core = url
-          .host_str()
-          .and_then(|h| world.routes.get(h))
-          .filter(|r| world.route_gateways(&r.spec).contains(&name))
-          .map(|r| {
-            world.route_upstream(
-              net,
-              gw_spec,
-              &r.spec.hostname,
-              &r.spec,
-            )
-          })
-          .transpose()?
-          .map(|u| format!("http://{u}"))
-          .or_else(|| gate_core_direct(net, &gw_spec.server))
-          .unwrap_or_else(|| login.clone());
-        (login.clone(), core)
-      }
+      },
       None if !mode.is_strict() => {
         gate_login_missing = true;
         (String::new(), String::new())
@@ -1616,25 +1624,33 @@ fn build_route_site_inner(
   let bearer = if gw_spec.kind == GatewayKind::Caddy
     && let Some(bearer_spec) = route.spec.oidc_bearer.as_ref()
   {
-    let issuer_res = net
+    let issuer = match net
       .gate_login
       .as_ref()
       .map(|u| u.trim_end_matches('/'))
       .filter(|u| u.starts_with("https://"))
-      .and_then(|u| {
-        reqwest::Url::parse(u).ok().map(|parsed| (u, parsed))
-      });
-    let issuer = match issuer_res {
-      Some((issuer, url)) => {
-        if url.host_str() == Some(host)
-          || crate::gate::is_core_host(world, net, host)
-        {
+    {
+      Some(issuer) => match reqwest::Url::parse(issuer) {
+        Ok(url) => {
+          if url.host_str() == Some(host)
+            || crate::gate::is_core_host(world, net, host)
+          {
+            return Err(ApiError::invalid(
+              "控制面自己的域名不能开启 API 令牌代换",
+            ));
+          }
+          issuer.to_string()
+        }
+        Err(_) if !mode.is_strict() => {
+          bearer_issuer_missing = true;
+          String::new()
+        }
+        Err(_) => {
           return Err(ApiError::invalid(
-            "控制面自己的域名不能开启 API 令牌代换",
+            "控制面还没有公网 HTTPS 域名，开不了 API 令牌代换",
           ));
         }
-        issuer.to_string()
-      }
+      },
       None if !mode.is_strict() => {
         bearer_issuer_missing = true;
         String::new()

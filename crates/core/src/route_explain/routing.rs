@@ -1,21 +1,68 @@
 //! 子路径跳转与重写、并发上限、主备上游与 Cloudflare 隧道推演。
 
+use std::cmp::Reverse;
+
 use regex::Regex;
 use wharf_api_types::{
   route_explain::{
     RouteExplainDestination, RouteExplainFailover,
-    RouteExplainModifier, RouteExplainOutcomeKind, RouteExplainStep,
-    RouteExplainView,
+    RouteExplainModifier, RouteExplainOutcomeKind,
+    RouteExplainStatus, RouteExplainStep, RouteExplainView,
   },
-  spec::{PathRoute, RouteSpec, TunnelOriginSpec, UpstreamProtocol},
+  spec::{
+    PathRedirect, PathRoute, RouteSpec, TunnelOriginSpec,
+    UpstreamProtocol,
+  },
 };
 
-use crate::{link::Choice, render::route_rules};
+use crate::{
+  link::Choice,
+  render::{SitePath, route_rules},
+};
 
 use super::{
   EvalCtx, finalize_view, redirect_dest, respond_dest, step_hit,
   step_miss, step_unknown,
 };
+
+enum HandleRule<'a> {
+  GateSiteEndpoints {
+    fields: Vec<&'static str>,
+    core: &'a str,
+  },
+  DefaultPath(&'a str),
+  PathRedirect(&'a PathRedirect),
+  PathRoute(&'a SitePath),
+}
+
+struct HandleCandidate<'a> {
+  match_path: &'a str,
+  rule: HandleRule<'a>,
+}
+
+fn push_handle_non_hit(
+  steps: &mut Vec<RouteExplainStep>,
+  step: RouteExplainStep,
+) {
+  if steps.last().is_some_and(|prev| {
+    prev.rule == step.rule && prev.status == step.status
+  }) {
+    return;
+  }
+  steps.push(step);
+}
+
+fn push_handle_hit(
+  steps: &mut Vec<RouteExplainStep>,
+  step: RouteExplainStep,
+) {
+  if steps.last().is_some_and(|prev| {
+    prev.rule == step.rule && prev.status == RouteExplainStatus::Miss
+  }) {
+    steps.pop();
+  }
+  steps.push(step);
+}
 
 pub(super) fn eval_routing_phase(
   ctx: &EvalCtx<'_>,
@@ -23,12 +70,14 @@ pub(super) fn eval_routing_phase(
 ) -> RouteExplainDestination {
   let site = &ctx.built.site;
   let req = ctx.req;
+  let uses_handle = route_rules::uses_handle_paths(site);
 
-  // 12.1 门禁内部站点路径 /_wharf/*（handle @wharf_site）
+  // 12.1 顶层 handle 阶段：按 Caddy `sortRoutes`（单路径长度降序、同长保 Caddyfile 源码序）互斥求首个命中。
+  let mut handles: Vec<HandleCandidate<'_>> = Vec::new();
   if let Some(gate) = &site.gate
     && gate.site_endpoints
   {
-    let fields: Vec<&str> = if gate.share_mode.is_some() {
+    let fields: Vec<&'static str> = if gate.share_mode.is_some() {
       let mut f = Vec::new();
       if ctx.route.share_pin_hash.is_some() {
         f.push("share_pin_hash");
@@ -40,114 +89,193 @@ pub(super) fn eval_routing_phase(
     } else {
       vec!["sso"]
     };
-    if route_rules::caddy_path_matches("/_wharf/*", &req.path) {
-      let rewritten = req.path.replacen("/_wharf/", "/gate/site/", 1);
-      let core_label = if gate.core.is_empty() {
-        "<控制面>"
-      } else {
-        &gate.core
-      };
-      steps.push(step_hit(
-        "gate_site_endpoints",
-        "门禁站点内部路径",
-        &fields,
-        format!(
-          "命中 /_wharf/*，路径重写为 {rewritten} 并转发至控制面 {core_label}"
-        ),
-        None,
-        Some(rewritten.clone()),
-        true,
-      ));
-      return RouteExplainDestination {
-        kind: RouteExplainOutcomeKind::Upstream,
-        http_status: None,
-        target: Some(core_label.to_string()),
-        service: None,
-        port: None,
-        link: None,
-        upstream_path: Some(rewritten),
-        upstream_host: None,
-        backup_upstreams: vec![],
-        upstream_protocol: None,
-        preserves_query: false,
-      };
-    }
-    steps.push(step_miss(
-      "gate_site_endpoints",
-      "门禁站点内部路径",
-      &fields,
-      format!("路径 {} 未命中 /_wharf/*", req.path),
-    ));
+    handles.push(HandleCandidate {
+      match_path: "/_wharf/*",
+      rule: HandleRule::GateSiteEndpoints {
+        fields,
+        core: &gate.core,
+      },
+    });
   }
-
-  // 12.2 根路径默认跳转（handle / -> 302）
   if let Some(target) = &site.default_path {
-    if req.path == "/" {
-      steps.push(step_hit(
-        "default_path",
-        "根路径默认跳转",
-        &["default_path"],
-        format!("根路径 / 命中默认跳转，返回 302 跳转到 {target}"),
-        Some(302),
-        Some(target.clone()),
-        true,
-      ));
-      return redirect_dest(302, target.clone(), false);
-    }
-    steps.push(step_miss(
-      "default_path",
-      "根路径默认跳转",
-      &["default_path"],
-      format!("路径 {} 不是根路径 /", req.path),
-    ));
+    handles.push(HandleCandidate {
+      match_path: "/",
+      rule: HandleRule::DefaultPath(target),
+    });
   }
+  for rule in route_rules::sorted_path_redirects(site) {
+    handles.push(HandleCandidate {
+      match_path: &rule.from,
+      rule: HandleRule::PathRedirect(rule),
+    });
+  }
+  if uses_handle {
+    for p in route_rules::sorted_site_paths(site) {
+      handles.push(HandleCandidate {
+        match_path: &p.path,
+        rule: HandleRule::PathRoute(p),
+      });
+    }
+  }
+  handles.sort_by_key(|h| Reverse(h.match_path.len()));
 
-  // 12.3 子路径跳转（handle <from> -> redir）
-  if !site.path_redirects.is_empty() {
-    let sorted = route_rules::sorted_path_redirects(site);
-    if let Some((rule, (code, target, preserves_query))) =
-      sorted.into_iter().find_map(|r| {
-        route_rules::apply_path_redirect(r, &req.path)
-          .map(|res| (r, res))
-      })
-    {
-      let q_note = if preserves_query && req.has_query {
-        "（保留原始查询参数）"
-      } else {
-        ""
-      };
-      steps.push(step_hit(
-        "path_redirects",
-        "子路径跳转",
-        &["path_redirects"],
-        format!(
-          "命中子路径跳转 {} → {target}（{code}）{q_note}",
-          rule.from
+  for cand in handles {
+    if let Some(caddy_path) = req.caddy_path.as_deref() {
+      if route_rules::caddy_path_matches(cand.match_path, caddy_path)
+      {
+        match cand.rule {
+          HandleRule::GateSiteEndpoints { fields, core } => {
+            let rewritten =
+              caddy_path.replacen("/_wharf/", "/gate/site/", 1);
+            let core_label =
+              if core.is_empty() { "<控制面>" } else { core };
+            push_handle_hit(
+              steps,
+              step_hit(
+                "gate_site_endpoints",
+                "门禁站点内部路径",
+                &fields,
+                format!(
+                  "命中 /_wharf/*，路径重写为 {rewritten} 并转发至控制面 {core_label}"
+                ),
+                None,
+                Some(rewritten.clone()),
+                true,
+              ),
+            );
+            return RouteExplainDestination {
+              kind: RouteExplainOutcomeKind::Upstream,
+              http_status: None,
+              target: Some(core_label.to_string()),
+              service: None,
+              port: None,
+              link: None,
+              upstream_path: Some(rewritten),
+              upstream_host: None,
+              backup_upstreams: vec![],
+              upstream_protocol: None,
+              preserves_query: false,
+            };
+          }
+          HandleRule::DefaultPath(target) => {
+            push_handle_hit(
+              steps,
+              step_hit(
+                "default_path",
+                "根路径默认跳转",
+                &["default_path"],
+                format!(
+                  "根路径 / 命中默认跳转，返回 302 跳转到 {target}"
+                ),
+                Some(302),
+                Some(target.to_string()),
+                true,
+              ),
+            );
+            return redirect_dest(302, target.to_string(), false);
+          }
+          HandleRule::PathRedirect(rule) => {
+            let (code, target, preserves_query) =
+              route_rules::apply_path_redirect(rule, caddy_path)
+                .expect("已由 caddy_path_matches 匹配");
+            let q_note = if preserves_query && req.has_query {
+              "（保留原始查询参数）"
+            } else {
+              ""
+            };
+            push_handle_hit(
+              steps,
+              step_hit(
+                "path_redirects",
+                "子路径跳转",
+                &["path_redirects"],
+                format!(
+                  "命中子路径跳转 {} → {target}（{code}）{q_note}",
+                  rule.from
+                ),
+                Some(code),
+                Some(target.clone()),
+                true,
+              ),
+            );
+            return redirect_dest(
+              code,
+              target,
+              preserves_query && req.has_query,
+            );
+          }
+          HandleRule::PathRoute(p) => {
+            let (step, dest) =
+              build_path_route_hit(ctx, p, caddy_path);
+            push_handle_hit(steps, step);
+            return dest;
+          }
+        }
+      }
+      let miss = match cand.rule {
+        HandleRule::GateSiteEndpoints { fields, .. } => step_miss(
+          "gate_site_endpoints",
+          "门禁站点内部路径",
+          &fields,
+          format!("路径 {} 未命中 /_wharf/*", req.raw_path),
         ),
-        Some(code),
-        Some(target.clone()),
-        true,
-      ));
-      return redirect_dest(
-        code,
-        target,
-        preserves_query && req.has_query,
-      );
+        HandleRule::DefaultPath(_) => step_miss(
+          "default_path",
+          "根路径默认跳转",
+          &["default_path"],
+          format!("路径 {} 不是根路径 /", req.raw_path),
+        ),
+        HandleRule::PathRedirect(_) => step_miss(
+          "path_redirects",
+          "子路径跳转",
+          &["path_redirects"],
+          format!("路径 {} 未命中子路径跳转规则", req.raw_path),
+        ),
+        HandleRule::PathRoute(_) => step_miss(
+          "path_routes",
+          "子路径转发与重写",
+          &["paths"],
+          format!("路径 {} 未命中任何子路径规则", req.raw_path),
+        ),
+      };
+      push_handle_non_hit(steps, miss);
+    } else {
+      let issue = req.caddy_path_issue_text();
+      let unknown = match cand.rule {
+        HandleRule::GateSiteEndpoints { fields, .. } => step_unknown(
+          "gate_site_endpoints",
+          "门禁站点内部路径",
+          &fields,
+          format!("{issue}，无法静态判断是否命中 /_wharf/*"),
+          None,
+        ),
+        HandleRule::DefaultPath(_) => step_unknown(
+          "default_path",
+          "根路径默认跳转",
+          &["default_path"],
+          format!("{issue}，无法静态判断是否命中根路径 / 默认跳转"),
+          Some(302),
+        ),
+        HandleRule::PathRedirect(_) => step_unknown(
+          "path_redirects",
+          "子路径跳转",
+          &["path_redirects"],
+          format!("{issue}，无法静态判断是否命中子路径跳转规则"),
+          None,
+        ),
+        HandleRule::PathRoute(_) => step_unknown(
+          "path_routes",
+          "子路径转发与重写",
+          &["paths"],
+          format!("{issue}，无法静态判断是否命中子路径转发规则"),
+          None,
+        ),
+      };
+      push_handle_non_hit(steps, unknown);
     }
-    steps.push(step_miss(
-      "path_redirects",
-      "子路径跳转",
-      &["path_redirects"],
-      format!("路径 {} 未命中子路径跳转规则", req.path),
-    ));
   }
 
-  let uses_handle = route_rules::uses_handle_paths(site);
-  if uses_handle && let Some(dest) = eval_path_routes(ctx, steps) {
-    return dest;
-  }
-
-  // 12.4 并发在途上限（order wharf_inflight before reverse_proxy）
+  // 12.2 并发在途上限（order wharf_inflight before reverse_proxy）
   if let Some(max) = site.max_in_flight {
     steps.push(step_unknown(
       "max_in_flight",
@@ -160,11 +288,14 @@ pub(super) fn eval_routing_phase(
     ));
   }
 
-  if !uses_handle && let Some(dest) = eval_path_routes(ctx, steps) {
+  // 12.3 非 handle 模式下的裸 reverse_proxy 子路径（同按 Caddy `sortRoutes` 单路径长度降序）。
+  if !uses_handle
+    && let Some(dest) = eval_plain_path_routes(ctx, steps)
+  {
     return dest;
   }
 
-  // 12.5 主上游（含外部备用上游）
+  // 12.4 主上游（含外部备用上游）
   eval_primary_upstream(ctx, steps)
 }
 
@@ -196,28 +327,12 @@ fn find_path_spec<'a>(
   route.paths.iter().find(|p| p.path == path)
 }
 
-fn eval_path_routes(
+fn build_path_route_hit(
   ctx: &EvalCtx<'_>,
-  steps: &mut Vec<RouteExplainStep>,
-) -> Option<RouteExplainDestination> {
-  let site = &ctx.built.site;
-  if site.paths.is_empty() {
-    return None;
-  }
-  let sorted = route_rules::sorted_site_paths(site);
-  let matched = sorted.into_iter().find(|p| {
-    route_rules::caddy_path_matches(&p.path, &ctx.req.path)
-  });
-  let Some(p) = matched else {
-    steps.push(step_miss(
-      "path_routes",
-      "子路径转发与重写",
-      &["paths"],
-      format!("路径 {} 未命中任何子路径规则", ctx.req.path),
-    ));
-    return None;
-  };
-  let rewritten = route_rules::rewrite_site_path(p, &ctx.req.path);
+  p: &SitePath,
+  caddy_path: &str,
+) -> (RouteExplainStep, RouteExplainDestination) {
+  let rewritten = route_rules::rewrite_site_path(p, caddy_path);
   let spec_path = find_path_spec(ctx.route, &p.path);
   let service = spec_path.and_then(|sp| sp.service.clone());
   let port = service.as_deref().and_then(|svc| {
@@ -248,7 +363,7 @@ fn eval_path_routes(
     (Some(svc), None) => format!("服务 {svc}（{}）", p.upstream),
     _ => format!("上游 {}", p.upstream),
   };
-  steps.push(step_hit(
+  let step = step_hit(
     "path_routes",
     "子路径转发与重写",
     &["paths"],
@@ -259,8 +374,8 @@ fn eval_path_routes(
     None,
     Some(p.upstream.clone()),
     true,
-  ));
-  Some(RouteExplainDestination {
+  );
+  let dest = RouteExplainDestination {
     kind: RouteExplainOutcomeKind::Upstream,
     http_status: None,
     target: Some(p.upstream.clone()),
@@ -272,7 +387,48 @@ fn eval_path_routes(
     backup_upstreams: vec![],
     upstream_protocol: None,
     preserves_query: false,
-  })
+  };
+  (step, dest)
+}
+
+fn eval_plain_path_routes(
+  ctx: &EvalCtx<'_>,
+  steps: &mut Vec<RouteExplainStep>,
+) -> Option<RouteExplainDestination> {
+  let site = &ctx.built.site;
+  if site.paths.is_empty() {
+    return None;
+  }
+  let Some(caddy_path) = ctx.req.caddy_path.as_deref() else {
+    steps.push(step_unknown(
+      "path_routes",
+      "子路径转发与重写",
+      &["paths"],
+      format!(
+        "{}，无法静态判断是否命中子路径转发规则",
+        ctx.req.caddy_path_issue_text()
+      ),
+      None,
+    ));
+    return None;
+  };
+  let mut sorted: Vec<&SitePath> = site.paths.iter().collect();
+  sorted.sort_by_key(|p| Reverse(p.path.len()));
+  let matched = sorted
+    .into_iter()
+    .find(|p| route_rules::caddy_path_matches(&p.path, caddy_path));
+  let Some(p) = matched else {
+    steps.push(step_miss(
+      "path_routes",
+      "子路径转发与重写",
+      &["paths"],
+      format!("路径 {} 未命中任何子路径规则", ctx.req.raw_path),
+    ));
+    return None;
+  };
+  let (step, dest) = build_path_route_hit(ctx, p, caddy_path);
+  steps.push(step);
+  Some(dest)
 }
 
 fn eval_primary_upstream(
@@ -349,7 +505,7 @@ fn eval_primary_upstream(
     &fields,
     format!(
       "经 {link_text} 转发至 {target_desc}，路径 {}{proto_note}{backup_note}",
-      ctx.req.path
+      ctx.req.raw_path
     ),
     None,
     Some(site.upstream.clone()),
@@ -362,7 +518,7 @@ fn eval_primary_upstream(
     service,
     port,
     link: link.map(str::to_string),
-    upstream_path: Some(ctx.req.path.clone()),
+    upstream_path: Some(ctx.req.raw_path.clone()),
     upstream_host: None,
     backup_upstreams: site.upstream_backups.clone(),
     upstream_protocol: proto.map(str::to_string),
