@@ -8,14 +8,18 @@
 //!
 //! 同时继续放行纯 Wharf 引用（如 `[[A]]`、`Bearer [[TOKEN]]`、`postgres://[[USER]]:[[PASS]]@db/x`）。
 
+use base64::{
+  Engine,
+  engine::general_purpose::{
+    STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+  },
+};
 use wharf_api_types::{
   references::{
     next_placeholder, parse_placeholder, parse_public_ref,
     parse_service_ref,
   },
-  secret_detect::{
-    is_sensitive_env_key, known_format, url_credentials,
-  },
+  secret_detect::{is_sensitive_env_key, known_format},
 };
 
 /// 识别 `wharf.toml`（`env` 或 `build.build_args`）中疑似明文密钥的值。
@@ -121,17 +125,54 @@ fn split_userinfo_colon(userinfo: &str) -> Option<(&str, &str)> {
   None
 }
 
+/// 在 URL authority 中查找最后一个位于合法 `[[...]]` 之外的 `@`，返回其左侧 `userinfo`。
+/// 避免 `postgres://user:[[PASS]]@[[@postgres]]/app` 中 `[[@postgres]]` 内的 `@` 被误切。
+fn split_authority_userinfo(authority: &str) -> Option<&str> {
+  let bytes = authority.as_bytes();
+  let mut i = 0;
+  let mut last_at = None;
+  while i < bytes.len() {
+    if i + 1 < bytes.len()
+      && bytes[i] == b'['
+      && bytes[i + 1] == b'['
+      && let Some(end_rel) = authority[i + 2..].find("]]")
+      && is_valid_wharf_inner(&authority[i + 2..i + 2 + end_rel])
+    {
+      i += 2 + end_rel + 2;
+      continue;
+    }
+    if bytes[i] == b'@' {
+      last_at = Some(i);
+    }
+    i += 1;
+  }
+  last_at.map(|pos| &authority[..pos])
+}
+
+fn url_userinfos(value: &str) -> impl Iterator<Item = &str> + '_ {
+  value.match_indices("://").filter_map(|(index, _)| {
+    let start = index + 3;
+    let authority = value[start..]
+      .split(|c: char| {
+        c.is_whitespace()
+          || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>')
+      })
+      .next()?;
+    split_authority_userinfo(authority)
+  })
+}
+
 fn has_non_ref_url_password(value: &str) -> bool {
-  url_credentials(value).any(|(start, end)| {
-    split_userinfo_colon(&value[start..end]).is_some_and(
-      |(_, pass)| !pass.is_empty() && !is_pure_wharf_ref(pass),
-    )
+  url_userinfos(value).any(|userinfo| {
+    split_userinfo_colon(userinfo).is_some_and(|(_, pass)| {
+      !pass.is_empty() && !is_pure_wharf_ref(pass)
+    })
   })
 }
 
 fn has_pure_ref_url_password(value: &str) -> bool {
-  url_credentials(value).any(|(start, end)| {
-    split_userinfo_colon(&value[start..end])
+  url_userinfos(value).any(|userinfo| {
+    split_userinfo_colon(userinfo)
       .is_some_and(|(_, pass)| is_pure_wharf_ref(pass))
   })
 }
@@ -248,12 +289,30 @@ fn is_auth_header_with_pure_ref(trimmed: &str) -> bool {
 }
 
 fn looks_like_basic_cred(rest: &str) -> bool {
-  rest.contains(':')
-    || (rest.len() >= 8
-      && rest.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-          || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
-      }))
+  if rest.contains(':') {
+    return true;
+  }
+  decode_basic_base64(rest).is_some_and(|decoded| {
+    std::str::from_utf8(&decoded).is_ok_and(|text| {
+      text.split_once(':').is_some_and(|(user, pass)| {
+        !pass.is_empty()
+          && !user.chars().any(char::is_control)
+          && !pass.chars().any(char::is_control)
+      })
+    })
+  })
+}
+
+fn decode_basic_base64(raw: &str) -> Option<Vec<u8>> {
+  if raw.len() < 4 {
+    return None;
+  }
+  STANDARD
+    .decode(raw)
+    .or_else(|_| STANDARD_NO_PAD.decode(raw))
+    .or_else(|_| URL_SAFE.decode(raw))
+    .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
+    .ok()
 }
 
 fn is_sensitive_key(key: &str) -> bool {

@@ -559,7 +559,16 @@ pub(crate) fn merge_build(
   if let Some(p) = &o.path
     && let Ok(norm) = normalize_build_path(p)
   {
-    b.path = norm;
+    let old_path = old.and_then(|s| s.path.as_deref());
+    let old_norm =
+      old_path.and_then(|s| normalize_build_path(s).ok());
+    b.path = if old_path == Some(p.as_str())
+      || old_norm.as_ref() == Some(&norm)
+    {
+      old.and_then(|s| s.path.clone())
+    } else {
+      norm
+    };
   }
   let template_opts = o.template.is_some()
     || o.base.is_some()
@@ -574,10 +583,17 @@ pub(crate) fn merge_build(
     b.start = None;
   } else {
     if let Some(df) = &o.dockerfile {
-      b.dockerfile = normalize_build_path(df)
-        .ok()
-        .flatten()
-        .or_else(|| Some(df.clone()));
+      let norm = normalize_build_path(df).ok().flatten();
+      let old_df = old.and_then(|s| s.dockerfile.as_deref());
+      let old_norm =
+        old_df.and_then(|s| normalize_build_path(s).ok().flatten());
+      b.dockerfile = if old_df == Some(df.as_str())
+        || (old_norm.is_some() && old_norm == norm)
+      {
+        old.and_then(|s| s.dockerfile.clone())
+      } else {
+        norm.or_else(|| Some(df.clone()))
+      };
       b.dockerfile_content = None;
       b.template = None;
       b.base = None;
