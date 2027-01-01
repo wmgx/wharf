@@ -70,6 +70,7 @@ mod secret_import;
 mod selfcmd;
 mod server;
 mod service_checks;
+mod session;
 mod share;
 mod shell_tty;
 mod ssh;
@@ -539,7 +540,7 @@ pub enum Command {
     #[command(flatten)]
     create: Box<commands::ip_acl::AllowMeArgs>,
   },
-  /// 在宿主机执行一次非交互 shell 命令。
+  /// 在宿主机执行一次非交互 shell 命令。需要保留目录和变量时用 wharf session。
   Exec {
     #[arg(required_unless_present_any = ["servers", "all"], conflicts_with_all = ["servers", "all"])]
     server: Option<String>,
@@ -554,6 +555,12 @@ pub enum Command {
     #[arg(last = true, required_unless_present = "script")]
     command: Option<String>,
   },
+  /// 在宿主机上使用持续会话，保留目录、变量和后台程序，始终输出 JSON。
+  ///
+  /// 需要 exec、host 权限和宿主机命令开关，控制面所在机器还需要 admin 权限。
+  /// 用 wharf shell <服务器> --session <会话名> 可进入同一终端。
+  #[command(subcommand)]
+  Session(session::Command),
   /// 本机与服务器或两台服务器间复制文件或目录，远端写作 服务器:/绝对路径。
   Cp(cp::Args),
   /// 用本机编辑器修改服务器上的文本文件（最多 1 MiB），确认后备份并写回。
@@ -1345,6 +1352,9 @@ pub enum ServerCmd {
     /// 可以引用密钥；传空字符串清除。
     #[arg(long)]
     github_mirror: Option<String>,
+    /// 宿主机交互终端的默认登录用户。传空字符串恢复 root。
+    #[arg(long)]
+    shell_user: Option<String>,
     /// 是否允许从页面打开宿主机终端。用 token 只能关（false），打开要在页面上操作。
     #[arg(long)]
     host_terminal: Option<bool>,
@@ -3550,7 +3560,19 @@ async fn main() {
         pair[0] == "server"
           && (pair[1] == "firewall" || pair[1] == "power")
       });
-      if (cloud || wants_json())
+      if argv.iter().any(|arg| arg == "session")
+        && app
+          .clone()
+          .ignore_errors(true)
+          .try_get_matches_from(&argv)
+          .is_ok_and(|m| m.subcommand_name() == Some("session"))
+      {
+        print::error(
+          &wharf_api_types::ApiError::invalid("会话命令参数有误")
+            .with_hint("用 wharf session <子命令> --help 查看参数"),
+          true,
+        );
+      } else if (cloud || wants_json())
         && !ssh::proxy_invocation(&app, &argv)
       {
         let text = err.to_string();
@@ -3584,8 +3606,9 @@ async fn main() {
     );
     std::process::exit(1);
   }
+  let session = matches!(cli.command, Command::Session(_));
   if cli.quiet && !quiet_supported(&app, &matches) {
-    print::error(&print::quiet_unsupported(), false);
+    print::error(&print::quiet_unsupported(), session);
     std::process::exit(1);
   }
   print::set_quiet(cli.quiet);
@@ -3593,7 +3616,7 @@ async fn main() {
     print::set_fields(fields);
     cli.json = true;
   }
-  if cli.page_size.is_some() || cli.changed.is_some() {
+  if session || cli.page_size.is_some() || cli.changed.is_some() {
     cli.json = true;
   }
   let cloud = matches!(

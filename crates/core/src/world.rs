@@ -582,6 +582,11 @@ impl World {
             .servers
             .get_mut(name)
             .ok_or_else(|| server_not_found(name))?;
+          if let Some(user) =
+            settings.shell_user.as_deref().filter(|u| !u.is_empty())
+          {
+            wharf_api_types::session::validate_user(user)?;
+          }
           validate_lan_addrs(&settings.lan_addrs)?;
           validate_baseline(&settings.baseline)?;
           if let Some(memory) = &settings.agent_memory {
