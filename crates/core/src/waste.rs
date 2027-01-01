@@ -305,7 +305,7 @@ pub async fn show(
   Ok(Json(report))
 }
 
-pub(crate) async fn collect_with<F, Fut>(
+async fn collect_with<F, Fut>(
   state: &AppState,
   auth: &Auth,
   days: u32,

@@ -28,7 +28,7 @@ async fn partial_source_failure_preserves_other_results() {
 
   state
     .db
-    .call_credentials(|c, key| {
+    .call_credentials(move |c, key| {
       upsert_resource(
         c,
         "server",
@@ -173,7 +173,7 @@ async fn permissions_and_service_scope_filtering() {
 
   state
     .db
-    .call_credentials(|c, key| {
+    .call_credentials(move |c, key| {
       upsert_resource(c, "server", "s1", json!({}), json!({}), old_created)?;
       upsert_resource(
         c,

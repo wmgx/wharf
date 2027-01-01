@@ -128,15 +128,18 @@ pub(super) fn evaluate_secrets(
   items
 }
 
-pub(super) fn evaluate_data(
-  view: &DataCleanupView,
-  now: i64,
-) -> (
+/// 无主数据的盘点结果，末项是已计入的 `(服务器, 镜像 ID)`，供旧镜像去重。
+type DataOutcome = (
   Vec<WasteItem>,
   Vec<WasteGap>,
   Vec<WasteSourceError>,
   BTreeSet<(String, String)>,
-) {
+);
+
+pub(super) fn evaluate_data(
+  view: &DataCleanupView,
+  now: i64,
+) -> DataOutcome {
   let mut items = Vec::new();
   let mut gaps = Vec::new();
   let mut errors = Vec::new();

@@ -117,7 +117,7 @@ async fn actually_idle_across_all_six_categories() {
 
   state
     .db
-    .call_credentials(|c, key| {
+    .call_credentials(move |c, key| {
       upsert_resource(c, "server", "s1", json!({}), json!({}), old_created)?;
       upsert_resource(
         c,
@@ -438,7 +438,7 @@ async fn insufficient_data_never_judged_idle() {
 
   state
     .db
-    .call(|c| {
+    .call(move |c| {
       for srv in ["s-short", "s-long", "s-offline"] {
         upsert_resource(c, "server", srv, json!({}), json!({}), old_created)?;
       }
@@ -578,7 +578,7 @@ async fn non_http_services_not_judged_idle_for_zero_http_traffic() {
 
   state
     .db
-    .call(|c| {
+    .call(move |c| {
       upsert_resource(c, "server", "s1", json!({}), json!({}), old_created)?;
       upsert_resource(
         c,
