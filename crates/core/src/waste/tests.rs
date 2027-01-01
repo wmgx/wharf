@@ -1,3 +1,4 @@
+mod rework_guards;
 mod scope_and_failure;
 
 use std::collections::BTreeMap;
@@ -5,7 +6,6 @@ use std::collections::BTreeMap;
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::params;
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
   agent::{
@@ -63,20 +63,47 @@ pub(super) fn upsert_resource(
   Ok(())
 }
 
-pub(super) fn seed_server_days(
+pub(super) fn seed_gateway_http_days(
   c: &rusqlite::Connection,
   server: &str,
+  host: &str,
   now: i64,
   days: i64,
 ) -> Result<(), ApiError> {
+  let subject = format!("{server}\t{host}");
   for d in 0..days {
     let at = crate::traffic::current_day_start(now - d * DAY_MS);
     c.execute(
-      "INSERT OR REPLACE INTO points (name, subject, at, value) VALUES ('traffic.rx', ?1, ?2, 1024.0)",
-      params![server, at],
+      "INSERT OR REPLACE INTO points (name, subject, at, value) VALUES ('traffic.host_reqs', ?1, ?2, 100.0)",
+      params![subject, at],
     )
     .map_err(sql_err)?;
   }
+  Ok(())
+}
+
+pub(super) fn seed_deployment(
+  c: &rusqlite::Connection,
+  service: &str,
+  server: &str,
+  instance_id: &str,
+  created_at: i64,
+  images: serde_json::Value,
+  started: bool,
+) -> Result<(), ApiError> {
+  c.execute(
+    "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at, instance_id, started)
+     VALUES (?1, ?2, 'run-fixture', 'hash-fixture', '', ?3, ?4, ?5, ?6)",
+    params![
+      service,
+      server,
+      images.to_string(),
+      created_at,
+      instance_id,
+      i32::from(started),
+    ],
+  )
+  .map_err(sql_err)?;
   Ok(())
 }
 
@@ -113,6 +140,7 @@ async fn actually_idle_across_all_six_categories() {
   let state = crate::rules::tests::test_state();
   let now = (db::now_ms() / HOUR_MS) * HOUR_MS;
   let old_created = now - 20 * DAY_MS;
+  let idle_deploy_at = now - 12 * DAY_MS;
   let deploy_at = now - 10 * DAY_MS;
 
   state
@@ -166,6 +194,15 @@ async fn actually_idle_across_all_six_categories() {
         old_created,
       )?;
 
+      seed_deployment(
+        c,
+        "idle-web",
+        "s1",
+        "inst_idle",
+        idle_deploy_at,
+        json!([{"image": "nginx:1", "id": "sha256:cccc111122223333"}]),
+        true,
+      )?;
       c.execute(
         "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at, instance_id, spec)
          VALUES ('big-limit', 's1', 'r1', 'h1', '', '[]', ?1, 'inst_big', ?2)",
@@ -197,7 +234,7 @@ async fn actually_idle_across_all_six_categories() {
       )
       .map_err(sql_err)?;
 
-      seed_server_days(c, "s1", now, 12)?;
+      seed_gateway_http_days(c, "s1", "active.example.test", now, 20)?;
       seed_service_samples(c, "idle-web", now, 12, 0.05, 24.0 * MIB)?;
 
       // 为 big-limit 写入 10 天每小时采样，触发 inspect top 的 overprovisioned 判定。
@@ -217,13 +254,6 @@ async fn actually_idle_across_all_six_categories() {
         )
         .map_err(sql_err)?;
       }
-
-      let today = crate::traffic::current_day_start(now);
-      c.execute(
-        "INSERT INTO points (name, subject, at, value) VALUES ('traffic.host_reqs', 's1\tactive.example.test', ?1, 500.0)",
-        params![today],
-      )
-      .map_err(sql_err)?;
 
       key.put_secret(c, "UNUSED_TOKEN", "fixture-unused", now - 15 * DAY_MS, true)?;
       key.put_secret(c, "USED_TOKEN", "fixture-used", now - 15 * DAY_MS, true)?;
@@ -333,7 +363,7 @@ async fn actually_idle_across_all_six_categories() {
     .iter()
     .find(|i| i.subject == "route/idle.example.test")
     .expect("应识别零流量域名");
-  assert_eq!(domain.observed_days, Some(12));
+  assert_eq!(domain.observed_days, Some(20));
   assert_eq!(domain.command, "wharf route rm idle.example.test");
   assert!(
     !report
@@ -380,7 +410,16 @@ async fn actually_idle_across_all_six_categories() {
     .iter()
     .find(|i| i.subject == "secret/UNUSED_TOKEN")
     .expect("应识别未引用密钥");
-  assert_eq!(secret.command, "wharf secret rm UNUSED_TOKEN");
+  assert_eq!(
+    secret.command,
+    "wharf secret rm UNUSED_TOKEN --dry-run"
+  );
+  assert!(
+    secret
+      .caveat
+      .as_deref()
+      .is_some_and(|c| c.contains("执行后立即删除，无二次确认"))
+  );
   assert!(
     !report
       .items
@@ -395,6 +434,12 @@ async fn actually_idle_across_all_six_categories() {
     .expect("应识别无主数据");
   assert_eq!(data.reclaimable_bytes, Some(10 * 1024 * 1024));
   assert!(data.command.starts_with("wharf data cleanup --id "));
+  assert!(
+    data
+      .caveat
+      .as_deref()
+      .is_some_and(|c| c.contains("--confirm"))
+  );
 
   let img = report
     .items
@@ -402,7 +447,14 @@ async fn actually_idle_across_all_six_categories() {
     .find(|i| i.category == WasteCategory::Image)
     .expect("应识别旧镜像");
   assert_eq!(img.reclaimable_bytes, Some(50 * 1024 * 1024));
-  assert_eq!(img.command, "wharf server image rm s1 aaaa11112222");
+  assert_eq!(
+    img.command,
+    "wharf server prune s1 --dry-run --only images --keep-days 30"
+  );
+  assert!(img.caveat.as_deref().is_some_and(|c| {
+    c.contains("wharf server image rm s1 aaaa11112222")
+      && c.contains("执行后立即删除，无二次确认")
+  }));
   assert_eq!(
     report
       .items
@@ -450,8 +502,19 @@ async fn insufficient_data_never_judged_idle() {
       ] {
         upsert_resource(c, "gateway", name, json!({"kind": kind, "server": srv}), json!({}), old_created)?;
       }
-      for (svc, srv) in [("short-svc", "s-short"), ("offline-svc", "s-offline")] {
-        upsert_resource(c, "service", svc, json!({"server": srv, "source": {"image": "nginx:1"}}), json!({}), old_created)?;
+      for (svc, srv, inst) in [
+        ("short-svc", "s-short", "inst_short"),
+        ("offline-svc", "s-offline", "inst_off"),
+      ] {
+        upsert_resource(
+          c,
+          "service",
+          svc,
+          json!({"server": srv, "source": {"image": "nginx:1"}}),
+          json!({"instance_id": inst}),
+          old_created,
+        )?;
+        seed_deployment(c, svc, srv, inst, old_created, json!([]), true)?;
       }
       for (host, spec, created) in [
         ("short.example.test", json!({"hostname": "short.example.test", "service": "short-svc", "gateway": "gw-short"}), old_created),
@@ -461,8 +524,8 @@ async fn insufficient_data_never_judged_idle() {
       ] {
         upsert_resource(c, "route", host, spec, json!({}), created)?;
       }
-      seed_server_days(c, "s-short", now, 3)?;
-      seed_server_days(c, "s-long", now, 15)?;
+      seed_gateway_http_days(c, "s-short", "probe.example.test", now, 3)?;
+      seed_gateway_http_days(c, "s-long", "probe.example.test", now, 20)?;
       seed_service_samples(c, "short-svc", now, 3, 0.05, 10.0 * MIB)?;
       Ok(())
     })
@@ -533,27 +596,6 @@ async fn insufficient_data_never_judged_idle() {
         && g.subject == "server/s-offline")
   );
 
-  let read_only = auth_with(&[Perm::Read], None);
-  let cloud_only = fetch_cloud_ips(
-    &state,
-    &read_only,
-    vec![db::AccountRow {
-      display_name: None,
-      name: "gcp-main".into(),
-      kind: "gcp".into(),
-      token: "{}".into(),
-      zones: vec![],
-      warnings: vec![],
-      updated_at: 0,
-    }],
-    CancellationToken::new(),
-  )
-  .await;
-  assert!(matches!(
-    cloud_only[0].2,
-    CloudIpFetch::InsufficientPermission(_)
-  ));
-
   let short_window = collect_with(
     &state,
     &auth,
@@ -575,6 +617,7 @@ async fn non_http_services_not_judged_idle_for_zero_http_traffic() {
   let state = crate::rules::tests::test_state();
   let now = db::now_ms();
   let old_created = now - 20 * DAY_MS;
+  let deploy_at = now - 14 * DAY_MS;
 
   state
     .db
@@ -602,8 +645,10 @@ async fn non_http_services_not_judged_idle_for_zero_http_traffic() {
         ("dep-target", json!({"server": "s1", "source": {"image": "redis:7"}})),
         ("active-web", json!({"server": "s1", "source": {"image": "nginx:1"}, "env": {"REDIS": "[[@dep-target]]"}})),
       ] {
-        upsert_resource(c, "service", name, spec, json!({}), old_created)?;
-        seed_service_samples(c, name, now, 15, 0.05, 16.0 * MIB)?;
+        let inst = format!("inst_{name}");
+        upsert_resource(c, "service", name, spec, json!({"instance_id": inst}), old_created)?;
+        seed_deployment(c, name, "s1", &inst, deploy_at, json!([]), true)?;
+        seed_service_samples(c, name, now, 14, 0.05, 16.0 * MIB)?;
       }
       upsert_resource(
         c,
@@ -633,13 +678,7 @@ async fn non_http_services_not_judged_idle_for_zero_http_traffic() {
         [task.to_string()],
       )
       .map_err(sql_err)?;
-      seed_server_days(c, "s1", now, 15)?;
-      let today = crate::traffic::current_day_start(now);
-      c.execute(
-        "INSERT INTO points (name, subject, at, value) VALUES ('traffic.host_reqs', 's1\tok.example.test', ?1, 120.0)",
-        params![today],
-      )
-      .map_err(sql_err)?;
+      seed_gateway_http_days(c, "s1", "ok.example.test", now, 20)?;
       Ok(())
     })
     .await

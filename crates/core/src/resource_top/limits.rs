@@ -71,7 +71,7 @@ pub(crate) async fn suggest_for_services(
   days: i64,
   now: i64,
 ) -> Result<Vec<LimitSuggestion>, ApiError> {
-  let days = days.clamp(1, 90);
+  let days = days.clamp(1, 14);
   let filter = Filter {
     server: None,
     service: None,

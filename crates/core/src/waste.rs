@@ -4,6 +4,7 @@
 //! `inspect top` 流量与资源上限建议），不自动清理，也不估算金额。
 
 mod evaluate;
+mod protect;
 mod sources;
 mod telemetry;
 #[cfg(test)]
@@ -20,14 +21,14 @@ use axum::{
   extract::{Query, State},
 };
 use chrono::Utc;
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{AgentOp, LocalImage},
   view::Perm,
-  waste::{WasteCategory, WasteReport, WasteSourceError},
+  waste::{WasteCategory, WasteGap, WasteReport, WasteSourceError},
 };
 
 use crate::{
@@ -41,17 +42,23 @@ use crate::{
 use evaluate::{
   DomainEvalCtx, ServiceEvalCtx, evaluate_domains, evaluate_services,
 };
+use protect::{
+  ProtectedCloudIps, ProtectedImages, collect_snapshot_cloud_ips,
+  collect_snapshot_images, load_deployment_images,
+  load_rotate_ip_refs,
+};
 use sources::{
   CloudIpFetch, ImageFetch, evaluate_cloud_ips, evaluate_data,
   evaluate_images, evaluate_secrets,
 };
 use telemetry::{
   DAY_MS, DEFAULT_DAYS, MAX_DAYS, MIN_OBSERVE_DAYS, ServiceRoles,
-  load_telemetry,
+  ServiceTelemetryTarget, load_telemetry,
 };
 
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(15);
+const FETCH_CONCURRENCY: usize = 4;
 
 #[derive(Default, Deserialize)]
 pub struct WasteQuery {
@@ -129,93 +136,83 @@ async fn fetch_cloud_ips(
   accounts: Vec<db::AccountRow>,
   cancel: CancellationToken,
 ) -> Vec<(String, String, CloudIpFetch)> {
-  if accounts.is_empty() {
+  if accounts.is_empty()
+    || !auth.has(Perm::Admin)
+    || auth.services.is_some()
+  {
     return Vec::new();
   }
-  if !auth.has(Perm::Admin) || auth.services.is_some() {
-    return accounts
-      .into_iter()
-      .map(|a| {
-        (
-          a.name,
-          a.kind,
-          CloudIpFetch::InsufficientPermission(
-            "查询云端静态 IP 需要全局管理员权限，当前只读令牌未调用云接口"
-              .into(),
-          ),
-        )
-      })
-      .collect();
-  }
 
-  join_all(accounts.into_iter().map(|account| {
-    let account_cancel = cancel.child_token();
-    async move {
-      let db::AccountRow {
-        name, kind, token, ..
-      } = account;
-      if kind == "aliyun" {
-        return (
-          name,
-          kind,
-          CloudIpFetch::InsufficientPermission(
-            "当前仅包含 ECS 只读权限，未覆盖弹性公网 IP 查询".into(),
-          ),
-        );
-      }
-      if kind != "gcp" {
-        return (
-          name,
-          kind,
-          CloudIpFetch::InsufficientPermission(
-            "当前云厂商暂未接入静态 IP 盘点".into(),
-          ),
-        );
-      }
-      let fetch = async {
-        let client =
-          crate::cloud::connect::open(state, &token).await?;
-        client.inventory().await.map_err(|e| {
-          ApiError::new(ErrorCode::Provider, e.message).with_details(
-            serde_json::json!({"provider_code": e.code}),
-          )
-        })
-      };
-      let outcome = tokio::select! {
-        _ = account_cancel.cancelled() => CloudIpFetch::Failed {
-          message: "云端静态 IP 查询已取消".into(),
-          hint: None,
-        },
-        res = tokio::time::timeout(CLOUD_TIMEOUT, fetch) => match res {
-          Ok(Ok(inv)) => CloudIpFetch::Inventory(inv),
-          Ok(Err(err)) if is_cloud_permission_error(&err) => {
+  stream::iter(accounts)
+    .map(|account| {
+      let account_cancel = cancel.child_token();
+      async move {
+        let db::AccountRow {
+          name, kind, token, ..
+        } = account;
+        if kind == "aliyun" {
+          return (
+            name,
+            kind,
             CloudIpFetch::InsufficientPermission(
-              format!("云端权限不足（{}）", err.message),
-            )
-          }
-          Ok(Err(err)) => {
-            let err = crate::log_redact::redact_error(err);
-            CloudIpFetch::Failed {
-              message: format!("云端查询失败：{}", err.message),
-              hint: err.hint,
-            }
-          }
-          Err(_) => CloudIpFetch::Failed {
-            message: format!(
-              "云端查询超时（超过 {} 秒）",
-              CLOUD_TIMEOUT.as_secs()
+              "当前仅包含 ECS 只读权限，未覆盖弹性公网 IP 查询".into(),
             ),
-            hint: Some(
-              "可稍后重试，或用 wharf waste --category 跳过 cloud_ip"
-                .into(),
-            ),
-          },
+          );
         }
-      };
-      (name, kind, outcome)
-    }
-  }))
-  .await
+        if kind != "gcp" {
+          return (
+            name,
+            kind,
+            CloudIpFetch::InsufficientPermission(
+              "当前云厂商暂未接入静态 IP 盘点".into(),
+            ),
+          );
+        }
+        let fetch = async {
+          let client =
+            crate::cloud::connect::open(state, &token).await?;
+          client.inventory().await.map_err(|e| {
+            ApiError::new(ErrorCode::Provider, e.message)
+              .with_details(serde_json::json!({"provider_code": e.code}))
+          })
+        };
+        let outcome = tokio::select! {
+          _ = account_cancel.cancelled() => CloudIpFetch::Failed {
+            message: "云端静态 IP 查询已取消".into(),
+            hint: None,
+          },
+          res = tokio::time::timeout(CLOUD_TIMEOUT, fetch) => match res {
+            Ok(Ok(inv)) => CloudIpFetch::Inventory(inv),
+            Ok(Err(err)) if is_cloud_permission_error(&err) => {
+              CloudIpFetch::InsufficientPermission(
+                format!("云端权限不足（{}）", err.message),
+              )
+            }
+            Ok(Err(err)) => {
+              let err = crate::log_redact::redact_error(err);
+              CloudIpFetch::Failed {
+                message: format!("云端查询失败：{}", err.message),
+                hint: err.hint,
+              }
+            }
+            Err(_) => CloudIpFetch::Failed {
+              message: format!(
+                "云端查询超时（超过 {} 秒）",
+                CLOUD_TIMEOUT.as_secs()
+              ),
+              hint: Some(
+                "可稍后重试，或用 wharf waste --category 跳过 cloud_ip"
+                  .into(),
+              ),
+            },
+          }
+        };
+        (name, kind, outcome)
+      }
+    })
+    .buffer_unordered(FETCH_CONCURRENCY)
+    .collect()
+    .await
 }
 
 async fn fetch_server_images(
@@ -225,54 +222,60 @@ async fn fetch_server_images(
 ) -> Vec<(String, ImageFetch)> {
   let servers: Vec<String> =
     snap.world.servers.keys().cloned().collect();
-  join_all(servers.into_iter().map(|server| {
-    let server_cancel = cancel.child_token();
-    async move {
-      if !state.hub.is_online(&server) {
-        return (server, ImageFetch::Offline);
-      }
-      let res = {
-        let call = state.hub.call::<Vec<LocalImage>>(
-          &server,
-          AgentOp::ListImages,
-          IMAGE_TIMEOUT,
-          None,
-          &server_cancel,
-        );
-        tokio::pin!(call);
-        tokio::select! {
-          _ = server_cancel.cancelled() => {
-            Err(ApiError::new(ErrorCode::Cancelled, "镜像盘点已取消"))
-          }
-          res = &mut call => res,
-          _ = tokio::time::sleep(IMAGE_TIMEOUT) => {
-            server_cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(1), call).await;
-            Err(ApiError::new(
-              ErrorCode::Timeout,
-              format!("服务器 {server} 镜像查询超过 {} 秒", IMAGE_TIMEOUT.as_secs()),
-            ))
-          }
+  stream::iter(servers)
+    .map(|server| {
+      let server_cancel = cancel.child_token();
+      async move {
+        if !state.hub.is_online(&server) {
+          return (server, ImageFetch::Offline);
         }
-      };
-      let outcome = match res {
-        Ok(raw) => ImageFetch::Ready(
-          crate::server_images::aggregate_images(
-            snap, &server, raw, true,
+        let res = {
+          let call = state.hub.call::<Vec<LocalImage>>(
+            &server,
+            AgentOp::ListImages,
+            IMAGE_TIMEOUT,
+            None,
+            &server_cancel,
+          );
+          tokio::pin!(call);
+          tokio::select! {
+            _ = server_cancel.cancelled() => {
+              Err(ApiError::new(ErrorCode::Cancelled, "镜像盘点已取消"))
+            }
+            res = &mut call => res,
+            _ = tokio::time::sleep(IMAGE_TIMEOUT) => {
+              server_cancel.cancel();
+              let _ = tokio::time::timeout(Duration::from_secs(1), call).await;
+              Err(ApiError::new(
+                ErrorCode::Timeout,
+                format!("服务器 {server} 镜像查询超过 {} 秒", IMAGE_TIMEOUT.as_secs()),
+              ))
+            }
+          }
+        };
+        let outcome = match res {
+          Ok(raw) => ImageFetch::Ready(
+            crate::server_images::aggregate_images(
+              snap, &server, raw, true,
+            ),
           ),
-        ),
-        Err(err) => {
-          let err = crate::log_redact::redact_error(err);
-          ImageFetch::Failed {
-            message: format!("服务器 {server} 镜像查询失败：{}", err.message),
-            hint: err.hint,
+          Err(err) => {
+            let err = crate::log_redact::redact_error(err);
+            ImageFetch::Failed {
+              message: format!(
+                "服务器 {server} 镜像查询失败：{}",
+                err.message
+              ),
+              hint: err.hint,
+            }
           }
-        }
-      };
-      (server, outcome)
-    }
-  }))
-  .await
+        };
+        (server, outcome)
+      }
+    })
+    .buffer_unordered(FETCH_CONCURRENCY)
+    .collect()
+    .await
 }
 
 /// `GET /api/waste?days=30&category=`
@@ -321,6 +324,7 @@ where
   let _cancel = cancel.clone().drop_guard();
 
   let snap = snapshot::load(&state.db).await?;
+  let net = snap.net(&snap.world);
   let want = |cat: WasteCategory| categories.contains(&cat);
   let want_domain = want(WasteCategory::Domain);
   let want_service = want(WasteCategory::Service);
@@ -328,6 +332,8 @@ where
   let want_secret = want(WasteCategory::Secret);
   let want_data = want(WasteCategory::Data);
   let want_image = want(WasteCategory::Image);
+  let can_query_cloud =
+    auth.has(Perm::Admin) && auth.services.is_none();
 
   let mut items = Vec::new();
   let mut insufficient = Vec::new();
@@ -344,23 +350,27 @@ where
 
   let need_telemetry = want_domain || want_service;
   let telemetry = if need_telemetry {
-    let from = crate::traffic::current_day_start(
-      now - i64::from(days.saturating_sub(1)) * DAY_MS,
-    );
     let servers: Vec<String> =
       snap.world.servers.keys().cloned().collect();
-    let services: Vec<String> = if want_service {
+    let services: Vec<ServiceTelemetryTarget> = if want_service {
       snap
         .world
         .services
-        .keys()
-        .filter(|name| {
+        .iter()
+        .filter(|(name, _)| {
           auth
             .services
             .as_ref()
             .is_none_or(|allowed| allowed.contains(*name))
         })
-        .cloned()
+        .map(|(name, row)| ServiceTelemetryTarget {
+          name: name.clone(),
+          instance_id: row.instance_id.clone(),
+          applied_at: snap
+            .applied
+            .get(name)
+            .map_or(0, |a| a.at.timestamp_millis()),
+        })
         .collect()
     } else {
       Vec::new()
@@ -368,7 +378,7 @@ where
     state
       .db
       .call(move |c| {
-        load_telemetry(c, &servers, &services, from, now)
+        load_telemetry(c, &servers, &services, days, now)
       })
       .await?
   } else {
@@ -377,7 +387,7 @@ where
 
   if telemetry.truncated {
     notes.push(
-      "服务指标扫描点数触及查询上限，部分服务占用统计可能不完整"
+      "服务指标扫描点数触及查询上限，受影响服务已记为数据不足，不判为闲置"
         .into(),
     );
   }
@@ -398,7 +408,8 @@ where
     );
   }
 
-  let cloud_accounts = if want_cloud_ip {
+  // 非管理员或受限令牌绝不查 db::accounts，避免暴露云账号名与厂商。
+  let cloud_accounts = if want_cloud_ip && can_query_cloud {
     state
       .db
       .call_credentials(|c, key| {
@@ -412,6 +423,25 @@ where
       .await?
   } else {
     Vec::new()
+  };
+  let protected_cloud_ips = if want_cloud_ip && can_query_cloud {
+    let mut protected = collect_snapshot_cloud_ips(&snap, &net);
+    let rotated = state.db.call(load_rotate_ip_refs).await?;
+    protected.extend(rotated);
+    protected
+  } else {
+    ProtectedCloudIps::default()
+  };
+  let protected_images = if want_image {
+    let (mut protected, targets) = collect_snapshot_images(&snap);
+    let from_deployments = state
+      .db
+      .call(move |c| load_deployment_images(c, &targets))
+      .await?;
+    protected.extend(from_deployments);
+    protected
+  } else {
+    ProtectedImages::default()
   };
 
   let rollup_fut = async {
@@ -431,7 +461,7 @@ where
           state,
           &snap,
           auth.services.as_ref(),
-          i64::from(days),
+          i64::from(days.min(14)),
           now,
         )
         .await,
@@ -465,7 +495,7 @@ where
     }
   };
   let cloud_fut = async {
-    if want_cloud_ip {
+    if want_cloud_ip && can_query_cloud {
       Some(cloud_fetcher(cloud_accounts, cancel.clone()).await)
     } else {
       None
@@ -495,7 +525,6 @@ where
         let live = crate::http_stats::route_window_snapshot(
           now, 3_600_000, None,
         );
-        let net = snap.net(&snap.world);
         let domain_res = evaluate_domains(&DomainEvalCtx {
           snap: &snap,
           net: &net,
@@ -553,9 +582,12 @@ where
       }
       None => BTreeMap::new(),
     };
-    let roles = ServiceRoles::from_world(&snap.world, now);
+    let roles =
+      ServiceRoles::from_snapshot(&snap, &net, state.listen_port);
     let (svc_items, svc_gaps) = evaluate_services(&ServiceEvalCtx {
       snap: &snap,
+      net: &net,
+      listen_port: state.listen_port,
       allowed_services: auth.services.as_ref(),
       online_servers: &online_servers,
       telemetry: &telemetry,
@@ -570,9 +602,20 @@ where
   }
 
   // 2. 闲置云 IP。
-  if let Some(results) = cloud_res {
+  if want_cloud_ip && !can_query_cloud {
+    insufficient.push(WasteGap {
+      category: WasteCategory::CloudIp,
+      subject: "cloud_ip".into(),
+      server: None,
+      service: None,
+      observed_days: None,
+      reason:
+        "查询云端静态 IP 需要全局管理员权限，数据不足，不判为闲置"
+          .into(),
+    });
+  } else if let Some(results) = cloud_res {
     let (cloud_items, cloud_gaps, cloud_errors) =
-      evaluate_cloud_ips(results);
+      evaluate_cloud_ips(results, &protected_cloud_ips);
     items.extend(cloud_items);
     insufficient.extend(cloud_gaps);
     source_errors.extend(cloud_errors);
@@ -624,8 +667,13 @@ where
   if let Some(results) = images_res {
     let now_dt = chrono::DateTime::from_timestamp_millis(now)
       .unwrap_or_else(Utc::now);
-    let (img_items, img_gaps, img_errors) =
-      evaluate_images(results, days, now_dt, &covered_orphan_images);
+    let (img_items, img_gaps, img_errors) = evaluate_images(
+      results,
+      days,
+      now_dt,
+      &covered_orphan_images,
+      &protected_images,
+    );
     if img_items.len() > 1 {
       notes.push("多张旧镜像体积为表观之和，共享层仅释放一次".into());
     }

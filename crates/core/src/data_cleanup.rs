@@ -58,6 +58,8 @@ pub struct Filters {
   service: Option<String>,
   kind: Option<CleanupKind>,
   expired_only: bool,
+  #[serde(skip)]
+  allowed_servers: Option<BTreeSet<String>>,
 }
 
 fn machine_item(item: &DataCleanupItem) -> bool {
@@ -183,7 +185,32 @@ pub(crate) async fn overview_readonly(
   auth: &Auth,
   cancel: &CancellationToken,
 ) -> Result<DataCleanupView, ApiError> {
-  let filters = Filters::default();
+  let allowed_servers: Option<BTreeSet<String>> =
+    if let Some(allowed) = &auth.services {
+      let snap = snapshot::load_inner(&state.db).await?;
+      let mut servers = BTreeSet::new();
+      for (name, row) in &snap.world.services {
+        if !allowed.contains(name) {
+          continue;
+        }
+        servers.insert(row.spec.server.clone());
+        if let Some(runtime) =
+          snapshot::service_runtime_server(&snap, name)
+        {
+          servers.insert(runtime.to_string());
+        }
+        if let Some(deployed) = snap.deployed.get(name) {
+          servers.insert(deployed.clone());
+        }
+      }
+      Some(servers)
+    } else {
+      None
+    };
+  let filters = Filters {
+    allowed_servers: allowed_servers.clone(),
+    ..Default::default()
+  };
   let Listing {
     policy,
     items,
@@ -196,18 +223,7 @@ pub(crate) async fn overview_readonly(
     .map(|c| c.item)
     .filter(|item| eligible_scope(auth, item))
     .collect();
-  if let Some(allowed) = &auth.services {
-    let snap = snapshot::load_inner(&state.db).await?;
-    let allowed_servers: BTreeSet<String> = snap
-      .world
-      .services
-      .keys()
-      .filter(|name| allowed.contains(*name))
-      .filter_map(|name| {
-        snapshot::service_runtime_server(&snap, name)
-      })
-      .map(str::to_string)
-      .collect();
+  if let Some(allowed_servers) = allowed_servers {
     skipped.retain(|s| {
       allowed_servers.contains(&s.server)
         || items.iter().any(|item| item.server == s.server)

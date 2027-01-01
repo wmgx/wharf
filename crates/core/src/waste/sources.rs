@@ -11,7 +11,10 @@ use wharf_api_types::{
   waste::{WasteCategory, WasteGap, WasteItem, WasteSourceError},
 };
 
-use super::telemetry::{DAY_MS, fmt_bytes, parse_docker_time};
+use super::{
+  protect::{ProtectedCloudIps, ProtectedImages},
+  telemetry::{DAY_MS, fmt_bytes, parse_docker_time},
+};
 
 pub(super) enum CloudIpFetch {
   Inventory(CloudInventory),
@@ -24,6 +27,7 @@ pub(super) enum CloudIpFetch {
 
 pub(super) fn evaluate_cloud_ips(
   results: Vec<(String, String, CloudIpFetch)>,
+  protected: &ProtectedCloudIps,
 ) -> (Vec<WasteItem>, Vec<WasteGap>, Vec<WasteSourceError>) {
   let mut items = Vec::new();
   let mut gaps = Vec::new();
@@ -33,7 +37,9 @@ pub(super) fn evaluate_cloud_ips(
     match outcome {
       CloudIpFetch::Inventory(inv) => {
         for addr in inv.addresses {
-          if addr.status != "RESERVED" {
+          if addr.status != "RESERVED"
+            || protected.is_protected(&addr)
+          {
             continue;
           }
           items.push(WasteItem {
@@ -54,7 +60,7 @@ pub(super) fn evaluate_cloud_ips(
             reclaimable_memory_bytes: None,
             reclaimable_summary: Some("1 个静态公网 IP".into()),
             evidence: format!(
-              "云账号 {account}（项目 {}，区域 {}，等级 {}）中的静态外部地址 {} 当前状态为 RESERVED，未绑定任何实例",
+              "云账号 {account}（项目 {}，区域 {}，等级 {}）中的静态外部地址 {} 当前状态为 RESERVED，未绑定任何实例且未被服务器、DNS 或换绑保留记录引用",
               inv.project, addr.region, addr.tier, addr.ip
             ),
             command: format!("wharf server cloud list {account}"),
@@ -121,8 +127,11 @@ pub(super) fn evaluate_secrets(
         "未被任何服务、定时任务、网关、部署钩子、镜像仓库或公共服务引用（最近更新于 {}，距今 {age_days} 天；复用 secret unused）",
         row.updated_at.format("%Y-%m-%d"),
       ),
-      command: format!("wharf secret rm {}", row.name),
-      caveat: None,
+      command: format!("wharf secret rm {} --dry-run", row.name),
+      caveat: Some(
+        "以上为预览命令；去掉 --dry-run 执行后立即删除，无二次确认"
+          .into(),
+      ),
     });
   }
   items
@@ -216,6 +225,11 @@ pub(super) fn evaluate_data(
     if let Some(detail) = &item.detail {
       parts.push(detail.clone());
     }
+    let caveat = if item.unlabeled {
+      "首次执行仅返回确认码，追加 --confirm 才删除；无 compose 标签的悬空卷，批量清理默认跳过，删前请核对归属"
+    } else {
+      "首次执行仅返回确认码，追加 --confirm 才删除"
+    };
     items.push(WasteItem {
       id: format!("data/{}", item.id),
       category: WasteCategory::Data,
@@ -229,10 +243,7 @@ pub(super) fn evaluate_data(
       reclaimable_summary: size_text,
       evidence: parts.join("，"),
       command: format!("wharf data cleanup --id {} --apply", item.id),
-      caveat: item.unlabeled.then(|| {
-        "无 compose 标签的悬空卷，批量清理默认跳过，删前请核对归属"
-          .into()
-      }),
+      caveat: Some(caveat.into()),
     });
   }
 
@@ -253,6 +264,7 @@ pub(super) fn evaluate_images(
   days: u32,
   now: DateTime<Utc>,
   covered_orphan_images: &BTreeSet<(String, String)>,
+  protected: &ProtectedImages,
 ) -> (Vec<WasteItem>, Vec<WasteGap>, Vec<WasteSourceError>) {
   let mut items = Vec::new();
   let mut gaps = Vec::new();
@@ -287,6 +299,7 @@ pub(super) fn evaluate_images(
             || row.protected_reason.is_some()
             || covered_orphan_images
               .contains(&(server.clone(), row.id.clone()))
+            || protected.is_protected(&server, &row.id, &row.tags)
           {
             continue;
           }
@@ -326,11 +339,11 @@ pub(super) fn evaluate_images(
               fmt_bytes(row.size)
             ),
             command: format!(
-              "wharf server image rm {server} {}",
-              row.short_id
+              "wharf server prune {server} --dry-run --only images --keep-days {days}"
             ),
             caveat: Some(format!(
-              "多镜像共享层只释放一次；批量预览可运行 wharf server prune {server} --dry-run --only images --keep-days {days}"
+              "多镜像共享层只释放一次；如需精准单删可运行 wharf server image rm {server} {}（执行后立即删除，无二次确认）",
+              row.short_id
             )),
           });
         }

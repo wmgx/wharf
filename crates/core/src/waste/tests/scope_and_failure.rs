@@ -13,8 +13,8 @@ use wharf_api_types::{
 
 use super::super::*;
 use super::{
-  MIB, auth_with, seed_server_days, seed_service_samples,
-  upsert_resource,
+  MIB, auth_with, seed_deployment, seed_gateway_http_days,
+  seed_service_samples, upsert_resource,
 };
 use crate::db;
 
@@ -170,11 +170,13 @@ async fn permissions_and_service_scope_filtering() {
   let state = crate::rules::tests::test_state();
   let now = db::now_ms();
   let old_created = now - 20 * DAY_MS;
+  let deploy_at = now - 12 * DAY_MS;
 
   state
     .db
     .call_credentials(move |c, key| {
       upsert_resource(c, "server", "s1", json!({}), json!({}), old_created)?;
+      upsert_resource(c, "server", "s2", json!({}), json!({}), old_created)?;
       upsert_resource(
         c,
         "gateway",
@@ -183,15 +185,19 @@ async fn permissions_and_service_scope_filtering() {
         json!({}),
         old_created,
       )?;
-      for svc in ["app-a", "app-b"] {
+      for (svc, srv, inst) in [
+        ("app-a", "s1", "inst_a"),
+        ("app-b", "s2", "inst_b"),
+      ] {
         upsert_resource(
           c,
           "service",
           svc,
-          json!({"server": "s1", "source": {"image": "nginx:1"}}),
-          json!({}),
+          json!({"server": srv, "source": {"image": "nginx:1"}}),
+          json!({"instance_id": inst}),
           old_created,
         )?;
+        seed_deployment(c, svc, srv, inst, deploy_at, json!([]), true)?;
         seed_service_samples(c, svc, now, 12, 0.05, 16.0 * MIB)?;
       }
       upsert_resource(
@@ -210,8 +216,20 @@ async fn permissions_and_service_scope_filtering() {
         json!({}),
         old_created,
       )?;
-      seed_server_days(c, "s1", now, 12)?;
+      seed_gateway_http_days(c, "s1", "probe.example.test", now, 20)?;
       key.put_secret(c, "GLOBAL_UNUSED", "fixture-secret", old_created, true)?;
+      key.put_account(
+        c,
+        db::AccountRow {
+          display_name: None,
+          name: "secret-cloud-acct".into(),
+          kind: "gcp".into(),
+          token: "{}".into(),
+          zones: vec![],
+          warnings: vec![],
+          updated_at: old_created,
+        },
+      )?;
       Ok(())
     })
     .await
@@ -240,6 +258,9 @@ async fn permissions_and_service_scope_filtering() {
       ..Default::default()
     })),
     _ => panic!("受限令牌不应查询镜像"),
+  });
+  state.hub.mock_data_cleanup_agent("s2", |_| {
+    panic!("受限令牌不应扫描范围外服务器 s2")
   });
 
   let no_read = auth_with(&[Perm::Summary], None);
@@ -297,6 +318,29 @@ async fn permissions_and_service_scope_filtering() {
       .iter()
       .any(|i| i.category == WasteCategory::Secret)
   );
+
+  // 非管理员全局只读令牌不查云账号，只返回单条不含账号名与厂商的 gap。
+  let non_admin = auth_with(&[Perm::Read], None);
+  let cloud_report = collect_with(
+    &state,
+    &non_admin,
+    30,
+    vec![WasteCategory::CloudIp],
+    now,
+    |_, _| async { panic!("非管理员不应调用云查询") },
+  )
+  .await
+  .unwrap();
+  assert!(cloud_report.items.is_empty());
+  assert_eq!(cloud_report.insufficient.len(), 1);
+  assert_eq!(cloud_report.insufficient[0].subject, "cloud_ip");
+  let json_text = serde_json::to_string(&cloud_report).unwrap();
+  for leaked in ["secret-cloud-acct", "gcp"] {
+    assert!(
+      !json_text.to_ascii_lowercase().contains(leaked),
+      "非管理员输出不得泄露 {leaked}：{json_text}"
+    );
+  }
 
   assert_eq!(validate_days(None).unwrap(), 30);
   assert!(validate_days(Some(0)).is_err());

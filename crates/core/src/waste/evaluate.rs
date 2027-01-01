@@ -16,14 +16,16 @@ use crate::{
 };
 
 use super::telemetry::{
-  DAY_MS, MIN_OBSERVE_DAYS, ServiceRoles, Telemetry, fmt_bytes,
-  is_scheduled_service, is_tcp_or_udp_service,
+  CoverageCheck, DAY_MS, ServiceRoles, Telemetry,
+  check_observation_coverage, coverage_gap_detail, day_index,
+  fmt_bytes, is_scheduled_service, should_skip_route,
 };
 
 const LOW_CPU_MEAN_PCT: f64 = 1.0;
 const LOW_CPU_PEAK_PCT: f64 = 5.0;
 const LOW_NET_MEAN_BPS: f64 = 1024.0;
 const MIB_BYTES: f64 = 1_048_576.0;
+const MAX_LIMITS_DAYS: u32 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RouteTrafficOutcome {
@@ -58,6 +60,18 @@ pub(super) fn evaluate_domains(
   let mut gaps = Vec::new();
   let mut outcomes = BTreeMap::new();
 
+  let live_servers: BTreeSet<&str> = ctx
+    .live
+    .values()
+    .filter(|agg| agg.reqs > 0)
+    .flat_map(|agg| agg.servers.iter().map(String::as_str))
+    .collect();
+  let domain_from = crate::traffic::current_day_start(
+    ctx.now - i64::from(ctx.days.saturating_sub(1)) * DAY_MS,
+  );
+  let window_min_day = day_index(domain_from);
+  let today_day = day_index(ctx.now);
+
   for (host, route) in &ctx.snap.world.routes {
     if let Some(allowed) = ctx.allowed_services
       && !crate::token_scope::route_spec_in_scope(
@@ -67,17 +81,12 @@ pub(super) fn evaluate_domains(
     {
       continue;
     }
-    if route.spec.disabled
-      || route.spec.offline
-      || route.spec.internal
-      || route.spec.expires_at.is_some_and(|at| at < ctx.now)
-      || crate::join::is_core_route(
-        &ctx.snap.world,
-        ctx.net,
-        &route.spec,
-        ctx.listen_port,
-      )
-    {
+    if should_skip_route(
+      &ctx.snap.world,
+      ctx.net,
+      ctx.listen_port,
+      &route.spec,
+    ) {
       continue;
     }
 
@@ -145,78 +154,73 @@ pub(super) fn evaluate_domains(
       continue;
     }
 
-    if ctx.days < MIN_OBSERVE_DAYS {
+    let route_created =
+      ctx.telemetry.route_created_at.get(host).copied();
+    let route_age_days =
+      route_created.map(|at| ((ctx.now - at).max(0) / DAY_MS) as u32);
+    let min_day = route_created
+      .map_or(window_min_day, |at| window_min_day.max(day_index(at)));
+
+    let mut observed_days: Option<u32> = None;
+    let mut coverage_failure: Option<(&str, Option<u32>, String)> =
+      None;
+    for &srv in &gw_servers {
+      let cov = ctx.telemetry.servers.get(srv);
+      let has_live = live_servers.contains(srv);
+      let mut sampled_days = cov.map_or(0u32, |c| {
+        c.days.iter().filter(|&&d| d >= min_day).count() as u32
+      });
+      if has_live
+        && today_day >= min_day
+        && cov.is_none_or(|c| !c.days.contains(&today_day))
+      {
+        sampled_days = sampled_days.saturating_add(1);
+      }
+      let latest_sample_ms = match (
+        cov.and_then(|c| c.latest_ms),
+        has_live.then_some(ctx.now),
+      ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+      };
+      match check_observation_coverage(CoverageCheck {
+        requested_days: ctx.days,
+        age_days: route_age_days,
+        sampled_days,
+        latest_sample_ms,
+        truncated: false,
+        now_ms: ctx.now,
+      }) {
+        Ok(days) => {
+          observed_days =
+            Some(observed_days.map_or(days, |cur| cur.min(days)));
+        }
+        Err(err) => {
+          let (obs, reason) = coverage_gap_detail(
+            &format!("网关服务器 {srv} "),
+            "缺少 HTTP 流量指标（traffic.host_reqs）",
+            err,
+          );
+          coverage_failure = Some((srv, obs, reason));
+          break;
+        }
+      }
+    }
+    if let Some((srv, obs, reason)) = coverage_failure {
       outcomes
         .insert(host.clone(), RouteTrafficOutcome::Insufficient);
       gaps.push(WasteGap {
         category: WasteCategory::Domain,
         subject: format!("route/{host}"),
-        server: gw_servers.first().copied().map(str::to_string),
+        server: Some(srv.to_string()),
         service: svc,
-        observed_days: Some(ctx.days),
-        reason: format!(
-          "观察窗口仅 {} 天，不足 {MIN_OBSERVE_DAYS} 天，数据不足，不判为闲置",
-          ctx.days
-        ),
+        observed_days: obs,
+        reason,
       });
       continue;
     }
 
-    let route_age_days = ctx
-      .telemetry
-      .route_created_at
-      .get(host)
-      .map(|&at| ((ctx.now - at).max(0) / DAY_MS) as u32);
-    if let Some(age) = route_age_days
-      && age < MIN_OBSERVE_DAYS
-    {
-      outcomes
-        .insert(host.clone(), RouteTrafficOutcome::Insufficient);
-      gaps.push(WasteGap {
-        category: WasteCategory::Domain,
-        subject: format!("route/{host}"),
-        server: gw_servers.first().copied().map(str::to_string),
-        service: svc,
-        observed_days: Some(age),
-        reason: format!(
-          "域名创建仅 {age} 天，不足 {MIN_OBSERVE_DAYS} 天，数据不足，不判为闲置"
-        ),
-      });
-      continue;
-    }
-
-    let (min_srv, min_cov_days) = gw_servers
-      .iter()
-      .map(|srv| {
-        let count = ctx
-          .telemetry
-          .servers
-          .get(*srv)
-          .map_or(0, |cov| cov.days.len() as u32);
-        (*srv, count)
-      })
-      .min_by_key(|(_, count)| *count)
-      .unwrap_or(("", 0));
-    if min_cov_days < MIN_OBSERVE_DAYS {
-      outcomes
-        .insert(host.clone(), RouteTrafficOutcome::Insufficient);
-      gaps.push(WasteGap {
-        category: WasteCategory::Domain,
-        subject: format!("route/{host}"),
-        server: Some(min_srv.to_string()),
-        service: svc,
-        observed_days: Some(min_cov_days),
-        reason: format!(
-          "网关服务器 {min_srv} 监控数据仅覆盖 {min_cov_days} 天，不足 {MIN_OBSERVE_DAYS} 天，数据不足，不判为闲置"
-        ),
-      });
-      continue;
-    }
-
-    let observed_days = ctx
-      .days
-      .min(min_cov_days)
-      .min(route_age_days.unwrap_or(ctx.days));
+    let observed_days = observed_days.unwrap_or(0);
     let rollup_entry = ctx.rollup.get(host);
     let live_entry = ctx.live.get(host);
     let reqs = rollup_entry
@@ -278,6 +282,8 @@ pub(super) fn evaluate_domains(
 
 pub(super) struct ServiceEvalCtx<'a> {
   pub(super) snap: &'a Snapshot,
+  pub(super) net: &'a Net,
+  pub(super) listen_port: u16,
   pub(super) allowed_services: Option<&'a BTreeSet<String>>,
   pub(super) online_servers: &'a BTreeSet<String>,
   pub(super) telemetry: &'a Telemetry,
@@ -294,6 +300,12 @@ pub(super) fn evaluate_services(
 ) -> (Vec<WasteItem>, Vec<WasteGap>) {
   let mut items = Vec::new();
   let mut gaps = Vec::new();
+
+  let svc_window_days = if ctx.telemetry.metrics_retention_days > 0 {
+    ctx.days.min(ctx.telemetry.metrics_retention_days)
+  } else {
+    ctx.days
+  };
 
   for (name, row) in &ctx.snap.world.services {
     if let Some(allowed) = ctx.allowed_services
@@ -325,9 +337,9 @@ pub(super) fn evaluate_services(
 
     let has_public_http =
       ctx.roles.public_http_services.contains(name);
+    let has_non_http_port =
+      ctx.roles.non_http_port_services.contains(name);
     let is_layer4 = ctx.roles.layer4_services.contains(name);
-    let is_tcp_or_udp =
-      is_tcp_or_udp_service(&row.spec, is_layer4, has_public_http);
     let is_scheduled = is_scheduled_service(
       name,
       &row.spec,
@@ -342,11 +354,12 @@ pub(super) fn evaluate_services(
           .values()
           .any(|l| l.memory_mb.is_some_and(|v| v > 0));
     let non_http_protected = !has_public_http
-      || is_tcp_or_udp
+      || has_non_http_port
+      || is_layer4
       || is_scheduled
       || is_depended;
 
-    // 无公网域名、定时任务、TCP/UDP 或被依赖服务不因零 HTTP 流量判为闲置；
+    // 无公网域名、有非 HTTP 宿主机端口/UDP/layer4、定时任务或被依赖/公共服务提供方不因零 HTTP 流量判为闲置；
     // 若未配置显式内存上限，则直接跳过。
     if non_http_protected && !has_explicit_mem_limit {
       continue;
@@ -366,43 +379,51 @@ pub(super) fn evaluate_services(
       continue;
     }
 
-    if ctx.days < MIN_OBSERVE_DAYS {
+    let stats = ctx.telemetry.services.get(name);
+    let truncated = stats.is_some_and(|s| s.truncated);
+    if !truncated && stats.is_none_or(|s| !s.attributable) {
       gaps.push(WasteGap {
         category: WasteCategory::Service,
         subject: format!("service/{name}"),
         server: Some(server.to_string()),
         service: Some(name.clone()),
-        observed_days: Some(ctx.days),
-        reason: format!(
-          "观察窗口仅 {} 天，不足 {MIN_OBSERVE_DAYS} 天，数据不足，不判为闲置",
-          ctx.days
-        ),
+        observed_days: None,
+        reason:
+          "服务尚未部署或监控采样无法归属到当前实例部署记录，数据不足，不判为闲置"
+            .into(),
       });
       continue;
     }
 
-    let stats = ctx.telemetry.services.get(name);
-    let sample_days = stats.map_or(0, |s| s.days.len() as u32);
-    let age_days = ctx
-      .telemetry
-      .service_created_at
-      .get(name)
-      .map(|&at| ((ctx.now - at).max(0) / DAY_MS) as u32);
+    let age_days = stats
+      .and_then(|s| s.since_ms)
+      .map(|at| ((ctx.now - at).max(0) / DAY_MS) as u32);
+    let sampled_days = stats.map_or(0, |s| s.days.len() as u32);
+    let latest_sample_ms = stats.and_then(|s| s.latest_ms);
     let observed_days =
-      ctx.days.min(sample_days).min(age_days.unwrap_or(ctx.days));
-    if observed_days < MIN_OBSERVE_DAYS {
-      gaps.push(WasteGap {
-        category: WasteCategory::Service,
-        subject: format!("service/{name}"),
-        server: Some(server.to_string()),
-        service: Some(name.clone()),
-        observed_days: Some(observed_days),
-        reason: format!(
-          "服务监控数据仅覆盖 {observed_days} 天，不足 {MIN_OBSERVE_DAYS} 天，数据不足，不判为闲置"
-        ),
-      });
-      continue;
-    }
+      match check_observation_coverage(CoverageCheck {
+        requested_days: svc_window_days,
+        age_days,
+        sampled_days,
+        latest_sample_ms,
+        truncated,
+        now_ms: ctx.now,
+      }) {
+        Ok(days) => days,
+        Err(err) => {
+          let (obs, reason) =
+            coverage_gap_detail("服务", "缺少有效资源监控采样", err);
+          gaps.push(WasteGap {
+            category: WasteCategory::Service,
+            subject: format!("service/{name}"),
+            server: Some(server.to_string()),
+            service: Some(name.clone()),
+            observed_days: obs,
+            reason,
+          });
+          continue;
+        }
+      };
 
     // 1. 先检查带公网 HTTP 路由且非受保护类的服务是否长期零流量且极低占用。
     let mut emitted_idle_stop = false;
@@ -415,23 +436,25 @@ pub(super) fn evaluate_services(
         && stats.cpu_peak < LOW_CPU_PEAK_PCT
         && net_mean < LOW_NET_MEAN_BPS
       {
-        let public_hosts: Vec<&String> = ctx
-          .snap
-          .world
-          .routes
-          .iter()
-          .filter(|(_, r)| {
-            !r.spec.disabled
-              && !r.spec.offline
-              && !r.spec.internal
-              && r.spec.expires_at.is_none_or(|at| at >= ctx.now)
-              && (r.spec.service == *name
+        let public_hosts: Vec<&String> =
+          ctx
+            .snap
+            .world
+            .routes
+            .iter()
+            .filter(|(_, r)| {
+              !should_skip_route(
+                &ctx.snap.world,
+                ctx.net,
+                ctx.listen_port,
+                &r.spec,
+              ) && (r.spec.service == *name
                 || r.spec.paths.iter().any(|p| {
                   p.service.as_deref() == Some(name.as_str())
                 }))
-          })
-          .map(|(h, _)| h)
-          .collect();
+            })
+            .map(|(h, _)| h)
+            .collect();
         let mut any_traffic = false;
         let mut any_insufficient = false;
         let mut min_route_days = observed_days;
@@ -508,6 +531,7 @@ pub(super) fn evaluate_services(
         (lim.current_memory_mb, lim.memory_mb)
       && f64::from(rec_mb) < cur_mb
     {
+      let lim_days = observed_days.min(MAX_LIMITS_DAYS);
       let excess_bytes = ((cur_mb - f64::from(rec_mb)).max(0.0)
         * MIB_BYTES)
         .round() as u64;
@@ -528,7 +552,7 @@ pub(super) fn evaluate_services(
         name: name.clone(),
         server: Some(server.to_string()),
         service: Some(name.clone()),
-        observed_days: Some(observed_days),
+        observed_days: Some(lim_days),
         reclaimable_bytes: None,
         reclaimable_memory_bytes: Some(excess_bytes),
         reclaimable_summary: Some(format!(
@@ -537,7 +561,7 @@ pub(super) fn evaluate_services(
           cur_mb.round() as u64,
         )),
         evidence: format!(
-          "近 {observed_days} 天内存上限 {cur_mb:.0} MiB，均值 {mean_mb:.1} MiB、峰值 {peak_mb:.1} MiB，无 OOM，建议下调至 {rec_mb} MiB（复用 inspect top 资源上限建议）"
+          "近 {lim_days} 天内存上限 {cur_mb:.0} MiB，均值 {mean_mb:.1} MiB、峰值 {peak_mb:.1} MiB，无 OOM，建议下调至 {rec_mb} MiB（复用 inspect top 资源上限建议）"
         ),
         command,
         caveat: None,
