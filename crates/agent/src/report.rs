@@ -309,7 +309,14 @@ impl Reporter {
       async { self.subnets.lock().await.collect(&self.docker).await },
     );
     let gcp = gcp.ok().and_then(Option::as_ref);
+    // 手动指定的公网 IP 以用户为准。
+    let behind_nat = self.public_ip.is_none()
+      && egress
+        .ipv4
+        .as_deref()
+        .is_some_and(|ip| is_behind_nat(ip, &ifaces(), &vendor()));
     AgentReport {
+      behind_nat,
       aliyun,
       gcp: gcp.map(|g| g.identity.clone()),
       gcp_project_number: gcp.and_then(|g| g.project_number.clone()),
@@ -527,6 +534,32 @@ fn filter_lan_ips(ifaces: &[Iface]) -> Vec<String> {
   ips
 }
 
+fn vendor() -> String {
+  std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+    .unwrap_or_default()
+}
+
+/// 云主机的公网 IP 由厂商映射，同样不在网卡上，但外面能连到，不能当成路由器出口。
+fn is_behind_nat(ip: &str, ifaces: &[Iface], vendor: &str) -> bool {
+  const CLOUDS: &[&str] = &[
+    "google",
+    "alibaba",
+    "amazon",
+    "microsoft",
+    "tencent",
+    "huawei",
+    "oracle",
+    "digitalocean",
+    "openstack",
+  ];
+  let vendor = vendor.to_ascii_lowercase();
+  !ifaces.is_empty()
+    && !CLOUDS.iter().any(|c| vendor.contains(c))
+    && ip
+      .parse::<Ipv4Addr>()
+      .is_ok_and(|ip| ifaces.iter().all(|i| i.ip != ip))
+}
+
 fn is_tailscale_iface(name: &str) -> bool {
   let lower = name.to_ascii_lowercase();
   lower.starts_with("tailscale") || lower.starts_with("utun")
@@ -728,6 +761,13 @@ mod tests {
       ip: ip.parse().unwrap(),
     });
     assert_eq!(filter_lan_ips(&ifaces), ["10.20.0.5"]);
+    for (ip, vendor, nat) in [
+      ("198.51.100.1", "ASUS\n", true),
+      ("198.51.100.1", "Alibaba Cloud\n", false),
+      ("203.0.113.7", "QEMU\n", false),
+    ] {
+      assert_eq!(is_behind_nat(ip, &ifaces, vendor), nat, "{vendor}");
+    }
   }
 
   #[test]

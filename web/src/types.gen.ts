@@ -188,6 +188,10 @@ export interface AgentReport {
   arch: string;
   backup_repos?: Record<string, number> | null;
   /**
+   * 公网 IP 只是路由器的出口地址，不属于这台机器。旧版本 agent 没有。
+   */
+  behind_nat?: boolean;
+  /**
    * 构建号，见 [crate::BUILD]。旧版本 agent 没有。
    */
   build?: string;
