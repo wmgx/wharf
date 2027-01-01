@@ -258,6 +258,8 @@ test("同因合并与全站统一计数：15 个同入口域名各处都计 1，
   assert.equal(groupedPorts.length, 1);
   assert.equal(groupedPorts[0].title, "6 台服务器有未确认的公网端口");
   assert.equal(groupedPorts[0].ackableMembers.length, 0);
+  assert.equal(groupInboxItems(ports.slice(0, 2)).length, 1);
+  assert.equal(groupInboxItems(ports.slice(0, 1))[0].kind, "item");
 
   // summarizeInbox 与 partitionInboxEntries 复用同一合并规则：15 个同入口域名在各处全计 1
   const routes = Array.from({ length: 15 }, (_, i) => ({

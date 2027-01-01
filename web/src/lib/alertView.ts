@@ -408,7 +408,7 @@ function buildGroupEntry<T extends GroupableInboxItem>(
   };
 }
 
-/** 服务更新统一合并，其他事项同类满 3 条才合并。 */
+/** 服务更新统一合并，公网端口满 2 台合并，其他事项同类满 3 条才合并。 */
 export function groupInboxItems<T extends GroupableInboxItem>(
   items: readonly T[],
 ): InboxListEntry<T>[] {
@@ -429,7 +429,8 @@ export function groupInboxItems<T extends GroupableInboxItem>(
   const out: InboxListEntry<T>[] = [];
   for (const key of order) {
     const bucket = buckets.get(key)!;
-    if (bucket.code !== "update_available" && bucket.members.length < INBOX_MERGE_THRESHOLD) {
+    const min = bucket.code === "update_available" ? 1 : bucket.code === "exposed_port" ? 2 : INBOX_MERGE_THRESHOLD;
+    if (bucket.members.length < min) {
       for (const item of bucket.members) out.push({ kind: "item", item });
     } else {
       out.push(buildGroupEntry(key, bucket.code, bucket.group, bucket.members));

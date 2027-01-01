@@ -68,6 +68,8 @@ export function ServerExposure({ server }: { server: string }) {
     setBusy(false);
   }
 
+  const rows = programs(data, showInternal ? internal.data : null);
+
   return <>
     <ErrorNote error={error ?? readError ?? (showInternal ? internal.error : null)} />
     {data?.cloud?.error && <p className="mb-3 text-sm text-muted-foreground wrap-anywhere">云防火墙核对失败，{data.cloud.error}</p>}
@@ -82,14 +84,15 @@ export function ServerExposure({ server }: { server: string }) {
         <Button variant="outline" size="sm" disabled={busy} onClick={check}>重新检查</Button>
       </div>
       <DataTable
-        rows={programs(data, showInternal ? internal.data : null)}
+        rows={rows}
+        maxHeightClass="max-h-none"
         rowKey={(r) => r.key}
         loading={loading || (showInternal && internal.loading)}
         empty={!data?.checked_at ? "还没有检查过" : showInternal ? "没有监听的端口" : "没有对外监听的端口"}
         cols={[
           { key: "name", header: "程序", cell: (r) => <span className="wrap-anywhere">{r.name}</span> },
           { key: "ports", header: "端口", cell: (r) => <span className="font-mono wrap-anywhere">{r.ports.join("、")}</span> },
-          { key: "reach", header: "公网能否连到", cell: (r) => r.reach },
+          ...(rows.some((r) => r.reach) ? [{ key: "reach", header: "公网能否连到", cell: (r: Program) => r.reach || "—" }] : []),
           { key: "action", header: "操作", right: true, bare: true, cell: (r) => r.action &&
             <Button size="xs" variant="outline" disabled={busy} onClick={() => confirm(r)}>
               {r.action === "ack" ? "标为正常" : "取消确认"}

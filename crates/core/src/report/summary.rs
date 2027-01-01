@@ -12,7 +12,7 @@ const TIER_PEAK: u8 = 3;
 const TIER_NEW_ALERT: u8 = 2;
 const TIER_YOY: u8 = 1;
 
-fn fmt_bytes(bytes: f64) -> String {
+pub(crate) fn fmt_bytes(bytes: f64) -> String {
   let sign = if bytes < 0.0 { "-" } else { "" };
   let mut v = bytes.abs();
   let units = ["B", "KB", "MB", "GB", "TB"];
