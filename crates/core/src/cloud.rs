@@ -4,7 +4,9 @@ mod aliyun_command;
 mod command;
 pub(crate) mod connect;
 mod create;
+pub(crate) mod firewall;
 mod ip;
+pub(crate) mod power;
 
 use crate::{
   api::ApiResult,
@@ -103,6 +105,52 @@ async fn account_row(
         .ok_or_else(|| ApiError::not_found("找不到对应的云账号"))
     })
     .await
+}
+
+fn manage_error(server: &str) -> ApiError {
+  ApiError::new(ErrorCode::Forbidden, "阿里云账号缺少“管理”权限")
+    .with_hint(format!("在账号中升级权限，或运行 wharf ops account connect aliyun --server {server} --level manage --wait"))
+}
+
+async fn machine(
+  state: &AppState,
+  snap: &Snapshot,
+  server: &str,
+  manage: bool,
+) -> Result<
+  (
+    wharf_providers::aliyun::Session,
+    wharf_api_types::cloud::AliyunIdentity,
+    String,
+    i64,
+  ),
+  ApiError,
+> {
+  let (id, name) = crate::cloud_firewall::linked_instance(
+    snap, server,
+  )
+  .ok_or_else(|| {
+    ApiError::invalid("找不到唯一关联的云实例")
+      .with_hint("请先核对服务器与云账号的关联")
+  })?;
+  let row = account_row(state, &name).await?;
+  if row.kind != "aliyun"
+    || aliyun::account(&row.token)?.0 != id.account_id
+  {
+    return Err(stale());
+  }
+  let subject = aliyun::subject(state, &id.account_id).await?;
+  let client = wharf_providers::aliyun::open(
+    &id.account_id,
+    &id.region,
+    &subject,
+  )
+  .await
+  .map_err(provider)?;
+  if manage && !client.manage {
+    return Err(manage_error(server));
+  }
+  Ok((client, id, name, row.updated_at))
 }
 
 fn gcp_token(row: &db::AccountRow) -> Result<&str, ApiError> {
@@ -247,7 +295,9 @@ pub(crate) struct Operation {
 impl Operation {
   pub(crate) fn rotating_server(&self) -> Option<&str> {
     match &self.change {
-      Change::Create(_) => None,
+      Change::Create(_) | Change::Firewall(_) | Change::Power(_) => {
+        None
+      }
       Change::RotateIp(r) => Some(&r.server),
     }
   }
@@ -255,6 +305,8 @@ impl Operation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Change {
+  Firewall(Box<firewall::Update>),
+  Power(Box<power::Power>),
   Create(create::Purchase),
   RotateIp(Box<ip::Rotation>),
 }
@@ -280,6 +332,26 @@ pub(crate) async fn plan(
   req: CloudPlan,
 ) -> Result<Planned, ApiError> {
   let account = match &req.cloud {
+    CloudAction::Power { server, operation } => {
+      return power::plan(
+        state,
+        server.clone(),
+        *operation,
+        req.note,
+      )
+      .await;
+    }
+    CloudAction::Firewall { .. } => {
+      return tokio::time::timeout(
+        Duration::from_secs(90),
+        firewall::plan(state, req),
+      )
+      .await
+      .map_err(|_| {
+        ApiError::new(ErrorCode::Timeout, "读取安全组超时")
+          .with_hint("稍后重新预览")
+      })?;
+    }
     CloudAction::Create { account, .. }
     | CloudAction::RotateIp { account, .. } => account.clone(),
   };
@@ -290,6 +362,9 @@ pub(crate) async fn plan(
   b.full_baseline = true;
   let seed = crate::world::new_id("cloud");
   let (change, id, title) = match req.cloud {
+    CloudAction::Firewall { .. } | CloudAction::Power { .. } => {
+      unreachable!()
+    }
     CloudAction::Create {
       name,
       zone,
@@ -404,10 +479,23 @@ pub(crate) async fn plan(
 pub(crate) async fn execute(
   state: &AppState,
   snap: &Snapshot,
+  run_id: &str,
   operation: &Operation,
   progress: ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  if let Change::Power(p) = &operation.change {
+    return power::run(
+      state, snap, run_id, operation, p, progress, cancel,
+    )
+    .await;
+  }
+  if let Change::Firewall(update) = &operation.change {
+    return firewall::run(
+      state, snap, run_id, operation, update, progress, cancel,
+    )
+    .await;
+  }
   let (session, revision) =
     cancellable(cancel, session(state, &operation.account)).await?;
   if session.project != operation.project
@@ -423,6 +511,7 @@ pub(crate) async fn execute(
     cancel,
   };
   match &operation.change {
+    Change::Firewall(_) | Change::Power(_) => unreachable!(),
     Change::Create(p) => {
       cancellable(cancel, create::run(&ctx, snap, p)).await
     }

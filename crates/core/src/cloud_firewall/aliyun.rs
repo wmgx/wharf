@@ -70,7 +70,7 @@ pub(super) async fn read(
   parse(&vm, &ingress).ok_or_else(invalid)
 }
 
-fn parse(
+pub(crate) fn parse(
   vm: &Value,
   groups: &[(&str, String, Vec<Value>)],
 ) -> Option<Firewall> {
@@ -97,8 +97,9 @@ fn parse(
         }
       }
       if rules.iter().any(|r| r.unknown) {
-        fw.error =
-          Some("部分安全组规则引用了列表或限制了源端口，无法核对");
+        fw.error = Some(
+          "部分安全组规则引用了列表或限制了源端口、目的地址，无法核对",
+        );
       }
       rules.sort_by_key(|r| (r.priority, !r.deny, !r.unknown));
       fw.stacks.push(Stack {
@@ -194,7 +195,11 @@ fn add_rule(
     name,
     priority,
     deny,
-    unknown: prefix || port_list || source_ports,
+    unknown: prefix
+      || port_list
+      || source_ports
+      || set("DestCidrIp")
+      || set("Ipv6DestCidrIp"),
     sources,
     proto,
     ports,

@@ -1,9 +1,12 @@
 mod panes;
+mod picker;
 
 use std::{
-  io::{IsTerminal, Write},
+  collections::HashMap,
+  fs,
+  io::{self, IsTerminal, Write},
   os::fd::{AsRawFd, OwnedFd},
-  time::Duration,
+  time::{Duration, SystemTime},
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -27,7 +30,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(clap::Args)]
 pub struct Args {
-  /// 一个服务器名或服务名，或 2～6 个不同的服务器名。
+  /// 服务器名、服务名或 2～6 个服务器名。留空可选服务器、会话和服务容器。
   names: Vec<String>,
   /// 接入指定的远端 tmux 会话，没有就新建。仅限单台服务器。
   #[arg(long, conflicts_with = "browser")]
@@ -44,6 +47,12 @@ pub struct Args {
   /// 把键盘输入同步发送给所有分屏。
   #[arg(long)]
   sync: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+  Servers(Vec<String>, Option<String>),
+  Service(String, Option<String>),
 }
 
 pub(crate) async fn run(
@@ -67,84 +76,139 @@ pub(crate) async fn run(
   if let Some(user) = user {
     wharf_api_types::session::validate_user(user)?;
   }
+  let picking = args.names.is_empty()
+    && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
   let multi = args.names.len() > 1;
-  if args.names.len() > 6 || (args.sync && !multi) {
+  if args.names.len() > 6 || (args.sync && !multi && !picking) {
     return Err(
       ApiError::invalid("多机分屏和 --sync 需要 2～6 台服务器")
+        .with_hint("请指定或勾选 2～6 台不同的在线服务器")
         .into(),
     );
   }
-  if multi && (args.session.is_some() || args.browser) {
+  if (multi || args.sync) && (args.session.is_some() || args.browser)
+  {
     return Err(
       ApiError::invalid("多机分屏不支持 --session 或 --browser")
+        .with_hint("请去掉这些选项，或只连接一台服务器")
         .into(),
     );
   }
-  let c = Client::new(url.clone(), token.clone()).await?;
-  let status: Status = c
-    .get_timeout("/api/status?brief=1", CONNECT_TIMEOUT)
-    .await?;
-  if multi {
-    for (i, name) in args.names.iter().enumerate() {
-      if args.names[..i].contains(name) {
-        return Err(
-          ApiError::invalid(format!("重复的服务器名 {name}")).into(),
-        );
+  let work = async {
+    let c = Client::new(url.clone(), token.clone()).await?;
+    let choice = if picking {
+      picker::pick(&c, &args).await?
+    } else {
+      let status: Status = c
+        .get_timeout("/api/status?brief=1", CONNECT_TIMEOUT)
+        .await?;
+      named(&status, args.names)?
+    };
+    let (names, session) = match choice {
+      Choice::Service(name, component) => {
+        if args.session.is_some() || args.browser || user.is_some() {
+          return Err(
+            ApiError::invalid(
+              "服务终端不支持 --session、--user、--root 或 --browser",
+            )
+            .with_hint(format!("请运行 wharf service shell {name}"))
+            .into(),
+          );
+        }
+        return service(&c, &name, component.as_deref(), false).await;
       }
-      resolve(&status, name, true)?;
-    }
-    return panes::open(
-      &args.names,
-      args.sync,
-      user,
-      c.base(),
-      token.as_deref().unwrap_or_default(),
-    )
-    .await;
-  }
-  let name = if let Some(name) = args.names.first() {
-    if matches!(resolve(&status, name, false)?, Target::Service) {
-      if args.session.is_some() || args.browser || user.is_some() {
-        return Err(
-          ApiError::invalid(
-            "服务终端不支持 --session、--user、--root 或 --browser",
-          )
-          .with_hint(format!("请运行 wharf service shell {name}"))
-          .into(),
-        );
+      Choice::Servers(names, session) => {
+        (names, session.or(args.session))
       }
-      return service(&c, name, None, false).await;
+    };
+    if names.len() > 1 {
+      return panes::open(
+        &names,
+        args.sync,
+        user,
+        c.base(),
+        token.as_deref().unwrap_or_default(),
+      )
+      .await;
     }
-    name.as_str()
-  } else {
-    choose(&status.servers)?
+    let name = &names[0];
+    if args.browser {
+      return host_browser(url, name);
+    }
+    host(&c, url, name, session.as_deref(), user).await
   };
-  if args.browser {
-    return host_browser(url, name);
+  if picking {
+    with_signals(work).await
+  } else {
+    work.await
   }
-  host(&c, url, name, args.session.as_deref(), user).await
 }
 
-fn remember(server: &str) -> std::io::Result<()> {
-  let dir = crate::view::cache_dir();
-  std::fs::create_dir_all(&dir)?;
-  let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-  file.write_all(server.as_bytes())?;
-  file.persist(dir.join("last-shell"))?;
+fn named(status: &Status, names: Vec<String>) -> CliResult<Choice> {
+  if names.is_empty() {
+    return Ok(Choice::Servers(
+      vec![choose(&status.servers)?.into()],
+      None,
+    ));
+  }
+  for (i, name) in names.iter().enumerate() {
+    if names[..i].contains(name) {
+      return Err(
+        ApiError::invalid(format!("重复的服务器名 {name}")).into(),
+      );
+    }
+    if matches!(
+      resolve(status, name, names.len() > 1)?,
+      Target::Service
+    ) {
+      return Ok(Choice::Service(name.clone(), None));
+    }
+  }
+  Ok(Choice::Servers(names, None))
+}
+
+type History = HashMap<String, SystemTime>;
+
+// 每个目标一个空文件，修改时间即上次使用时间。分屏并发写入互不覆盖。
+fn remember(key: &str) -> io::Result<()> {
+  let dir = crate::view::cache_dir().join("shell");
+  fs::create_dir_all(&dir)?;
+  if !key.contains('/') && !matches!(key, "" | "." | "..") {
+    tempfile::NamedTempFile::new_in(&dir)?.persist(dir.join(key))?;
+  }
   Ok(())
 }
 
+fn service_key(name: &str, component: Option<&str>) -> String {
+  format!("@{name}:{}", component.unwrap_or_default())
+}
+
+fn history() -> History {
+  fs::read_dir(crate::view::cache_dir().join("shell"))
+    .into_iter()
+    .flatten()
+    .filter_map(|entry| {
+      let file = entry.ok()?;
+      Some((
+        file.file_name().into_string().ok()?,
+        file.metadata().ok()?.modified().ok()?,
+      ))
+    })
+    .collect()
+}
+
+// 只有 TERM=dumb 仍需按行输入。
 fn choose(servers: &[ServerView]) -> CliResult<&str> {
-  let last = std::fs::read_to_string(
-    crate::view::cache_dir().join("last-shell"),
-  )
-  .ok();
+  let history = history();
   let default = servers
     .iter()
-    .find(|s| s.online && Some(s.name.as_str()) == last.as_deref());
+    .filter(|s| s.online)
+    .filter_map(|s| history.get(&s.name).map(|t| (t, s)))
+    .max_by_key(|(t, _)| *t)
+    .map(|(_, s)| s);
   for (i, s) in servers.iter().enumerate() {
     let state = if s.online { "在线" } else { "离线" };
-    eprintln!("  {}. {}  {state}", i + 1, s.name);
+    eprintln!("  {}. {}  {state}", i + 1, picker::clean(&s.name));
   }
   if !servers.iter().any(|s| s.online) {
     return Err(
@@ -155,7 +219,7 @@ fn choose(servers: &[ServerView]) -> CliResult<&str> {
   }
   eprint!("输入序号或服务器名");
   if let Some(s) = default {
-    eprint!("（回车连接 {}）", s.name);
+    eprint!("（回车连接 {}）", picker::clean(&s.name));
   }
   eprint!("：");
   let mut line = String::new();
@@ -189,7 +253,7 @@ fn online(server: &ServerView) -> CliResult<&str> {
     return Err(
       ApiError::new(
         ErrorCode::AgentOffline,
-        format!("服务器 {} 已离线", server.name),
+        format!("服务器 {} 已离线", picker::clean(&server.name)),
       )
       .with_hint("请改选在线服务器")
       .into(),
@@ -238,7 +302,9 @@ fn resolve(
     .chain(status.services.iter().filter(|_| !multi).map(|s| &s.name))
     .min_by_key(|candidate| distance(name, candidate));
   let hint = match closest {
-    Some(candidate) => format!("最接近的名字是 {candidate}"),
+    Some(candidate) => {
+      format!("最接近的名字是 {}", picker::clean(candidate))
+    }
     None => "请用 wharf server list 查看服务器".into(),
   };
   Err(
@@ -356,7 +422,7 @@ async fn host(
   user: Option<&str>,
 ) -> CliResult<()> {
   let host = Host::new(c, server, session, user);
-  eprintln!("正在连接 {server}，按 Ctrl-C 取消…");
+  eprintln!("正在连接 {}，按 Ctrl-C 取消…", picker::clean(server));
   match host.connect().await {
     Ok(ws) => {
       let _ = remember(server);
@@ -465,7 +531,9 @@ pub(crate) async fn service(
   if let Some(component) = component {
     path.push_str(&format!("&service={}", seg(component)));
   }
-  attach(connect(c, &path).await?, None).await
+  let ws = connect(c, &path).await?;
+  let _ = remember(&service_key(name, component));
+  attach(ws, None).await
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<
@@ -571,24 +639,16 @@ async fn attach(
   mut ws: Ws,
   mut host: Option<Host<'_>>,
 ) -> CliResult<()> {
-  let mut interrupt = unix::signal(SignalKind::interrupt())
-    .map_err(anyhow::Error::from)?;
-  let mut terminate = unix::signal(SignalKind::terminate())
-    .map_err(anyhow::Error::from)?;
-  let mut hangup = unix::signal(SignalKind::hangup())
-    .map_err(anyhow::Error::from)?;
-  let mut quit =
-    unix::signal(SignalKind::quit()).map_err(anyhow::Error::from)?;
   use std::os::fd::AsFd;
-  let terminal = std::io::stdin()
-    .as_fd()
-    .try_clone_to_owned()
-    .and_then(Terminal::open)
-    .map_err(anyhow::Error::from)?;
-  // SAFETY: Terminal 拥有稳定且保持打开的文件描述符。
-  let input = unsafe { AsyncFd::register(terminal) }
-    .map_err(anyhow::Error::from)?;
   let session = async {
+    let terminal = std::io::stdin()
+      .as_fd()
+      .try_clone_to_owned()
+      .and_then(Terminal::open)
+      .map_err(anyhow::Error::from)?;
+    // SAFETY: Terminal 拥有稳定且保持打开的文件描述符。
+    let input = unsafe { AsyncFd::register(terminal) }
+      .map_err(anyhow::Error::from)?;
     loop {
       match pump(ws, &input, host.as_mut()).await? {
         Some(0) => return Ok(()),
@@ -601,6 +661,20 @@ async fn attach(
       ws = reconnect(host, &input).await?;
     }
   };
+  with_signals(session).await
+}
+
+async fn with_signals(
+  session: impl Future<Output = CliResult<()>>,
+) -> CliResult<()> {
+  let mut interrupt = unix::signal(SignalKind::interrupt())
+    .map_err(anyhow::Error::from)?;
+  let mut terminate = unix::signal(SignalKind::terminate())
+    .map_err(anyhow::Error::from)?;
+  let mut hangup = unix::signal(SignalKind::hangup())
+    .map_err(anyhow::Error::from)?;
+  let mut quit =
+    unix::signal(SignalKind::quit()).map_err(anyhow::Error::from)?;
   tokio::select! {
     result = session => result,
     _ = interrupt.recv() => Err(CliError::Exit(130)),

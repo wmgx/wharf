@@ -15,6 +15,7 @@ const FAILURE_MS: i64 = 15_000;
 pub(crate) enum Target {
   Service(String),
   Server(String),
+  Power(String),
   Docker(String),
   Tailnet(String),
   Gateway(String),
@@ -44,6 +45,12 @@ impl Windows {
         matches!(target, Target::Service(name) if name == service)
       })
     })
+  }
+
+  pub(crate) fn powering(&mut self, server: &str, now: i64) -> bool {
+    self.any(now);
+    let target = Target::Power(server.into());
+    self.0.values().any(|w| w.targets.contains(&target))
   }
 
   pub(crate) fn start(
@@ -125,6 +132,12 @@ pub(crate) fn steps_scope(steps: &[StepPlan]) -> BTreeSet<Target> {
         Target::Service(job.service.clone())
       }
       Step::AgentUpgrade { server } => Target::Server(server.clone()),
+      Step::Cloud { operation } => {
+        let Some(server) = operation.power_server() else {
+          continue;
+        };
+        Target::Power(server.into())
+      }
       Step::AgentUpgrades { servers } => {
         targets.extend(servers.iter().cloned().map(Target::Server));
         continue;
@@ -249,6 +262,9 @@ pub(super) async fn skip_sample(
       vec![super::split_unit(subject).0]
     };
     for server in servers {
+      if rule.id == "server_offline" {
+        targets.insert(Target::Power(server.into()));
+      }
       targets.insert(Target::Server(server.into()));
       targets.insert(Target::Docker(server.into()));
       targets.insert(Target::Tailnet(server.into()));

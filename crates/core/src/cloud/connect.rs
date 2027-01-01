@@ -472,7 +472,7 @@ pub(crate) async fn level(
     audit.require_record(format!("核对阿里云权限 {name}"));
     let inventory = aliyun::inspect(&s, &row.token).await?;
     return Ok(Json(
-      json!({"level":"read", "extra_policies":inventory.extra_policies}),
+      json!({"level":aliyun::level(&inventory), "extra_policies":inventory.extra_policies}),
     ));
   }
   audit.require_record(format!("核对 Google Cloud 权限 {name}"));

@@ -19,7 +19,7 @@ import { useStatus } from "@/status";
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
 import { AliyunConnect, AliyunDetails, AliyunDialog, type AliyunGroup, aliyunGroups } from "../server/aliyun";
-import { AccountInventory, GoogleConnect, GoogleDialog, RemoveCloudAccount, useGoogleLevel } from "../server/cloud";
+import { AccountInventory, GoogleConnect, GoogleDialog, RemoveCloudAccount, useCloudLevel } from "../server/cloud";
 
 type AccountKind = "cloudflare" | "gcp" | "aliyun";
 
@@ -47,15 +47,14 @@ function cloudLink(account?: string, quote?: URLSearchParams) {
   return `/servers?${next}`;
 }
 
-function GoogleLevelName({ account }: { account: AccountView }) {
-  const { label } = useGoogleLevel(account);
-  return <>{account.display_name && "Google Cloud · "}{label}</>;
+function CloudLevelName({ account }: { account: AccountView }) {
+  const { label } = useCloudLevel(account);
+  return <>{account.display_name && `${providerName(account.kind)} · `}{label}</>;
 }
 
 function accountSummary(a: AccountRow) {
   if ("servers" in a) return `待关联 · 已识别 ${a.servers.length} 台`;
-  if (a.kind === "gcp") return <GoogleLevelName key={a.updated_at} account={a} />;
-  if (a.kind === "aliyun") return accountLabel(a) === "阿里云" ? "只读" : "阿里云 · 只读";
+  if (a.kind === "gcp" || a.kind === "aliyun") return <CloudLevelName key={a.updated_at} account={a} />;
   return providerName(a.kind);
 }
 
@@ -128,7 +127,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     (group) => !data?.some((a) => a.kind === "aliyun" && a.account_id === group.account_id),
   );
   const active = data?.find((a) => a.name === params.get("account"));
-  const permission = useGoogleLevel(active);
+  const permission = useCloudLevel(active?.kind === "gcp" ? active : undefined);
   const pending = data && !active ? projects.get(params.get("project") ?? "") : undefined;
   const select = (choice: Record<string, string> = {}) => setParams({ tab: "external-creds", ...choice }, { replace: true });
 
