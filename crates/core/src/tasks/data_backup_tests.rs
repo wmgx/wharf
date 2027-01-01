@@ -129,7 +129,10 @@ async fn wait_run(
   tokio::time::timeout(Duration::from_secs(8), async {
     loop {
       let run = apply::load_run(state, run_id).await.unwrap();
-      if run.status != RunStatus::Running {
+      // 结果先落库、锁后释放，等锁放开再返回，避免紧接着的操作撞上 Busy。
+      if run.status != RunStatus::Running
+        && state.locks.active().is_empty()
+      {
         break run;
       }
       tokio::time::sleep(Duration::from_millis(10)).await;
@@ -527,8 +530,9 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
           },
         )?;
         c.execute(
-          "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at)
-           VALUES (?1, 's1', 'r_seed', 'h', '', '[]', 0)",
+          "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at, instance_id)
+           SELECT name, 's1', 'r_seed', 'h', '', '[]', 0, json_extract(meta, '$.instance_id')
+           FROM resources WHERE kind = 'service' AND name = ?1",
           [svc],
         )
         .map_err(db::sql_err)?;
