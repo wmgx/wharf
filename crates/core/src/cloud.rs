@@ -100,9 +100,7 @@ async fn account_row(
           a.name == account
             && matches!(a.kind.as_str(), "gcp" | "aliyun")
         })
-        .ok_or_else(|| {
-          ApiError::not_found("找不到对应的 Google Cloud 账号")
-        })
+        .ok_or_else(|| ApiError::not_found("找不到对应的云账号"))
     })
     .await
 }

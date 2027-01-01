@@ -64,14 +64,15 @@ pub(super) async fn read(
       .as_str()
       .filter(|s| !s.is_empty())
       .ok_or_else(invalid)?;
-    ingress.push(client.ingress(&id.region, key).await?);
+    let (name, rules) = client.ingress(&id.region, key).await?;
+    ingress.push((key, name, rules));
   }
   parse(&vm, &ingress).ok_or_else(invalid)
 }
 
 fn parse(
   vm: &Value,
-  groups: &[(String, Vec<Value>)],
+  groups: &[(&str, String, Vec<Value>)],
 ) -> Option<Firewall> {
   let nics =
     vm["NetworkInterfaces"]["NetworkInterface"].as_array()?;
@@ -90,9 +91,9 @@ fn parse(
   for (v6, present) in [(false, ipv4), (true, ipv6)] {
     if present {
       let mut rules = Vec::new();
-      for (name, permissions) in groups {
+      for (key, name, permissions) in groups {
         for p in permissions {
-          add_rule(&mut rules, p, name, v6)?;
+          add_rule(&mut rules, p, key, name, v6)?;
         }
       }
       if rules.iter().any(|r| r.unknown) {
@@ -116,6 +117,7 @@ fn parse(
 fn add_rule(
   rules: &mut Vec<Rule>,
   p: &Value,
+  key: &str,
   group: &str,
   v6: bool,
 ) -> Option<()> {
@@ -182,8 +184,10 @@ fn add_rule(
     _ => return None,
   };
   let name = match p["Description"].as_str().map(str::trim) {
-    Some(desc) if !desc.is_empty() => format!("{group} / {desc}"),
-    _ => group.into(),
+    Some(desc) if !group.is_empty() && !desc.is_empty() => {
+      format!("{group} / {desc}")
+    }
+    _ => key.into(),
   };
   rules.push(Rule {
     name,
@@ -220,6 +224,7 @@ fn merged_ingress() {
   };
   let groups = [
     (
+      "first",
       "a".into(),
       vec![
         allow.clone(),
@@ -239,6 +244,7 @@ fn merged_ingress() {
       ],
     ),
     (
+      "second",
       "b".into(),
       vec![
         rule(
@@ -257,8 +263,12 @@ fn merged_ingress() {
   assert_eq!(fw.reach("udp", 53, Some("ipv4")), Unknown);
   assert_eq!(fw.reach("udp", 53, Some("ipv6")), Closed);
   let mut rows = Vec::new();
-  fw.stacks[1].public_rules(None, &mut rows, &mut vec![]);
-  assert_eq!(rows[0].rule, "a / ssh");
+  for stack in &fw.stacks {
+    stack.public_rules(None, &mut rows, &mut vec![]);
+  }
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[0].rule, "first");
+  assert_eq!(rows[1].rule, "a / ssh");
   let mut multi = vm;
   multi["NetworkInterfaces"]["NetworkInterface"]
     .as_array_mut()

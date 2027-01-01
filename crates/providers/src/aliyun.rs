@@ -438,9 +438,8 @@ impl Session {
         Value::Null | Value::String(_) => {
           let name = page["SecurityGroupName"]
             .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(group);
+            .unwrap_or_default()
+            .trim();
           return Ok((name.to_owned(), rules));
         }
         _ => return Err(malformed()),
