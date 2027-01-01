@@ -125,8 +125,20 @@ impl SiteProtection {
     })
   }
 
-  fn enabled(&self) -> bool {
+  pub(crate) fn enabled(&self) -> bool {
     !self.core_ranges.is_empty() || self.cf_ranges.is_some()
+  }
+
+  pub(crate) fn cf_ranges(&self) -> Option<&[String]> {
+    self.cf_ranges.as_deref()
+  }
+
+  pub(crate) fn core_ranges(&self) -> &[String] {
+    &self.core_ranges
+  }
+
+  pub(crate) fn use_client_ip(&self) -> bool {
+    self.use_client_ip
   }
 
   pub(crate) fn render_matchers(&self, out: &mut String) {
@@ -150,9 +162,9 @@ impl SiteProtection {
       };
       writeln!(
         out,
-        "\t@wharf_core_outside {{\n\t\tnot {matcher} {}\n\t\tnot expression `{{http.request.uri}}.matches('^({})([?].*)?$')`\n\t}}\n\tabort @wharf_core_outside",
+        "\t@wharf_core_outside {{\n\t\tnot {matcher} {}\n\t\tnot expression `{{http.request.uri}}.matches('{}')`\n\t}}\n\tabort @wharf_core_outside",
         self.core_ranges.join(" "),
-        core_public_paths(),
+        core_public_paths_regex(),
       ).unwrap();
     }
   }
@@ -177,6 +189,10 @@ impl SiteProtection {
       .unwrap();
     }
   }
+}
+
+pub(crate) fn core_public_paths_regex() -> String {
+  format!("^({})([?].*)?$", core_public_paths())
 }
 
 fn core_public_paths() -> String {

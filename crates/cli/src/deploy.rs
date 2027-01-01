@@ -415,14 +415,14 @@ fn exposed_port(dockerfile: &str) -> Option<ExposedPort> {
 
 #[derive(serde::Serialize)]
 pub struct DetectResult {
-  mode: &'static str,
-  path: Option<String>,
-  language: Option<String>,
+  pub(crate) mode: &'static str,
+  pub(crate) path: Option<String>,
+  pub(crate) language: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   package_manager: Option<&'static str>,
   template: Option<String>,
-  start: Option<String>,
-  default_port: ExposedPort,
+  pub(crate) start: Option<String>,
+  pub(crate) default_port: ExposedPort,
   dockerfile: String,
 }
 
@@ -480,7 +480,7 @@ fn inspect(
   })
 }
 
-fn print_detected(detected: &DetectResult) {
+pub(crate) fn print_detected(detected: &DetectResult) {
   match detected.mode {
     "template" => eprintln!(
       "使用 {} 模板，启动：{}",
@@ -522,7 +522,7 @@ pub fn detect_only(
   Ok(())
 }
 
-fn detect(
+pub(crate) fn detect(
   name: &str,
   tree: &PackedTree<'_>,
   b: &BuildSource,
@@ -610,7 +610,7 @@ pub(crate) async fn upload_file(
   upload_packed(c, wharf_pack::pack_file(file)?, true).await
 }
 
-async fn upload_packed(
+pub(crate) async fn upload_packed(
   c: &Client,
   packed: wharf_pack::Packed,
   verbose: bool,

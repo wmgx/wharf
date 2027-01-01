@@ -546,20 +546,60 @@ pub(crate) fn collect_plan_missing(
   missing
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_plan(
   desired: &World,
   snap: &Snapshot,
 ) -> Result<(), ApiError> {
+  check_plan_with_sso_accounts(desired, snap, &BTreeMap::new())
+}
+
+pub(crate) fn check_plan_with_sso_accounts(
+  desired: &World,
+  snap: &Snapshot,
+  extra_sso_accounts: &BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+  let mut sso_missing: Vec<MissingRef> = extra_sso_accounts
+    .iter()
+    .filter(|(_, account)| !snap.app_account_names.contains(*account))
+    .map(|(host, account)| {
+      hit("account", account, &format!("route/{host} sso_account"))
+    })
+    .collect();
+  sso_missing.sort();
+  sso_missing.dedup();
   if desired == &snap.world {
-    return Ok(());
+    return match sso_missing.as_slice() {
+      [] => Ok(()),
+      [only] => Err(
+        ApiError::not_found(format!(
+          "应用账号 {} 不存在",
+          only.target
+        ))
+        .with_hint(
+          "用 wharf network sso account list 查看或先创建账号",
+        ),
+      ),
+      _ => error(sso_missing),
+    };
   }
   let before = collect_plan_missing(&snap.world, snap)
     .into_iter()
     .collect::<BTreeSet<_>>();
-  let missing: Vec<_> = collect_plan_missing(desired, snap)
+  let mut missing: Vec<_> = collect_plan_missing(desired, snap)
     .into_iter()
     .filter(|hit| !before.contains(hit))
     .collect();
+  if missing.is_empty() && sso_missing.len() == 1 {
+    let only = &sso_missing[0];
+    return Err(
+      ApiError::not_found(format!("应用账号 {} 不存在", only.target))
+        .with_hint(
+          "用 wharf network sso account list 查看或先创建账号",
+        ),
+    );
+  }
+  missing.extend(sso_missing);
   let removes_target = missing.iter().any(|hit| {
     matches!(hit.kind.as_str(), "service" | "service_ref")
       && snap.world.services.contains_key(&hit.target)

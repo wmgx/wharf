@@ -1,8 +1,6 @@
 import { ChevronRightIcon, RefreshCwIcon } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { usePoll } from "@/api";
-import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, Notice } from "@/components/common";
 import { Field, Segmented } from "@/components/fields";
@@ -19,6 +17,7 @@ import type { AccountView, ServerView } from "@/types";
 import type { AliyunIdentity } from "@/types.gen";
 import { ServerFirewall } from "./account-firewall";
 import { accountPage, accountsPath, CheckConnection, CloudShell, Retry, type Level, type ShellCommand, useCloudQuery } from "./cloud";
+import { PowerActions, powerStatusLabel, useServerPower } from "./cloud-power";
 
 const connectPath = "/api/cloud/aliyun/connect";
 const regions: Record<string, string> = {
@@ -116,21 +115,11 @@ export function AliyunDialog({ onClose, ...props }: ConnectProps & { onClose: ()
   );
 }
 
-const powerStates: Record<string, string> = {
-  Running: "运行中", Stopped: "已停止", Starting: "启动中", Stopping: "停止中", Pending: "准备中",
-};
-type Power = { status: string; level: Level; core: boolean; api_via: boolean };
-
 export function AliyunServer({ server, identity }: { server: ServerView; identity: AliyunIdentity }) {
   const accounts = useCloudQuery<AccountView[]>(accountsPath);
   const account = accounts.data?.find((a) => a.kind === "aliyun" && a.account_id === identity.account_id);
-  const actions = useActions();
-  const power = usePoll<Power>(account ? `/api/servers/${encodeURIComponent(server.name)}/power` : null, 30000);
+  const power = useServerPower(server.name, Boolean(account));
   const vm = account && !power.error ? power.data : null;
-  const plan = (operation: "start" | "stop" | "reboot") => {
-    const verb = { start: "开机", stop: "关机", reboot: "重启" }[operation];
-    actions.plan({ title: `${server.name} ${verb}`, cloud: { action: "power", server: server.name, operation }, onSettled: power.refresh });
-  };
   const [connecting, setConnecting] = useState(false);
   const ip = server.public_ip ?? server.report?.public_ip;
   return (
@@ -140,18 +129,11 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
           <div className="text-meta text-muted-foreground">公网 IPv4</div>
           <div className="font-mono text-lg font-semibold tracking-tight wrap-anywhere">{ip || "—"}</div>
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-meta text-muted-foreground">
-            {account && <span>云端 · {vm ? powerStates[vm.status] ?? vm.status : power.error ? "查询失败" : "查询中…"}</span>}
+            {account && <span>云端 · {powerStatusLabel(power, vm)}</span>}
             <span>Agent · {server.online ? "在线" : "离线"}</span>
           </div>
           {power.error && <Retry {...power} />}
-          {vm?.level === "manage" && <div className="flex flex-wrap gap-2 pt-2">
-            {vm.status === "Stopped" && <Button size="xs" onClick={() => plan("start")}>开机</Button>}
-            {vm.status === "Running" && <>
-              <Button variant="outline" size="xs" onClick={() => plan("reboot")}>重启</Button>
-              {!vm.core && <Button variant="outline" size="xs" className="text-destructive" onClick={() => plan("stop")}>关机</Button>}
-            </>}
-          </div>}
-          {vm?.level === "read" && <Button size="xs" variant="outline" onClick={() => setConnecting(true)}>升级权限</Button>}
+          <PowerActions server={server.name} vm={vm} onUpgrade={() => setConnecting(true)} onSettled={() => void power.refresh()} />
         </div>
       </div>
       {accounts.error != null && <div className="px-5 pb-3"><Retry {...accounts} /></div>}

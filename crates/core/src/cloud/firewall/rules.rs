@@ -353,9 +353,9 @@ fn same_key(rule: &Value, target: &Fields) -> bool {
 pub(super) struct Mutation {
   pub before: Option<Value>,
   pub after: Option<Value>,
-  replace: bool,
-  new_id: Option<String>,
-  removing: bool,
+  pub(super) replace: bool,
+  pub(super) new_id: Option<String>,
+  pub(super) removing: bool,
 }
 
 pub(super) fn prepare(

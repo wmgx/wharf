@@ -262,7 +262,10 @@ async fn clear_cloud(s: &AppState, id: &str) {
     .db
     .call(move |c| {
       db::set_setting(c, &format!("cloud.power.{run}"), None)?;
-      db::set_setting(c, &format!("cloud.firewall.{run}"), None)
+      if !crate::cloud::firewall::is_unconfirmed(c, &run)? {
+        db::set_setting(c, &format!("cloud.firewall.{run}"), None)?;
+      }
+      Ok(())
     })
     .await
   {

@@ -398,6 +398,9 @@ pub enum Command {
     #[command(flatten)]
     apply: ApplyFlags,
   },
+  /// 读取项目目录的 wharf.toml，打包源码并生成含服务与路由的计划；默认只预览，加 `--apply` 执行。
+  /// 用 `--init` 生成 wharf.toml，加 `--from <服务>` 从已有服务反向生成。
+  Up(commands::up::UpArgs),
   /// 升级 Wharf：控制面换成最新镜像，再把各服务器的 agent 升到同一版本，最后把本机 CLI 也换成同一版本。
   Upgrade {
     /// 紧急跳过数据库热快照，需要 Admin。
@@ -692,6 +695,9 @@ pub enum Command {
   },
   /// 撤销指定执行，默认选最近一次尚未撤销的原执行。默认预览，加 `--apply` 执行。
   Undo(exec_guard::UndoArgs),
+  /// 比较两个时间点或执行编号之间的期望配置差异，默认“24 小时前 → 现在”。
+  /// 例：`wharf diff`、`wharf diff 2h`、`wharf diff r_1 r_2 --service app`。
+  Diff(commands::diff::DiffArgs),
   /// 执行记录。
   #[command(subcommand)]
   Run(RunCmd),
@@ -2216,10 +2222,14 @@ pub enum ServiceCmd {
     apply: ApplyFlags,
   },
   /// 配置文件：内容存在 Wharf 里，部署时放进容器（只读），跟着部署历史和回滚走。
-  /// 内容里可以用 `[[密钥名]]`、`[[@服务]]`。只给服务名时列出全部；给了路径不带参数时打印内容。
+  /// 内容里可以用 `[[密钥名]]`、`[[@服务]]`。只给服务名时列出全部；给了路径不带参数时打印内容；
+  /// 对比部署间差异用 `wharf service file diff <服务> [路径]`。
   /// 例：`wharf service file app /etc/app/config.yaml --file ./config.yaml --apply`。
+  #[command(args_conflicts_with_subcommands = true)]
   File {
-    name: String,
+    #[command(subcommand)]
+    cmd: Option<commands::diff::ServiceFileCmd>,
+    name: Option<String>,
     /// 目标 Compose 容器。
     #[arg(long)]
     container: Option<String>,
@@ -2518,6 +2528,8 @@ pub enum RouteCmd {
   },
   /// 按域名看访问日志。例：wharf route logs blog.example.com --status 5xx --since 1h。
   Logs(access_logs::RouteArgs),
+  /// 只读解释某个 URL 按真实渲染顺序命中哪些路由规则及最终去向（不发真实请求）。
+  Explain(commands::route_explain::RouteExplainArgs),
   /// 向三个公共 DNS 检查 A 和 AAAA 是否生效。
   DnsCheck {
     hostname: String,
@@ -2792,7 +2804,7 @@ pub enum PowerCmd {
 #[derive(Subcommand)]
 pub enum FirewallCmd {
   List,
-  /// 从列表选择安全组，多组时须传 --group。
+  /// 从列表选择安全组或 VPC 网络，多组时须传 --group。
   Add(FirewallArgs),
   /// 只改传入的字段。
   Edit {
@@ -2821,7 +2833,7 @@ pub enum FirewallCmd {
 
 #[derive(Args)]
 pub struct FirewallArgs {
-  /// 安全组列表中的 choice。
+  /// 安全组或 VPC 列表中的 choice。
   #[arg(long)]
   group: Option<String>,
   #[arg(long,alias="proto",value_parser=["tcp","udp","all"])]
@@ -2836,7 +2848,7 @@ pub struct FirewallArgs {
   policy: Option<String>,
   #[arg(long)]
   description: Option<String>,
-  /// 1–100，新增默认 100。
+  /// 优先级：阿里云 1–100（默认 100），Google Cloud 0–65535（未指定默认 100）。
   #[arg(long)]
   priority: Option<u16>,
   #[command(flatten)]
@@ -2899,7 +2911,7 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的 Google Cloud 服务器。
     #[arg(long)]
     server: String,
-    /// read 只读，manage 还可买机器和更换公网 IP。
+    /// read 只读，manage 还可开关机、买机器和更换公网 IP。
     #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
     level: String,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
@@ -3482,6 +3494,7 @@ fn quiet_supported(
   };
   if flag("print_dockerfile")
     || flag("detect_only")
+    || (path == ["up"] && flag("init"))
     || (path == ["pubsvc", "bind"] && flag("dry_run"))
     || (path == ["undo"] && (flag("status") || flag("list")))
   {
@@ -3501,6 +3514,8 @@ fn quiet_supported(
     || matches!(
       path,
       ["apply"]
+        | ["diff"]
+        | ["service", "file", "diff"]
         | ["wait", _]
         | ["run", "list" | "retry" | "wait"]
         | ["service", "files" | "history" | "restart" | "rebuild"]
@@ -4170,6 +4185,16 @@ mod quiet_arg_tests {
     assert!(super::quiet_supported(&app, &plan));
     let plans = parse(&["wharf", "plan", "list", "-q"]).unwrap();
     assert!(super::quiet_supported(&app, &plans));
+    let diff = parse(&["wharf", "diff", "-q"]).unwrap();
+    assert!(super::quiet_supported(&app, &diff));
+    let file_diff =
+      parse(&["wharf", "service", "file", "diff", "app", "-q"])
+        .unwrap();
+    assert!(super::quiet_supported(&app, &file_diff));
+    let up = parse(&["wharf", "up", "-q"]).unwrap();
+    assert!(super::quiet_supported(&app, &up));
+    let up_init = parse(&["wharf", "up", "--init", "-q"]).unwrap();
+    assert!(!super::quiet_supported(&app, &up_init));
   }
 
   #[test]
