@@ -436,19 +436,21 @@ second_unknown = 1
     find_key_line(bad_toml, "routes.1.second_unknown"),
     Some(19)
   );
-  assert!(api_err.message.contains("pre_up（第 2 行）"));
+  assert!(api_err.message.contains("`pre_up`（第 2 行）"));
   assert!(
-    api_err.message.contains("build.extra_build_key（第 7 行）")
+    api_err
+      .message
+      .contains("`build.extra_build_key`（第 7 行）")
   );
   assert!(
     api_err
       .message
-      .contains("routes.0.unknown_route_key（第 15 行）")
+      .contains("`routes.0.unknown_route_key`（第 15 行）")
   );
   assert!(
     api_err
       .message
-      .contains("routes.1.second_unknown（第 19 行）")
+      .contains("`routes.1.second_unknown`（第 19 行）")
   );
   assert!(api_err.message.contains("API_KEY"));
   assert!(api_err.message.contains("DB_PASSWORD"));
