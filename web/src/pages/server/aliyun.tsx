@@ -9,10 +9,12 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView, ServerView } from "@/types";
 import type { AliyunIdentity } from "@/types.gen";
+import { AccountFirewall } from "./account-firewall";
 import { accountPage, accountsPath, CheckConnection, CloudShell, Retry, type ShellCommand, useCloudQuery } from "./cloud";
 
 const connectPath = "/api/cloud/aliyun/connect";
@@ -161,24 +163,33 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
         ["地域", regionName(account.region)],
         ["权限", "只看"],
       ]} />
-      <div className="min-w-0 space-y-3 wrap-anywhere">
-        {check.loading && <Skeleton className="h-16" />}
-        <ErrorNote error={check.error} />
-        {check.data && <Facts items={[
-          ["实例数", check.data.instances],
-          ["匹配的服务器", check.data.servers.join("、") || "未匹配到服务器"],
-        ]} />}
-        {note && <Notice kind="warn">{note}</Notice>}
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" disabled={check.loading} onClick={check.refresh}>
-            <RefreshCwIcon />重新核对
-          </Button>
-          {!check.loading && (
-            <Button size="sm" variant="outline" disabled={!server} onClick={() => setConnecting(true)}>重新运行授权命令</Button>
-          )}
-        </div>
-        {!check.loading && !server && <Notice>没有识别到该账号的阿里云服务器</Notice>}
-      </div>
+      <Tabs defaultValue="instances" className="min-w-0 gap-3 text-body">
+        <TabsList>
+          <TabsTrigger value="instances">实例</TabsTrigger>
+          <TabsTrigger value="firewall">防火墙</TabsTrigger>
+        </TabsList>
+        <TabsContent value="instances" className="space-y-3 wrap-anywhere">
+          {check.loading && <Skeleton className="h-16" />}
+          <ErrorNote error={check.error} />
+          {check.data && <Facts items={[
+            ["实例数", check.data.instances],
+            ["匹配的服务器", check.data.servers.join("、") || "未匹配到服务器"],
+          ]} />}
+          {note && <Notice kind="warn">{note}</Notice>}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" disabled={check.loading} onClick={check.refresh}>
+              <RefreshCwIcon />重新核对
+            </Button>
+            {!check.loading && (
+              <Button size="sm" variant="outline" disabled={!server} onClick={() => setConnecting(true)}>重新运行授权命令</Button>
+            )}
+          </div>
+          {!check.loading && !server && <Notice>没有识别到该账号的阿里云服务器</Notice>}
+        </TabsContent>
+        <TabsContent value="firewall">
+          <AccountFirewall account={account.name} servers={servers.map((s) => s.name)} />
+        </TabsContent>
+      </Tabs>
       {connecting && server && (
         <AliyunDialog accountId={account.account_id ?? undefined} server={server} onClose={() => setConnecting(false)}
           onConnected={() => { setConnecting(false); refresh(); check.refresh(); }} />

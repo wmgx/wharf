@@ -39,6 +39,7 @@ pub struct Snapshot {
   pub retired_servers: std::collections::BTreeSet<String>,
   pub accounts: Vec<AccountRow>,
   pub gcp_accounts: BTreeMap<String, String>,
+  pub aliyun_accounts: BTreeMap<String, String>,
   pub app_account_defaults: BTreeMap<String, String>,
   pub app_account_names: std::collections::BTreeSet<String>,
   pub owned: Vec<OwnedRecord>,
@@ -344,6 +345,15 @@ pub(crate) async fn load_inner(
               wharf_providers::gcp::project(&a.token)?,
               a.name.clone(),
             ))
+          })
+          .collect(),
+        aliyun_accounts: accounts
+          .iter()
+          .filter(|a| a.kind == "aliyun")
+          .filter_map(|a| {
+            let (id, _) =
+              crate::cloud::aliyun::account(&a.token).ok()?;
+            Some((id, a.name.clone()))
           })
           .collect(),
         // 部署快照只供域名、隧道和边缘应用使用。云主机操作按需单独取凭据。

@@ -1,4 +1,6 @@
-//! 只读核对 GCP 网卡的入站规则。缓存里不放凭据和原始响应。
+//! 只读核对云主机的入站规则。缓存里不放凭据和原始响应。
+mod aliyun;
+
 use crate::{
   cloud, db, snapshot::Snapshot, source_trust, state::AppState,
 };
@@ -14,7 +16,7 @@ use std::{
 use tokio::time::{Instant, timeout_at};
 use wharf_api_types::{
   agent::Listen,
-  cloud::GcpIdentity,
+  cloud::{AliyunIdentity, GcpIdentity},
   view::{CloudFirewallView, UnusedFirewallRule},
 };
 use wharf_providers::{
@@ -50,12 +52,20 @@ struct Rule {
   name: String,
   priority: u16,
   deny: bool,
+  unknown: bool,
   sources: Vec<IpNet>,
   proto: &'static str,
   ports: Vec<(u16, u16)>,
 }
 
 impl Rule {
+  fn covered_by(&self, denied: &[IpNet]) -> bool {
+    self
+      .sources
+      .iter()
+      .all(|n| denied.iter().any(|d| d.contains(n)))
+  }
+
   fn matches(&self, proto: &str, port: u16) -> bool {
     (self.proto == "all" || self.proto == proto)
       && (self.ports.is_empty()
@@ -183,6 +193,7 @@ fn parse_rules(body: &Value, v6: bool) -> Option<Vec<Rule>> {
         name: name.into(),
         priority,
         deny,
+        unknown: false,
         sources: sources.clone(),
         proto,
         ports,
@@ -204,14 +215,25 @@ impl Stack {
       return Reach::Unknown;
     };
     let mut result = Reach::Closed;
+    let mut denied = Vec::new();
     for rule in rules.iter().filter(|r| r.matches(proto, port)) {
+      if rule.unknown {
+        return Reach::Unknown;
+      }
+      let full = rule.sources.iter().any(|n| n.prefix_len() == 0);
       if rule.deny {
-        break;
-      }
-      if rule.sources.iter().any(|n| n.prefix_len() == 0) {
+        if full {
+          break;
+        }
+        denied.extend_from_slice(&rule.sources);
+      } else if full && denied.is_empty() {
         return Reach::Open;
+      } else if result == Reach::Closed
+        && (denied.is_empty()
+          || !rule.covered_by(&IpNet::aggregate(&denied)))
+      {
+        result = Reach::Limited;
       }
-      result = Reach::Limited;
     }
     result
   }
@@ -224,14 +246,26 @@ impl Stack {
   ) {
     let Some(rules) = &self.rules else { return };
     for (i, r) in rules.iter().enumerate() {
-      if r.deny {
+      if r.deny || r.unknown {
         continue;
       }
       // 只检查区间起点和更高优先级拒绝段之后的第一个端口。
       let denied = || {
         rules[..i].iter().filter(|d| {
-          d.deny && (d.proto == r.proto || d.proto == "all")
+          (d.unknown || d.deny)
+            && (d.proto == r.proto || d.proto == "all")
         })
+      };
+      let blocked = |proto: &str, port| {
+        let mut partial = Vec::new();
+        for d in denied().filter(|d| d.matches(proto, port)) {
+          if d.unknown || r.covered_by(&d.sources) {
+            return true;
+          }
+          partial.extend_from_slice(&d.sources);
+        }
+        !partial.is_empty()
+          && r.covered_by(&IpNet::aggregate(&partial))
       };
       let ranges = if r.ports.is_empty() {
         &[(1, u16::MAX)][..]
@@ -245,11 +279,7 @@ impl Stack {
               .flat_map(|d| &d.ports)
               .filter_map(|&(_, b)| b.checked_add(1)),
           )
-          .any(|p| {
-            lo <= p
-              && p <= hi
-              && !denied().any(|d| d.matches(r.proto, p))
-          })
+          .any(|p| lo <= p && p <= hi && !blocked(r.proto, p))
       }) {
         continue;
       }
@@ -281,7 +311,7 @@ impl Stack {
       if let Some(listens) = listens
         && !listens.iter().any(|l| {
           r.matches(&l.proto, l.port)
-            && !denied().any(|d| d.matches(&l.proto, l.port))
+            && !blocked(&l.proto, l.port)
             && (l.addr == "*"
               || l.addr.parse::<IpAddr>().is_ok_and(|ip| {
                 ip.is_ipv6() == self.v6
@@ -358,11 +388,18 @@ impl Firewall {
   }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum Identity {
+  Google(GcpIdentity),
+  Aliyun(AliyunIdentity),
+}
+
 #[derive(Clone)]
 pub struct Cached {
-  id: GcpIdentity,
+  id: Identity,
   account: String,
   last: Option<(i64, Arc<Firewall>)>,
+  read_failed: bool,
   error: Option<String>,
 }
 
@@ -372,9 +409,30 @@ static CACHE: Mutex<BTreeMap<String, Cached>> =
 fn target<'a>(
   snap: &'a Snapshot,
   server: &str,
-) -> Option<(&'a GcpIdentity, &'a String)> {
-  let id = snap.agent(server)?.report.as_ref()?.gcp.as_ref()?;
-  Some((id, snap.gcp_accounts.get(&id.project)?))
+) -> Option<(Identity, &'a str)> {
+  let agent = snap.agent(server)?;
+  let report = agent.report.as_ref()?;
+  if let Some(id) = &report.gcp {
+    return Some((
+      Identity::Google(id.clone()),
+      snap.gcp_accounts.get(&id.project)?,
+    ));
+  }
+  let id = report.aliyun.as_ref()?;
+  let account = snap.aliyun_accounts.get(&id.account_id)?;
+  if agent.public_key.is_none()
+    || !id.valid()
+    || snap.agents.iter().any(|other| {
+      other.server != server
+        && other.public_key.is_some()
+        && snap.world.servers.contains_key(&other.server)
+        && other.report.as_ref().and_then(|r| r.aliyun.as_ref())
+          == Some(id)
+    })
+  {
+    return None;
+  }
+  Some((Identity::Aliyun(id.clone()), account))
 }
 
 pub fn configured(snap: &Snapshot, server: &str) -> bool {
@@ -385,7 +443,9 @@ pub fn cached(snap: &Snapshot, server: &str) -> Option<Cached> {
   let target = target(snap, server);
   let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
   if let Some(entry) = cache.get(server) {
-    if target == Some((&entry.id, &entry.account)) {
+    if target.as_ref().is_some_and(|(id, name)| {
+      *id == entry.id && *name == entry.account
+    }) {
       return Some(entry.clone());
     }
     cache.remove(server);
@@ -395,11 +455,12 @@ pub fn cached(snap: &Snapshot, server: &str) -> Option<Cached> {
 }
 
 impl Cached {
-  fn new(id: &GcpIdentity, account: &str) -> Self {
+  fn new(id: Identity, account: &str) -> Self {
     Self {
-      id: id.clone(),
+      id,
       account: account.into(),
       last: None,
+      read_failed: false,
       error: None,
     }
   }
@@ -415,9 +476,14 @@ impl Cached {
     port: u16,
     family: Option<&str>,
   ) -> Reach {
-    self
-      .current(db::now_ms())
-      .map_or(Reach::Unknown, |fw| fw.reach(proto, port, family))
+    let Some(fw) = self.current(db::now_ms()) else {
+      return Reach::Unknown;
+    };
+    // 读取失败仍展示上次的规则，但不能根据过期判断压掉端口提醒。
+    if matches!(self.id, Identity::Aliyun(_)) && self.read_failed {
+      return Reach::Unknown;
+    }
+    fw.reach(proto, port, family)
   }
 
   pub fn view(
@@ -446,6 +512,7 @@ impl Cached {
     server: &str,
     result: Result<Firewall, String>,
   ) {
+    self.read_failed = result.is_err();
     let error = match result {
       Ok(fw) => {
         let error = fw.error.map(str::to_owned);
@@ -463,13 +530,26 @@ impl Cached {
   }
 }
 
+enum Client {
+  Google(Session),
+  Aliyun(wharf_providers::aliyun::Session),
+}
+
 async fn read(
-  session: Result<&Session, &String>,
-  id: &GcpIdentity,
+  session: Result<&Client, &String>,
+  id: &Identity,
 ) -> Result<Firewall, String> {
-  let client = session.map_err(String::clone)?;
-  match client.effective_firewalls(id).await {
-    Ok(nics) => Ok(Firewall::parse(nics)),
+  let result = match (session.map_err(String::clone)?, id) {
+    (Client::Google(client), Identity::Google(id)) => {
+      client.effective_firewalls(id).await.map(Firewall::parse)
+    }
+    (Client::Aliyun(client), Identity::Aliyun(id)) => {
+      return aliyun::read(client, id).await.map_err(|e| e.message);
+    }
+    _ => return Err("云账号与实例不匹配".into()),
+  };
+  match result {
+    Ok(fw) => Ok(fw),
     // 不完整的响应不能用旧的“已拦截”覆盖。
     Err(e) if e.code == code::PROVIDER_RESPONSE => Ok(Firewall {
       stacks: vec![],
@@ -487,13 +567,13 @@ pub async fn refresh(
   if state.core_move.frozen() {
     return;
   }
-  let mut projects =
-    BTreeMap::<&str, Vec<(&str, &GcpIdentity)>>::new();
+  let mut projects = BTreeMap::<&str, Vec<(&str, Identity)>>::new();
   {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|s, c| {
       snap.world.servers.contains_key(s)
-        && target(snap, s) == Some((&c.id, &c.account))
+        && target(snap, s)
+          .is_some_and(|(id, name)| id == c.id && name == c.account)
     });
   }
   for server in snap.world.servers.keys() {
@@ -508,17 +588,26 @@ pub async fn refresh(
   let mut batches = vec![];
   for (account, servers) in projects {
     batches.push(async move {
-      let session =
-        timeout_at(deadline, cloud::session(state, account)).await;
-      let client = match session {
-        Ok(Ok((client, _))) => Ok(client),
-        Ok(Err(e))
-          if e.code == wharf_api_types::ErrorCode::Provider =>
-        {
-          Err(e.message)
+      let client = match &servers[0].1 {
+        Identity::Aliyun(id) => {
+          aliyun::open(state, account, id, deadline)
+            .await
+            .map(Client::Aliyun)
         }
-        Ok(Err(_)) => Err("读取云账号失败".into()),
-        Err(_) => Err("读取云防火墙超时".into()),
+        Identity::Google(_) => {
+          match timeout_at(deadline, cloud::session(state, account))
+            .await
+          {
+            Ok(Ok((client, _))) => Ok(Client::Google(client)),
+            Ok(Err(e))
+              if e.code == wharf_api_types::ErrorCode::Provider =>
+            {
+              Err(e.message)
+            }
+            Ok(Err(_)) => Err("读取云账号失败".into()),
+            Err(_) => Err("读取云防火墙超时".into()),
+          }
+        }
       };
       let mut requests = vec![];
       for (server, id) in servers {
@@ -527,7 +616,7 @@ pub async fn refresh(
           if state.core_move.frozen() {
             return;
           }
-          let result = timeout_at(deadline, read(session, id))
+          let result = timeout_at(deadline, read(session, &id))
             .await
             .unwrap_or_else(|_| Err("读取云防火墙超时".into()));
           if state.core_move.frozen() {
@@ -538,8 +627,8 @@ pub async fn refresh(
               CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let entry = cache
               .entry(server.into())
-              .or_insert_with(|| Cached::new(id, account));
-            if entry.id != *id || entry.account != account {
+              .or_insert_with(|| Cached::new(id.clone(), account));
+            if entry.id != id || entry.account != account {
               return;
             }
             entry.update(server, result);
@@ -695,11 +784,11 @@ mod tests {
   #[test]
   fn failed_read_expires_after_two_hours() {
     let mut cached = Cached::new(
-      &GcpIdentity {
+      Identity::Google(GcpIdentity {
         id: "123".into(),
         zone: "zone-a".into(),
         project: "proj-a".into(),
-      },
+      }),
       "s1",
     );
     cached.update("s1", Ok(Firewall::default()));

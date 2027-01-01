@@ -68,6 +68,13 @@ fn sign(
   )
 }
 
+pub(crate) async fn subject(
+  s: &AppState,
+  account: &str,
+) -> Result<String, ApiError> {
+  sign(&connect::issuer(s).await?, account, db::now_ms() / 1000)
+}
+
 fn timeout() -> ApiError {
   ApiError::new(ErrorCode::Timeout, "阿里云响应超时，请重试")
 }
@@ -78,8 +85,7 @@ pub(crate) async fn inspect(
 ) -> Result<Inventory, ApiError> {
   let (account, region) = account(token)?;
   tokio::time::timeout(LIMIT, async {
-    let issuer = connect::issuer(s).await?;
-    let subject = sign(&issuer, &account, db::now_ms() / 1000)?;
+    let subject = subject(s, &account).await?;
     inspect_cloud(&account, &region, &subject)
       .await
       .map_err(provider)
@@ -262,6 +268,9 @@ pub(crate) async fn connect(
     result["extra_policies"] = json!(inventory.extra_policies);
     tokio::spawn(async move {
       crate::log_redact::refresh(&s.db).await;
+      if let Ok(snap) = snapshot::load(&s.db).await {
+        crate::cloud_firewall::refresh(&s, &snap, None).await;
+      }
     });
     Ok(Json(result))
   }).await.map_err(|_| timeout())?
