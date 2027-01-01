@@ -435,6 +435,7 @@ CREATE INDEX undo_records_pending ON undo_records(seq)
   WHERE undo_of IS NULL AND undone_by IS NULL;
 "#,
   "ALTER TABLE accounts ADD COLUMN display_name TEXT;",
+  crate::passkey::MIGRATION,
   "ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
 ];
 

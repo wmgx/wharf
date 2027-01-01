@@ -60,8 +60,9 @@ FROM restic/restic:0.18.1@sha256:39d9072fb5651c80d75c7a811612eb60b4c06b32ffe87c2
 FROM base AS core
 COPY --from=restic /usr/bin/restic /usr/local/bin/restic
 LABEL wharf.system=core
+# libssl3：webauthn-rs 动态链接 OpenSSL 3 运行库。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git tini \
+ && apt-get install -y --no-install-recommends git tini libssl3 \
  && rm -rf /var/lib/apt/lists/*
 ARG WHARF_BUILD=
 ARG WHARF_REQUIRE_CLI_SHA256SUMS=0

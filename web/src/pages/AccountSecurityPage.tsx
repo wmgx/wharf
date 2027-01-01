@@ -1,4 +1,4 @@
-import { LockIcon, LockOpenIcon, SmartphoneIcon } from "lucide-react";
+import { FingerprintIcon, LockIcon, LockOpenIcon, SmartphoneIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -12,8 +12,16 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { createPasskeyCredential, formatPasskeyError, passkeySupported } from "@/lib/passkey";
 import * as vault from "@/lib/vault";
-import type { CoreKeyView, SessionRow, TotpView } from "@/types.gen";
+import type {
+  CoreKeyView,
+  PasskeyChallengeResponse,
+  PasskeyDeleteResult,
+  PasskeyView,
+  SessionRow,
+  TotpView,
+} from "@/types.gen";
 
 type Mode = "begin" | "recovery" | "disable";
 type Pending = { secret: string; uri: string; qr_svg: string };
@@ -334,6 +342,10 @@ function TotpDialog({
 
 export function AccountSecurityPage() {
   const { data: totp, error: totpError, refresh: refTotp } = usePoll<TotpView>("/api/totp", 30000);
+  const { data: passkeys, error: pkError, refresh: refPk } = usePoll<PasskeyView[]>(
+    "/api/passkeys",
+    30000,
+  );
   const { data: sessions, error: sesError, refresh: refSes } = usePoll<SessionRow[]>(
     "/api/sessions",
     30000,
@@ -344,6 +356,16 @@ export function AccountSecurityPage() {
   );
 
   const [mode, setMode] = useState<Mode | null>(null);
+  const [pkAddOpen, setPkAddOpen] = useState(false);
+  const [pkName, setPkName] = useState("");
+  const [pkPassword, setPkPassword] = useState("");
+  const [pkCode, setPkCode] = useState("");
+  const [pkBusy, setPkBusy] = useState(false);
+  const [pkErr, setPkErr] = useState<unknown>(null);
+  const [pkRename, setPkRename] = useState<PasskeyView | null>(null);
+  const [pkRenameValue, setPkRenameValue] = useState("");
+  const [pkDelete, setPkDelete] = useState<PasskeyView | null>(null);
+  const canPasskey = passkeySupported();
   const [revokeOthersOpen, setRevokeOthersOpen] = useState(false);
   const [sesBusy, setSesBusy] = useState(false);
   const [sesFailure, setSesFailure] = useState<unknown>(null);
@@ -404,6 +426,83 @@ export function AccountSecurityPage() {
     }
   };
 
+  const resetPkModal = () => {
+    setPkName("");
+    setPkPassword("");
+    setPkCode("");
+    setPkErr(null);
+  };
+
+  const submitAddPasskey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPkBusy(true);
+    setPkErr(null);
+    try {
+      const started = await api.post<PasskeyChallengeResponse>("/api/passkeys/register/begin", {
+        name: pkName.trim(),
+        password: pkPassword,
+        code: totp?.enabled ? pkCode.trim() : "",
+      });
+      const credential = await createPasskeyCredential(started.options);
+      await api.post<PasskeyView>("/api/passkeys/register/finish", {
+        challenge_id: started.challenge_id,
+        credential,
+      });
+      toast.success(`已添加通行密钥 ${pkName.trim()}`);
+      setPkAddOpen(false);
+      resetPkModal();
+      refPk();
+    } catch (err) {
+      setPkErr(formatPasskeyError(err));
+    } finally {
+      setPkBusy(false);
+    }
+  };
+
+  const submitRenamePasskey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pkRename) return;
+    setPkBusy(true);
+    setPkErr(null);
+    try {
+      await api.put<PasskeyView>(`/api/passkeys/${encodeURIComponent(pkRename.id)}`, {
+        name: pkRenameValue.trim(),
+      });
+      toast.success("已更新名称");
+      setPkRename(null);
+      setPkErr(null);
+      refPk();
+    } catch (err) {
+      setPkErr(err);
+    } finally {
+      setPkBusy(false);
+    }
+  };
+
+  const submitDeletePasskey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pkDelete) return;
+    setPkBusy(true);
+    setPkErr(null);
+    try {
+      await api.post<PasskeyDeleteResult>(
+        `/api/passkeys/${encodeURIComponent(pkDelete.id)}/delete`,
+        {
+          password: pkPassword,
+          code: totp?.enabled ? pkCode.trim() : "",
+        },
+      );
+      toast.success(`已删除通行密钥 ${pkDelete.name}`);
+      setPkDelete(null);
+      resetPkModal();
+      refPk();
+    } catch (err) {
+      setPkErr(err);
+    } finally {
+      setPkBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
@@ -440,6 +539,116 @@ export function AccountSecurityPage() {
         </div>
 
         <VaultPanel />
+      </div>
+
+      <div id="passkeys" className="space-y-2">
+        <ErrorNote error={pkError} />
+        {passkeys && (
+          <DataTable
+            fill={false}
+            title={`通行密钥（${passkeys.length}）`}
+            actions={
+              canPasskey ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    resetPkModal();
+                    setPkAddOpen(true);
+                  }}
+                >
+                  <FingerprintIcon className="size-3.5 mr-1" />
+                  添加通行密钥
+                </Button>
+              ) : undefined
+            }
+            rows={passkeys}
+            rowKey={(p) => p.id}
+            cols={
+              [
+                {
+                  key: "name",
+                  header: "名称",
+                  cell: (p) => (
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0 wrap-anywhere">
+                      <span className="font-medium">{p.name}</span>
+                      {p.rp_id !== window.location.hostname && (
+                        <Badge variant="outline" className="font-normal">
+                          域名不匹配
+                        </Badge>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  key: "rp",
+                  header: "绑定域名",
+                  show: "hidden sm:table-cell",
+                  cell: (p) => (
+                    <span className="font-mono text-xs text-muted-foreground break-all">
+                      {p.rp_id}
+                    </span>
+                  ),
+                },
+                {
+                  key: "last",
+                  header: "最近使用",
+                  show: "hidden sm:table-cell",
+                  cell: (p) => (
+                    <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                      {p.last_used_at == null ? "未使用" : ago(new Date(p.last_used_at).toISOString())}
+                    </span>
+                  ),
+                },
+                {
+                  key: "created",
+                  header: "添加时间",
+                  show: "hidden md:table-cell",
+                  cell: (p) => (
+                    <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                      {new Date(p.created_at).toLocaleString("zh-CN")}
+                    </span>
+                  ),
+                },
+                {
+                  key: "action",
+                  header: "",
+                  right: true,
+                  bare: true,
+                  cell: (p) => (
+                    <div className="inline-flex items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={pkBusy}
+                        onClick={() => {
+                          setPkErr(null);
+                          setPkRename(p);
+                          setPkRenameValue(p.name);
+                        }}
+                      >
+                        重命名
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        className="text-destructive"
+                        disabled={pkBusy}
+                        onClick={() => {
+                          resetPkModal();
+                          setPkDelete(p);
+                        }}
+                      >
+                        删除
+                      </Button>
+                    </div>
+                  ),
+                },
+              ] as Col<PasskeyView>[]
+            }
+            empty="暂无通行密钥"
+          />
+        )}
       </div>
 
       <div className="space-y-2">
@@ -615,6 +824,128 @@ export function AccountSecurityPage() {
       >
         所有网页会话、API 令牌和门禁凭证都将失效。
       </ConfirmDialog>
+
+      <Dialog open={pkAddOpen} onOpenChange={(open) => !open && setPkAddOpen(false)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>添加通行密钥</DialogTitle>
+          </DialogHeader>
+          <form className="grid gap-4" onSubmit={(e) => void submitAddPasskey(e)}>
+            <Field label="名称" htmlFor="pk-add-name">
+              <Input
+                id="pk-add-name"
+                autoFocus
+                maxLength={64}
+                placeholder="例如 MacBook Touch ID"
+                value={pkName}
+                onChange={(e) => setPkName(e.target.value)}
+              />
+            </Field>
+            <Field label="登录密码" htmlFor="pk-add-pw">
+              <Input
+                id="pk-add-pw"
+                type="password"
+                autoComplete="current-password"
+                value={pkPassword}
+                onChange={(e) => setPkPassword(e.target.value)}
+              />
+            </Field>
+            {totp?.enabled && (
+              <Field label="验证码或恢复码" htmlFor="pk-add-code">
+                <Input
+                  id="pk-add-code"
+                  autoComplete="one-time-code"
+                  value={pkCode}
+                  onChange={(e) => setPkCode(e.target.value)}
+                />
+              </Field>
+            )}
+            <ErrorNote error={pkErr} />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPkAddOpen(false)}>
+                取消
+              </Button>
+              <Button
+                type="submit"
+                disabled={pkBusy || !pkName.trim() || !pkPassword || (!!totp?.enabled && !pkCode.trim())}
+              >
+                {pkBusy ? "请稍候…" : "验证并注册"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!pkRename} onOpenChange={(open) => !open && setPkRename(null)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>重命名通行密钥</DialogTitle>
+          </DialogHeader>
+          <form className="grid gap-4" onSubmit={(e) => void submitRenamePasskey(e)}>
+            <Field label="名称" htmlFor="pk-rename-input">
+              <Input
+                id="pk-rename-input"
+                autoFocus
+                maxLength={64}
+                value={pkRenameValue}
+                onChange={(e) => setPkRenameValue(e.target.value)}
+              />
+            </Field>
+            <ErrorNote error={pkErr} />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPkRename(null)}>
+                取消
+              </Button>
+              <Button type="submit" disabled={pkBusy || !pkRenameValue.trim()}>
+                {pkBusy ? "保存中…" : "保存"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!pkDelete} onOpenChange={(open) => !open && setPkDelete(null)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>删除通行密钥 · {pkDelete?.name}</DialogTitle>
+          </DialogHeader>
+          <form className="grid gap-4" onSubmit={(e) => void submitDeletePasskey(e)}>
+            <Field label="登录密码" htmlFor="pk-del-pw">
+              <Input
+                id="pk-del-pw"
+                type="password"
+                autoFocus
+                autoComplete="current-password"
+                value={pkPassword}
+                onChange={(e) => setPkPassword(e.target.value)}
+              />
+            </Field>
+            {totp?.enabled && (
+              <Field label="验证码或恢复码" htmlFor="pk-del-code">
+                <Input
+                  id="pk-del-code"
+                  autoComplete="one-time-code"
+                  value={pkCode}
+                  onChange={(e) => setPkCode(e.target.value)}
+                />
+              </Field>
+            )}
+            <ErrorNote error={pkErr} />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPkDelete(null)}>
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant="destructive"
+                disabled={pkBusy || !pkPassword || (!!totp?.enabled && !pkCode.trim())}
+              >
+                {pkBusy ? "请稍候…" : "确认删除"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

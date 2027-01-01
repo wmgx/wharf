@@ -1,4 +1,8 @@
 //! 入方向列表和计划均实时读取。只在执行中保留恢复快照。
+mod gcp;
+mod gcp_exec;
+mod gcp_rules;
+mod gcp_view;
 mod rules;
 mod watch;
 
@@ -8,14 +12,14 @@ use rules::Mutation;
 use serde_json::Value;
 use std::{collections::BTreeMap, net::IpAddr};
 pub(in crate::cloud) use watch::run;
-pub(crate) use watch::{decide, resume, show};
+pub(crate) use watch::{decide, is_unconfirmed, resume, show};
 use wharf_api_types::cloud::AliyunIdentity;
 use wharf_providers::aliyun::Session as Ecs;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Update {
   server: String,
-  instance: AliyunIdentity,
+  instance: InstanceId,
   group: String,
   fingerprint: String,
   members: String,
@@ -70,8 +74,24 @@ async fn inventory(
   server: &str,
 ) -> Result<Value, ApiError> {
   let snap = snapshot::load(&s.db).await?;
-  let (client, id, account, _) =
-    machine(s, &snap, server, false).await?;
+  let (client, id, account) = match open_machine(s, &snap, server)
+    .await?
+  {
+    MachineClient::Google {
+      client,
+      id,
+      account,
+      ..
+    } => {
+      return gcp::inventory(s, server, &client, &id, account).await;
+    }
+    MachineClient::Aliyun {
+      client,
+      id,
+      account,
+      ..
+    } => (client, id, account),
+  };
   let vm = client.instance(&id).await.map_err(provider)?;
   let mut items = Vec::new();
   for key in groups(&vm)? {
@@ -89,7 +109,7 @@ async fn inventory(
       "choice":choice(key,None), "name":title(&name,key), "rules":rows
     }));
   }
-  let watches = watch::active(s, &id).await?;
+  let watches = watch::active(s, &InstanceId::Aliyun(id)).await?;
   Ok(json!({
     "server":server, "account":account, "groups":items,
     "level":if client.manage {"manage"}else{"read"}, "observations":watches
@@ -325,7 +345,9 @@ async fn analyze(
   u: &Update,
   original: &[Value],
 ) -> Result<Analysis, ApiError> {
-  let id = &u.instance;
+  let InstanceId::Aliyun(id) = &u.instance else {
+    return Err(stale());
+  };
   let vms = client
     .group_instances(&id.region, &u.group)
     .await
@@ -482,6 +504,36 @@ pub(super) async fn plan(
   state: &AppState,
   req: CloudPlan,
 ) -> Result<Planned, ApiError> {
+  let server_name = match &req.cloud {
+    CloudAction::Firewall { server, .. } => server.clone(),
+    _ => unreachable!(),
+  };
+  let snap = snapshot::load(&state.db).await?;
+  let (client, instance, account, revision) =
+    match open_machine(state, &snap, &server_name).await? {
+      MachineClient::Google {
+        client,
+        id,
+        account,
+        revision,
+      } => {
+        return gcp::plan(
+          state, &snap, req, client, id, account, revision,
+        )
+        .await;
+      }
+      MachineClient::Aliyun {
+        client,
+        id,
+        account,
+        revision,
+      } => {
+        if !client.manage {
+          return Err(manage_error(&server_name));
+        }
+        (client, id, account, revision)
+      }
+    };
   let CloudAction::Firewall {
     server,
     group,
@@ -491,12 +543,10 @@ pub(super) async fn plan(
   else {
     unreachable!()
   };
-  let snap = snapshot::load(&state.db).await?;
-  let (client, instance, account, revision) =
-    machine(state, &snap, &server, true).await?;
   let vm = client.instance(&instance).await.map_err(provider)?;
   let key = select_group(&vm, group.as_deref(), &server)?;
-  watch::idle(state, &instance, &key).await?;
+  let wrapped = InstanceId::Aliyun(instance.clone());
+  watch::idle(state, &wrapped, &key).await?;
   let (name, permissions) = client
     .ingress(&instance.region, &key)
     .await
@@ -529,7 +579,7 @@ pub(super) async fn plan(
   let group = title(&name, &key);
   let mut update = Update {
     server,
-    instance,
+    instance: wrapped,
     group: key,
     fingerprint: rules::fingerprint(&permissions),
     members: String::new(),
@@ -599,7 +649,7 @@ pub(super) async fn plan(
   );
   let operation = Operation {
     account,
-    project: update.instance.account_id.clone(),
+    project: update.instance.project_or_account().to_owned(),
     revision,
     seed: crate::world::new_id("cloud"),
     change: Change::Firewall(Box::new(update)),

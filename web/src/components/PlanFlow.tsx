@@ -455,7 +455,13 @@ export function PlanFlow({
           正在读取执行记录…
         </p>
       )}
-      {run?.status === "running" && (cloud?.action === "firewall" || run.steps.some((s) => s.title.endsWith("入站规则"))) &&
+      {run && (run.status === "running" ||
+        ((run.status === "failed" || run.status === "cancelled") &&
+          run.steps.some((s) => {
+            const d = s.error?.details;
+            return typeof d === "object" && d !== null && "unconfirmed" in d && d.unconfirmed === true;
+          }))) &&
+        (cloud?.action === "firewall" || run.steps.some((s) => s.title.endsWith("入站规则"))) &&
         <FirewallWatch runId={run.run_id} />}
       {run && <RunView run={run} />}
       {(stage === "running" || stage === "done") && armed && ((run?.run_id && armed.run_id === run.run_id) || (plan?.plan_id && armed.plan_id === plan.plan_id)) && (

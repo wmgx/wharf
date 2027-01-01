@@ -273,6 +273,22 @@ impl OpLocks {
     lock.lock_owned().await
   }
 
+  pub(crate) fn key_locked(
+    &self,
+    kind: &'static str,
+    name: &str,
+  ) -> bool {
+    let lock = {
+      let state =
+        self.state.lock().unwrap_or_else(|p| p.into_inner());
+      state
+        .keyed
+        .get(&(kind, name.to_owned()))
+        .and_then(Weak::upgrade)
+    };
+    lock.is_some_and(|m| m.try_lock().is_err())
+  }
+
   pub(crate) fn has_alert_windows(&self, now: i64) -> bool {
     self
       .state
