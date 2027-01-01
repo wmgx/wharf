@@ -2370,6 +2370,7 @@ pub struct TaskQuery {
 }
 
 pub(crate) mod artifacts;
+pub(crate) mod data_files;
 #[path = "tasks/read.rs"]
 mod read;
 use read::build_views;

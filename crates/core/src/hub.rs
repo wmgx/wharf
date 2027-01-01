@@ -153,6 +153,7 @@ struct Conn {
   alpine_secdb_v1: bool,
   forward_target_v1: bool,
   egress_v2: bool,
+  task_data_files: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
 }
@@ -1552,6 +1553,30 @@ impl Hub {
     Ok(conn.conn_id)
   }
 
+  pub(crate) fn task_files_conn_id(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.task_data_files {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持脚本任务 /data 文件管理"
+          ),
+        )
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
+      );
+    }
+    Ok(conn.conn_id)
+  }
+
   pub(crate) fn extra_logs_conn_id(
     &self,
     server: &str,
@@ -2182,6 +2207,20 @@ impl Hub {
         .suggest(format!("wharf server upgrade {server}")),
       );
     }
+    if matches!(&op, AgentOp::TaskFiles { .. })
+      && (conn.upgrade_only || !conn.task_data_files)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持脚本任务 /data 文件管理"
+          ),
+        )
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
+      );
+    }
     if matches!(&op, AgentOp::Forward(job) if job.target.is_some())
       && (conn.upgrade_only || !conn.forward_target_v1)
     {
@@ -2559,6 +2598,7 @@ async fn handle_socket(
     alpine_secdb_v1,
     forward_target_v1,
     egress_v2,
+    task_data_files,
   } = hello
   else {
     anyhow::bail!("agent 没有先发 hello");
@@ -2784,6 +2824,7 @@ async fn handle_socket(
     alpine_secdb_v1,
     forward_target_v1,
     egress_v2,
+    task_data_files,
     upgrade_only,
   };
   let write = state.core_move.background_write("登记 agent 公钥");

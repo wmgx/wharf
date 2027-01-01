@@ -77,6 +77,7 @@ fn old_hello_has_no_host_shell_capability() {
     gateway_probe,
     frpc_reload,
     exec_guard_v1,
+    task_data_files,
     ..
   } = hello
   else {
@@ -133,6 +134,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!troubleshoot_v1);
   assert!(!gateway_probe && !frpc_reload);
   assert!(!exec_guard_v1);
+  assert!(!task_data_files);
 }
 
 #[test]
@@ -246,6 +248,7 @@ fn old_core_ignores_new_hello_capability() {
     alpine_secdb_v1: false,
     forward_target_v1: false,
     egress_v2: false,
+    task_data_files: false,
   };
   let json = serde_json::to_string(&hello).unwrap();
   let old = serde_json::from_str::<OldAgentMsg>(&json);
@@ -364,6 +367,10 @@ impl Hub {
     conn.files_upload_v2 = true;
   }
 
+  pub(crate) fn enable_mock_task_data_files(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().task_data_files = true;
+  }
+
   pub(crate) fn enable_mock_host_ops_v1(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().host_ops_v1 = true;
   }
@@ -475,6 +482,7 @@ impl Hub {
       alpine_secdb_v1: false,
       forward_target_v1: false,
       egress_v2: false,
+      task_data_files: false,
     };
     let closed = conn.closed.clone();
     self.register(server, conn.clone());
@@ -768,6 +776,7 @@ impl Hub {
         alpine_secdb_v1: false,
         forward_target_v1: false,
         egress_v2: false,
+        task_data_files: false,
         upgrade_only: false,
       },
     );
@@ -976,6 +985,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     alpine_secdb_v1: false,
     forward_target_v1: false,
     egress_v2: false,
+    task_data_files: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -1094,6 +1104,7 @@ fn probe_connection(
     alpine_secdb_v1: false,
     forward_target_v1: false,
     egress_v2: false,
+    task_data_files: false,
     upgrade_only: false,
   };
   (conn, rx)

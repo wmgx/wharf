@@ -615,11 +615,24 @@ fn effect(
   }
   if matches!(
     command,
-    "service files rm" | "service files mv" | "service files mkdir"
+    "service files rm"
+      | "service files mv"
+      | "service files mkdir"
+      | "task files rm"
+      | "task files mv"
+      | "task files mkdir"
+      | "task upload"
   ) {
     return ("direct", &["exec"]);
   }
-  if matches!(command, "service files tail" | "service files grep") {
+  if matches!(
+    command,
+    "service files tail"
+      | "service files grep"
+      | "task files tail"
+      | "task files grep"
+      | "task download"
+  ) {
     return ("read", &["read"]);
   }
   if command == "gateway rotate-link" {
@@ -728,6 +741,7 @@ fn effect(
       | "secret refs"
       | "secret unused"
       | "task artifacts"
+      | "task files"
       | "backup diff"
       | "backup extract"
       | "recipe export"
@@ -800,6 +814,12 @@ fn returns(command: &str) -> Option<&'static str> {
     "service files rm" => "file_rm",
     "service files mv" => "file_mv",
     "service files mkdir" => "file_mkdir",
+    "task files" | "task files ls" => "file_entry",
+    "task files tail" => "file_tail",
+    "task files grep" => "file_grep",
+    "task files rm" => "file_rm",
+    "task files mv" => "file_mv",
+    "task files mkdir" => "file_mkdir",
     "service sessions" => "service_session",
     "wait server" | "wait dns" | "wait cert" => "wait",
     "status" => "status",
@@ -996,6 +1016,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           | ["events", "webhook", ..]
           | ["recipe", ..]
           | ["egress", "log"]
+          | ["task", "files" | "download" | "upload", ..]
       ) && me["services"]
         .as_array()
         .is_some_and(|scope| !scope.is_empty())
@@ -1551,6 +1572,9 @@ mod view_meta_tests {
     for (name, perm, schema) in [
       ("wharf service files tail", "read", "file_tail"),
       ("wharf service files rm", "exec", "file_rm"),
+      ("wharf ops task files", "read", "file_entry"),
+      ("wharf ops task files tail", "read", "file_tail"),
+      ("wharf ops task files rm", "exec", "file_rm"),
       ("wharf wait cert", "read", "wait"),
       ("wharf ops core status", "read", "core_status"),
       ("wharf inspect schedule", "read", "schedule"),
@@ -1711,5 +1735,43 @@ mod view_meta_tests {
     // 无计划参数的命令分组不输出顶层 apply_args。
     let brief = super::commands(&["brief".into()]);
     assert!(brief.get("apply_args").is_none());
+  }
+
+  #[test]
+  fn task_files_commands_enforce_perms_and_hide_for_scoped_tokens() {
+    let all = super::commands(&["ops".into(), "task".into()]);
+    let cmds = all["commands"].as_array().unwrap();
+    let find = |name: &str| {
+      cmds
+        .iter()
+        .find(|entry| entry["command"] == name)
+        .unwrap_or_else(|| panic!("缺少命令 {name}"))
+    };
+    assert_eq!(
+      find("wharf ops task download")["perms"],
+      serde_json::json!(["read"])
+    );
+    assert_eq!(
+      find("wharf ops task upload")["perms"],
+      serde_json::json!(["exec"])
+    );
+
+    let scoped = super::usable(
+      &["ops".into(), "task".into()],
+      &serde_json::json!({"perms": ["read", "exec", "apply"], "services": ["blog"]}),
+    );
+    let scoped_cmds = scoped["commands"].as_array().unwrap();
+    for hidden in [
+      "wharf ops task files",
+      "wharf ops task files ls",
+      "wharf ops task files rm",
+      "wharf ops task download",
+      "wharf ops task upload",
+    ] {
+      assert!(
+        !scoped_cmds.iter().any(|c| c["command"] == hidden),
+        "受限令牌不应看到 {hidden}"
+      );
+    }
   }
 }

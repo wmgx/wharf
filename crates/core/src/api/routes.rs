@@ -1046,6 +1046,35 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::tasks::artifacts::list),
     )
     .route(
+      "/api/tasks/{name}/files",
+      get(crate::tasks::data_files::list)
+        .put(crate::tasks::data_files::upload)
+        .delete(crate::tasks::data_files::rm)
+        .layer(axum::extract::DefaultBodyLimit::max(
+          crate::files_api::MAX_UPLOAD,
+        )),
+    )
+    .route(
+      "/api/tasks/{name}/files/download",
+      get(crate::tasks::data_files::download),
+    )
+    .route(
+      "/api/tasks/{name}/files/tail",
+      get(crate::tasks::data_files::tail),
+    )
+    .route(
+      "/api/tasks/{name}/files/grep",
+      get(crate::tasks::data_files::grep),
+    )
+    .route(
+      "/api/tasks/{name}/files/mkdir",
+      post(crate::tasks::data_files::mkdir),
+    )
+    .route(
+      "/api/tasks/{name}/files/mv",
+      post(crate::tasks::data_files::mv),
+    )
+    .route(
       "/api/tasks/{name}/runs/{run_id}/artifacts/download",
       get(crate::tasks::artifacts::download),
     )

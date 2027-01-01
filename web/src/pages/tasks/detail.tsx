@@ -8,6 +8,7 @@ import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
 import { StickyHead } from "@/components/StickyHead";
 import { Tag } from "@/components/StatusBits";
+import { VolumeFiles } from "@/components/VolumeFiles";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
@@ -17,7 +18,7 @@ import { TaskForm, type TaskFormHandle } from "./form";
 import { Overview } from "./overview";
 import { Runs } from "./runs";
 
-const TABS = ["overview", "runs", "settings"] as const;
+const TABS = ["overview", "data", "runs", "settings"] as const;
 
 export function TaskDetail() {
   const { name = "" } = useParams();
@@ -79,6 +80,8 @@ export function TaskDetail() {
   }
 
   const task = data;
+  const isScript = task.spec.kind === "script";
+  const activeTab = !isScript && tab === "data" ? "overview" : tab;
   const runStatus = task.last ? runStatusDisplay(task, task.last.status, task.last.output) : null;
 
   return (
@@ -124,9 +127,10 @@ export function TaskDetail() {
             <OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />
           </div>
         </div>
-        <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
+        <Tabs value={activeTab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
           <TabsList>
             <TabsTrigger value="overview">概览</TabsTrigger>
+            {isScript && <TabsTrigger value="data">数据</TabsTrigger>}
             <TabsTrigger value="runs">运行记录</TabsTrigger>
             <TabsTrigger value="settings">
               <span>设置</span>
@@ -140,7 +144,7 @@ export function TaskDetail() {
       </StickyHead>
       {task.action_issue && <Notice kind="warn">{task.action_issue}</Notice>}
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
+      <Tabs value={activeTab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
         <TabsContent value="overview" className="mt-0">
           <Overview
             task={task}
@@ -148,19 +152,30 @@ export function TaskDetail() {
             onSettings={() => setTab("settings")}
           />
         </TabsContent>
+        {isScript && (
+          <TabsContent value="data" className="mt-0">
+            <VolumeFiles
+              key={task.name}
+              apiBase={`/api/tasks/${encodeURIComponent(task.name)}/files`}
+              rootLabel="/data"
+              deleteWarning="删除任务 /data 目录内的文件或目录后无法撤销。"
+              uploadLimitError="文件超过 100 MiB，请直接通过宿主机目录操作"
+            />
+          </TabsContent>
+        )}
         <TabsContent value="runs" className="mt-0">
           <Runs task={task} />
         </TabsContent>
         <TabsContent
           value="settings"
           forceMount
-          className={tab === "settings" ? "mt-0" : "hidden"}
+          className={activeTab === "settings" ? "mt-0" : "hidden"}
         >
           <TaskForm
             ref={formRef}
             key={`${task.name}-${task.updated_at}`}
             task={task}
-            active={tab === "settings"}
+            active={activeTab === "settings"}
             taken={[task.name]}
             onDirtyChange={setDirtySections}
             onDelete={() => actions.removeTask(name)}

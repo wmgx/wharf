@@ -751,6 +751,36 @@ impl Ops {
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
       }
+      AgentOp::TaskFiles { task, op } => {
+        let _guard = match &op {
+          wharf_api_types::agent::TaskFilesOp::Write { .. }
+          | wharf_api_types::agent::TaskFilesOp::AbortWrite {
+            ..
+          }
+          | wharf_api_types::agent::TaskFilesOp::Rm { .. }
+          | wharf_api_types::agent::TaskFilesOp::Mv { .. }
+          | wharf_api_types::agent::TaskFilesOp::Mkdir { .. } => {
+            Some(
+              self
+                .lock_data(
+                  &format!(
+                    "{}{task}",
+                    wharf_api_types::agent::TASK_DATA_PREFIX
+                  ),
+                  ctx,
+                )
+                .await?,
+            )
+          }
+          _ => None,
+        };
+        let cancel = ctx.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+          crate::files::handle_task(&task, op, &cancel)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+      }
       AgentOp::UpgradeLog => {
         to_value(crate::upgrade::helper_log(&self.docker, ctx).await)
       }

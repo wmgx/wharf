@@ -397,6 +397,7 @@ async fn handshake(
     alpine_secdb_v1: true,
     forward_target_v1: true,
     egress_v2: true,
+    task_data_files: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

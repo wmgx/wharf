@@ -498,6 +498,8 @@ fn command_output_schema(
         | "wharf ops notify list"
         | "wharf ops task ls"
         | "wharf ops task logs"
+        | "wharf ops task files"
+        | "wharf ops task files ls"
         | "wharf ops token list"
         | "wharf network edge list"
         | "wharf network edge quota"

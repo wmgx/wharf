@@ -283,6 +283,9 @@ pub enum AgentMsg {
     forward_target_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     egress_v2: bool,
+    /// 支持脚本任务 `/data` 持久目录的文件操作（[AgentOp::TaskFiles]）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_data_files: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -893,6 +896,11 @@ pub enum AgentOp {
     #[serde(default)]
     keep_run_ids: Vec<i64>,
   },
+  /// 脚本任务 `/data` 持久目录的文件操作。
+  TaskFiles {
+    task: String,
+    op: TaskFilesOp,
+  },
   /// 入口服务器上仍在使用的代登录目录和运行容器。
   SsoCleanup {
     #[serde(default)]
@@ -1168,6 +1176,68 @@ pub enum FilesOp {
   },
   Mkdir {
     service: String,
+    path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parents: bool,
+  },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TaskFilesOp {
+  /// 结果是 `Vec<FileEntry>`；`/data` 尚未创建时返回空列表。
+  List {
+    path: String,
+  },
+  /// 结果是 [FileChunk]。
+  Read {
+    path: String,
+    offset: u64,
+    len: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expect: Option<FileVersion>,
+  },
+  /// 写进临时文件，`last` 时换成正式文件；`offset` 为 0 时若 `/data` 不存在自动创建。
+  Write {
+    path: String,
+    offset: u64,
+    /// base64。
+    data: String,
+    last: bool,
+    upload: String,
+  },
+  AbortWrite {
+    path: String,
+    upload: String,
+  },
+  Tail {
+    path: String,
+    #[serde(default = "default_file_lines")]
+    lines: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_bytes: Option<u32>,
+  },
+  Grep {
+    #[serde(default)]
+    path: String,
+    pattern: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    regex: bool,
+    #[serde(default = "default_file_lines")]
+    limit: u32,
+  },
+  Rm {
+    path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recursive: bool,
+  },
+  Mv {
+    from: String,
+    to: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
+  },
+  Mkdir {
     path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     parents: bool,
@@ -1700,6 +1770,7 @@ mod compat_tests {
         safe_upgrade: false,
         upgrade_pull_v2: false,
         egress_v2: false,
+        task_data_files: false,
         ..
       }
     ));
