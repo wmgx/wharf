@@ -310,6 +310,25 @@ pub(crate) fn load_manifest(
   Ok((path, manifest))
 }
 
+/// 字段的点分路径，不带 Option 层产生的 `?`。
+fn field_path(path: &serde_ignored::Path) -> String {
+  use serde_ignored::Path;
+  let (parent, key) = match path {
+    Path::Root => return String::new(),
+    Path::Some { parent }
+    | Path::NewtypeStruct { parent }
+    | Path::NewtypeVariant { parent } => return field_path(parent),
+    Path::Seq { parent, index } => (parent, index.to_string()),
+    Path::Map { parent, key } => (parent, key.clone()),
+  };
+  let parent = field_path(parent);
+  if parent.is_empty() {
+    key
+  } else {
+    format!("{parent}.{key}")
+  }
+}
+
 pub(crate) fn parse_and_validate_manifest(
   path: &Path,
   dir: &Path,
@@ -320,13 +339,13 @@ pub(crate) fn parse_and_validate_manifest(
     ApiError::invalid(format!("{} 语法不对：{e}", path.display()))
   })?;
   let manifest: WharfManifest =
-    serde_ignored::deserialize(de, |p| unknown.push(p.to_string()))
+    serde_ignored::deserialize(de, |p| unknown.push(field_path(&p)))
       .map_err(|e| {
-      ApiError::invalid(format!(
-        "{} 字段格式不对：{e}",
-        path.display()
-      ))
-    })?;
+        ApiError::invalid(format!(
+          "{} 字段格式不对：{e}",
+          path.display()
+        ))
+      })?;
 
   let mut errors = Vec::new();
   let mut hook_hint = false;
