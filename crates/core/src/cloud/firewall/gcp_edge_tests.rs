@@ -135,7 +135,7 @@ async fn gcp_firewall_partial_deny_intended_close_and_source_range_rollback()
 
   // 2. 原规则省略 sourceRanges（默认 0.0.0.0/0）：修改后回滚须显式写回 ["0.0.0.0/0"] 并回读确认。
   let m = gcp_rules::prepare(
-    &[legacy_rule.clone()],
+    std::slice::from_ref(&legacy_rule),
     "projects/proj-a/global/networks/default",
     "proj-a",
     "seed_legacy",

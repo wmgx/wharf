@@ -252,7 +252,8 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
   let vm_srv = vm_status.clone();
   let start_posts = Arc::new(AtomicUsize::new(0));
   let start_srv = start_posts.clone();
-  let report_seen: Arc<Mutex<Option<(Option<IpAddr>, bool)>>> =
+  type SeenReport = Option<(Option<IpAddr>, bool)>;
+  let report_seen: Arc<Mutex<SeenReport>> =
     Arc::new(Mutex::new(None));
   let report_cb = report_seen.clone();
   let (base, handle) = serve_fake(move |method, path, _| {
