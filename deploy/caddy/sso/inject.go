@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -24,14 +25,35 @@ import (
 )
 
 const (
-	injectScriptPath           = "/_wharf/inject.js"
-	defaultInjectMaxBytes      = 16 << 20
-	maxConcurrentInjectBuffers = 4
-	injectETagMarkerS          = "-wharf-s-"
-	injectETagMarkerW          = "-wharf-w-"
+	injectScriptPath      = "/_wharf/inject.js"
+	defaultInjectMaxBytes = 16 << 20
+	injectTotalBytes      = 64 << 20
+	injectETagMarkerS     = "-wharf-s-"
+	injectETagMarkerW     = "-wharf-w-"
 )
 
-var injectBufSem = make(chan struct{}, maxConcurrentInjectBuffers)
+// byteBudget 按实际缓冲的字节数限制总量。小页面即使遇到慢客户端也只占很少额度，
+// 不会像按请求数限制那样被几条慢连接占满。
+type byteBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func (b *byteBudget) reserve(n int) bool {
+	if b.used.Add(int64(n)) > b.limit {
+		b.used.Add(-int64(n))
+		return false
+	}
+	return true
+}
+
+func (b *byteBudget) release(n int) { b.used.Add(-int64(n)) }
+
+var (
+	injectBudget = &byteBudget{limit: injectTotalBytes}
+	// 解压和压缩只做计算、不等网络，同时最多 4 个，限制解压后的瞬时内存。
+	injectCodecSem = make(chan struct{}, 4)
+)
 
 func init() {
 	caddy.RegisterModule(Inject{})
@@ -66,7 +88,7 @@ type Inject struct {
 	mu               sync.Mutex
 	cache            map[[32]byte]*refreshResult
 	now              func() time.Time
-	bufSem           chan struct{}
+	budget           *byteBudget
 }
 
 func (Inject) CaddyModule() caddy.ModuleInfo {
@@ -183,8 +205,8 @@ func (m *Inject) Provision(_ caddy.Context) error {
 	if m.now == nil {
 		m.now = time.Now
 	}
-	if m.bufSem == nil {
-		m.bufSem = injectBufSem
+	if m.budget == nil {
+		m.budget = injectBudget
 	}
 
 	m.cleanPaths = nil
@@ -440,15 +462,15 @@ func (m *Inject) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		r.Header.Del("If-Modified-Since")
 	}
 
-	sem := m.bufSem
-	if sem == nil {
-		sem = injectBufSem
+	budget := m.budget
+	if budget == nil {
+		budget = injectBudget
 	}
 	rw := &injectResponseWriter{
 		w:             w,
 		header:        make(http.Header),
 		maxBuf:        m.MaxBytes,
-		sem:           sem,
+		budget:        budget,
 		authOnly:      m.AuthOnly,
 		ssoState:      ssoState,
 		scriptHash:    m.scriptHash,
@@ -456,7 +478,7 @@ func (m *Inject) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		rewroteINM:    rewroteINM,
 		matchedINMTag: matchedINMTag,
 	}
-	defer rw.releaseSem()
+	defer rw.releaseBudget()
 	if err := next.ServeHTTP(rw, r); err != nil {
 		return err
 	}

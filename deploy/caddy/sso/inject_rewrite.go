@@ -316,8 +316,8 @@ type injectResponseWriter struct {
 	contentEncoding string
 	maxBuf          int
 	buf             bytes.Buffer
-	sem             chan struct{}
-	heldSem         bool
+	budget          *byteBudget
+	reserved        int
 	authOnly        bool
 	ssoState        string
 	scriptHash      string
@@ -326,10 +326,10 @@ type injectResponseWriter struct {
 	matchedINMTag   string
 }
 
-func (rw *injectResponseWriter) releaseSem() {
-	if rw.heldSem {
-		rw.heldSem = false
-		<-rw.sem
+func (rw *injectResponseWriter) releaseBudget() {
+	if rw.reserved > 0 {
+		rw.budget.release(rw.reserved)
+		rw.reserved = 0
 	}
 }
 
@@ -457,18 +457,6 @@ func (rw *injectResponseWriter) WriteHeader(code int) {
 			return
 		}
 	}
-	if rw.sem != nil {
-		select {
-		case rw.sem <- struct{}{}:
-			rw.heldSem = true
-		default:
-			if rw.authOnly {
-				forbidSharedCache(rw.header)
-			}
-			rw.startPassthrough(code)
-			return
-		}
-	}
 	rw.decided = true
 	rw.buffering = true
 	rw.statusCode = code
@@ -485,9 +473,10 @@ func (rw *injectResponseWriter) Write(p []byte) (int, error) {
 	if rw.passthrough {
 		return rw.w.Write(p)
 	}
-	if rw.buf.Len()+len(p) > rw.maxBuf {
+	if rw.buf.Len()+len(p) > rw.maxBuf || !rw.budget.reserve(len(p)) {
 		return rw.flushOverflow(p)
 	}
+	rw.reserved += len(p)
 	return rw.buf.Write(p)
 }
 
@@ -503,13 +492,11 @@ func (rw *injectResponseWriter) flushOverflow(p []byte) (int, error) {
 	if rw.buf.Len() > 0 {
 		buffered := rw.buf.Bytes()
 		rw.buf = bytes.Buffer{}
-		rw.releaseSem()
 		if _, err := rw.w.Write(buffered); err != nil {
 			return 0, err
 		}
-	} else {
-		rw.releaseSem()
 	}
+	rw.releaseBudget()
 	return rw.w.Write(p)
 }
 
@@ -528,48 +515,30 @@ func (rw *injectResponseWriter) writeUntouched(raw []byte) error {
 }
 
 func (rw *injectResponseWriter) finish() error {
-	defer rw.releaseSem()
+	defer rw.releaseBudget()
 	if !rw.decided || rw.passthrough || !rw.buffering {
 		return nil
 	}
 	raw := rw.buf.Bytes()
-	htmlBytes := raw
-	rawDeflate := false
 	if rw.contentEncoding != "" {
-		var err error
-		htmlBytes, rawDeflate, err = decompressLimited(raw, rw.contentEncoding, rw.maxBuf)
-		if err != nil {
-			return rw.writeUntouched(raw)
-		}
+		return rw.finishEncoded(raw)
 	}
-	idx := lastIndexFold(htmlBytes, []byte("</body>"))
+	idx := lastIndexFold(raw, []byte("</body>"))
 	if idx < 0 {
 		return rw.writeUntouched(raw)
 	}
-	tag := []byte(fmt.Sprintf(`<script src="%s?v=%s" defer data-wharf-sso="%s"></script>`, injectScriptPath, rw.scriptHash, rw.ssoState))
-	head, tail := htmlBytes[:idx], htmlBytes[idx:]
+	tag := rw.scriptTag()
+	rw.startModified(len(raw) + len(tag))
+	return writeParts(rw.w, raw[:idx], tag, raw[idx:])
+}
 
-	if rw.contentEncoding == "" {
-		rw.header.Set("Content-Length", strconv.Itoa(len(head)+len(tag)+len(tail)))
-		rw.header.Del("Content-MD5")
-		if etag := rw.header.Get("ETag"); etag != "" {
-			rw.header.Set("ETag", rewriteETag(etag, rw.etagSuffix))
-		}
-		addVary(rw.header, "Cookie")
-		if rw.authOnly {
-			forbidSharedCache(rw.header)
-		}
-		copyHeaders(rw.w.Header(), rw.header)
-		rw.wroteHeader = true
-		rw.w.WriteHeader(rw.statusCode)
-		return writeParts(rw.w, head, tag, tail)
-	}
+func (rw *injectResponseWriter) scriptTag() []byte {
+	return []byte(fmt.Sprintf(`<script src="%s?v=%s" defer data-wharf-sso="%s"></script>`, injectScriptPath, rw.scriptHash, rw.ssoState))
+}
 
-	out, err := compressParts(rw.contentEncoding, rawDeflate, head, tag, tail)
-	if err != nil {
-		return rw.writeUntouched(raw)
-	}
-	rw.header.Set("Content-Length", strconv.Itoa(len(out)))
+// startModified 写出注入后响应的状态和头。
+func (rw *injectResponseWriter) startModified(length int) {
+	rw.header.Set("Content-Length", strconv.Itoa(length))
 	rw.header.Del("Content-MD5")
 	if etag := rw.header.Get("ETag"); etag != "" {
 		rw.header.Set("ETag", rewriteETag(etag, rw.etagSuffix))
@@ -581,8 +550,33 @@ func (rw *injectResponseWriter) finish() error {
 	copyHeaders(rw.w.Header(), rw.header)
 	rw.wroteHeader = true
 	rw.w.WriteHeader(rw.statusCode)
-	_, err = rw.w.Write(out)
+}
+
+func (rw *injectResponseWriter) finishEncoded(raw []byte) error {
+	out, ok := rw.injectEncoded(raw)
+	if !ok {
+		return rw.writeUntouched(raw)
+	}
+	rw.buf = bytes.Buffer{}
+	rw.startModified(len(out))
+	_, err := rw.w.Write(out)
 	return err
+}
+
+// injectEncoded 只做内存计算，返回前释放名额，不会被慢客户端占住。
+func (rw *injectResponseWriter) injectEncoded(raw []byte) ([]byte, bool) {
+	injectCodecSem <- struct{}{}
+	defer func() { <-injectCodecSem }()
+	htmlBytes, rawDeflate, err := decompressLimited(raw, rw.contentEncoding, rw.maxBuf)
+	if err != nil {
+		return nil, false
+	}
+	idx := lastIndexFold(htmlBytes, []byte("</body>"))
+	if idx < 0 {
+		return nil, false
+	}
+	out, err := compressParts(rw.contentEncoding, rawDeflate, htmlBytes[:idx], rw.scriptTag(), htmlBytes[idx:])
+	return out, err == nil
 }
 
 func decompressLimited(raw []byte, enc string, limit int) ([]byte, bool, error) {

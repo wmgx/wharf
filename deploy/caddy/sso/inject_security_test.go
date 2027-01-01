@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -389,83 +388,76 @@ func TestInjectAuthOnly304AndIfModifiedSinceAndRangeAndMultiMemberGzip(t *testin
 	}
 }
 
-func TestInjectGlobalBufferConcurrencyLimitPassthrough(t *testing.T) {
-	m := newTestInject(t, "console.log('conc');", nil)
-	htmlBody := "<html><body><p>payload</p></body></html>"
-
-	entered := make(chan struct{}, maxConcurrentInjectBuffers)
-	release := make(chan struct{})
-	var bufferedCount atomic.Int32
-
-	slowUpstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("<html><body>"))
-		if bufferedCount.Add(1) <= maxConcurrentInjectBuffers {
-			entered <- struct{}{}
-			<-release
+func TestInjectTotalBufferBudget(t *testing.T) {
+	budget := &byteBudget{limit: 100}
+	m := newTestInject(t, "console.log('budget');", func(in *Inject) { in.budget = budget })
+	serve := func(h caddyhttp.HandlerFunc) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://app.example.test/", nil)
+		req.Header.Set("Accept", "text/html")
+		if err := m.ServeHTTP(rec, req, h); err != nil {
+			t.Error(err)
 		}
-		_, err := w.Write([]byte("<p>payload</p></body></html>"))
-		return err
-	})
-
-	var wg sync.WaitGroup
-	recs := make([]*httptest.ResponseRecorder, maxConcurrentInjectBuffers)
-	for i := 0; i < maxConcurrentInjectBuffers; i++ {
-		recs[i] = httptest.NewRecorder()
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			req := httptest.NewRequest(http.MethodGet, "https://app.example.test/", nil)
-			req.Header.Set("Accept", "text/html")
-			if err := m.ServeHTTP(recs[idx], req, slowUpstream); err != nil {
-				t.Errorf("worker %d err: %v", idx, err)
-			}
-		}(i)
+		return rec
 	}
+	page := func(parts ...string) caddyhttp.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) error {
+			w.Header().Set("Content-Type", "text/html")
+			for _, part := range parts {
+				if _, err := w.Write([]byte(part)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	small := "<html><body><p>ok</p></body></html>"
+	injected := "/_wharf/inject.js?v=" + m.scriptHash
 
-	// 等待 4 个并发缓冲槽全部占满
-	for i := 0; i < maxConcurrentInjectBuffers; i++ {
+	// 多条慢请求各占少量额度时，其他请求照常注入。
+	entered, release := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := serve(func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<p>"))
+				entered <- struct{}{}
+				<-release
+				return nil
+			})
+			if rec.Body.String() != "<p>" {
+				t.Errorf("slow response changed: %q", rec.Body.String())
+			}
+		}()
+	}
+	for i := 0; i < 8; i++ {
 		<-entered
 	}
-
-	// 第 5 个并发请求超出上限：直接透传不注入，且返回完整原文
-	rec5 := httptest.NewRecorder()
-	req5 := httptest.NewRequest(http.MethodGet, "https://app.example.test/", nil)
-	req5.Header.Set("Accept", "text/html")
-	fastUpstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusOK)
-		_, err := w.Write([]byte(htmlBody))
-		return err
-	})
-	if err := m.ServeHTTP(rec5, req5, fastUpstream); err != nil {
-		t.Fatal(err)
+	if rec := serve(page(small)); !strings.Contains(rec.Body.String(), injected) {
+		t.Fatalf("slow requests must not block injection: %q", rec.Body.String())
 	}
-	if rec5.Code != http.StatusOK || rec5.Body.String() != htmlBody {
-		t.Fatalf("5th concurrent request should passthrough intact, got %d %q", rec5.Code, rec5.Body.String())
-	}
-
-	// 放行前 4 个请求：应全部正常注入且释放全部槽位
 	close(release)
 	wg.Wait()
-	for i, rec := range recs {
-		if !strings.Contains(rec.Body.String(), "/_wharf/inject.js?v="+m.scriptHash) {
-			t.Fatalf("worker %d missing injection: %q", i, rec.Body.String())
-		}
-	}
-	if len(injectBufSem) != 0 {
-		t.Fatalf("semaphore leaked: %d slots still held", len(injectBufSem))
+
+	// 超出总额度时完整透传，不丢也不重复字节。
+	big := []string{"<html><body>", strings.Repeat("x", 120), "</body></html>"}
+	if rec := serve(page(big...)); rec.Body.String() != strings.Join(big, "") {
+		t.Fatalf("overflow response changed: %q", rec.Body.String())
 	}
 
-	// 释放后新请求恢复正常注入
-	rec6 := httptest.NewRecorder()
-	req6 := httptest.NewRequest(http.MethodGet, "https://app.example.test/", nil)
-	req6.Header.Set("Accept", "text/html")
-	if err := m.ServeHTTP(rec6, req6, fastUpstream); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(rec6.Body.String(), "/_wharf/inject.js?v="+m.scriptHash) {
-		t.Fatalf("request after release should inject normally, got %q", rec6.Body.String())
+	// 上游中断也要归还额度。
+	func() {
+		defer func() { _ = recover() }()
+		serve(func(w http.ResponseWriter, _ *http.Request) error {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>"))
+			panic(http.ErrAbortHandler)
+		})
+	}()
+	if used := budget.used.Load(); used != 0 {
+		t.Fatalf("budget leaked: %d", used)
 	}
 }
