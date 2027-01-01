@@ -115,7 +115,8 @@ pub async fn recover(state: &AppState) -> Result<(), ApiError> {
     .db
     .call(|c| {
       let mut stmt = c
-        .prepare("SELECT id, body FROM runs WHERE status = 'running'")
+        .prepare("SELECT id, body FROM runs WHERE status = 'running'
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud.firewall.' || runs.id)")
         .map_err(sql_err)?;
       let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -158,6 +159,95 @@ pub async fn recover(state: &AppState) -> Result<(), ApiError> {
     tracing::warn!("执行记录 {id} 因控制面重启而中断");
   }
   Ok(())
+}
+
+// 有云端恢复日志的执行不能由普通中断处理判为失败。等控制面启动后再检查新连接。
+pub async fn recover_cloud(
+  state: &Arc<AppState>,
+) -> Result<(), ApiError> {
+  let pending = state
+    .db
+    .call(|c| db::settings_with_prefix(c, "cloud.firewall."))
+    .await?;
+  for id in pending.into_keys() {
+    let run = load_run(state, &id).await?;
+    if run.status.finished() {
+      clear_cloud(state, &id).await;
+      continue;
+    }
+    let state = state.clone();
+    let cancel = CancellationToken::new();
+    let shared = Arc::new(Mutex::new(run));
+    lock(&state.runs.active).insert(
+      id.clone(),
+      ActiveRun {
+        deploy_connections: HashMap::new(),
+        scope_services: None,
+        run: shared.clone(),
+        cancel: cancel.clone(),
+      },
+    );
+    tokio::spawn(async move {
+      let _write = loop {
+        if let Some(w) =
+          state.core_move.background_write("恢复云操作")
+        {
+          break w;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+      };
+      let progress: ProgressFn = {
+        let shared = shared.clone();
+        Arc::new(move |line| {
+          if let Some(step) = lock(&shared).steps.last_mut() {
+            step.log.push(crate::log_redact::redact_text(&line));
+            step.log_lines += 1;
+          }
+        })
+      };
+      let result = crate::cloud::firewall::resume(
+        &state, &id, progress, &cancel,
+      )
+      .await;
+      let run = {
+        let mut run = lock(&shared);
+        run.status = if result.is_ok() {
+          RunStatus::Succeeded
+        } else {
+          RunStatus::Failed
+        };
+        run.finished_at = Some(Utc::now());
+        if let Some(step) = run.steps.last_mut() {
+          step.status = if result.is_ok() {
+            StepStatus::Done
+          } else {
+            StepStatus::Failed
+          };
+          step.error =
+            result.err().map(crate::log_redact::redact_error);
+          step.finished_at = Some(Utc::now());
+        }
+        run.clone()
+      };
+      if let Err(e) = persist(&state, &run, None).await {
+        tracing::error!("恢复执行 {id} 写入失败：{e}");
+      } else {
+        clear_cloud(&state, &id).await;
+      }
+      lock(&state.runs.active).remove(&id);
+      emit_deploy_event(&state, &run, vec![]).await;
+    });
+  }
+  Ok(())
+}
+
+async fn clear_cloud(s: &AppState, id: &str) {
+  let key = format!("cloud.firewall.{id}");
+  if let Err(e) =
+    s.db.call(move |c| db::set_setting(c, &key, None)).await
+  {
+    tracing::error!("清理云操作 {id} 恢复记录失败：{e}");
+  }
 }
 
 async fn emit_deploy_event(
@@ -2171,6 +2261,11 @@ async fn execute(
     persist(&state, &final_run, scope_services.as_deref()).await
   {
     tracing::error!("保存执行记录 {run_id} 失败：{e}");
+  } else if steps
+    .iter()
+    .any(|step| matches!(step.step, Step::Cloud { .. }))
+  {
+    clear_cloud(&state, &run_id).await;
   }
   let event_services: Vec<String> = steps
     .iter()
@@ -2418,7 +2513,7 @@ async fn run_step_with_dns(
   match step {
     Step::Cloud { operation } => {
       crate::cloud::execute(
-        state, &snap, operation, progress, cancel,
+        state, &snap, run_id, operation, progress, cancel,
       )
       .await?;
     }

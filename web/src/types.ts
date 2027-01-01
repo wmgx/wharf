@@ -416,7 +416,12 @@ export type DoctorReport = Gen.DoctorReport;
 
 export type AccountView = Gen.AccountView;
 
+export type FirewallRule = {
+  proto: string; ports: string; source: string; policy: string; description: string; priority: number;
+};
+
 export type CloudPlanAction =
+  | { action: "firewall"; server: string; group?: string; rule?: string; value?: FirewallRule }
   | {
       action: "rotate_ip";
       account: string;
@@ -471,7 +476,7 @@ export type Change =
   | { op: "remove_dns_record"; [k: string]: unknown };
 
 export type Impact =
-  "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public" | "privilege";
+  "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public" | "privilege" | "lockout";
 
 export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service"> {
   id: number;

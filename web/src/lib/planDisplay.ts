@@ -13,6 +13,7 @@ export const PLAN_ACTION_META: Record<
 export const PLAN_LAYER_LABELS: Record<string, string> = {
   config: "配置",
   cloud: "云服务器",
+  cloud_firewall: "云防火墙",
   volume: "数据卷",
   container: "容器",
   gateway: "入口",

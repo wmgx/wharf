@@ -70,7 +70,7 @@ pub(super) async fn read(
   parse(&vm, &ingress).ok_or_else(invalid)
 }
 
-fn parse(
+pub(crate) fn parse(
   vm: &Value,
   groups: &[(&str, String, Vec<Value>)],
 ) -> Option<Firewall> {

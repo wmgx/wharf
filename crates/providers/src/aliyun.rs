@@ -120,6 +120,12 @@ async fn post(
         _ => malformed(),
       },
     )?;
+    if status.is_server_error() {
+      return Err(Error::new(
+        code::PROVIDER_UNAVAILABLE,
+        "阿里云响应异常，请先核对执行结果",
+      ));
+    }
     if status.as_u16() == 429 {
       return Err(Error::new(
         code::RATE_LIMITED,
@@ -282,12 +288,32 @@ pub async fn open(
   region: &str,
   subject: &str,
 ) -> Result<Session> {
+  open_with(account, region, subject, false).await
+}
+
+pub async fn direct(
+  account: &str,
+  region: &str,
+  subject: &str,
+) -> Result<Session> {
+  open_with(account, region, subject, true).await
+}
+
+async fn open_with(
+  account: &str,
+  region: &str,
+  subject: &str,
+  direct: bool,
+) -> Result<Session> {
   if !AliyunIdentity::valid_account(account, region) {
     return Err(Error::invalid("阿里云账号或地域无效"));
   }
-  let http = Http::new(TIMEOUT).map_err(|_| {
-    Error::new(code::INTERNAL, "无法初始化阿里云连接")
-  })?;
+  let http = (if direct {
+    Http::direct(TIMEOUT)
+  } else {
+    Http::new(TIMEOUT)
+  })
+  .map_err(|_| Error::new(code::INTERNAL, "无法初始化阿里云连接"))?;
   let mut response =
     exchange(&http, account, region, subject).await?;
   let credentials = response

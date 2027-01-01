@@ -117,6 +117,7 @@ pub enum Layer {
   /// 控制面数据库里的配置。
   Config,
   Cloud,
+  CloudFirewall,
   Volume,
   Container,
   Gateway,
@@ -173,6 +174,7 @@ pub enum Impact {
   /// 对公网开放，且没开 auth。
   Public,
   Privilege,
+  Lockout,
 }
 
 impl Impact {
@@ -185,6 +187,7 @@ impl Impact {
       Self::Overwrite => "覆盖",
       Self::Public => "公开",
       Self::Privilege => "提权",
+      Self::Lockout => "可能失联",
     }
   }
 }
@@ -412,7 +415,8 @@ impl PlanItem {
         Impact::DataLoss
         | Impact::Overwrite
         | Impact::Public
-        | Impact::Privilege => true,
+        | Impact::Privilege
+        | Impact::Lockout => true,
         Impact::Remove => self.address.starts_with("service/"),
         _ => false,
       })

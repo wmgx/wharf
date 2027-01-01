@@ -38,6 +38,7 @@ const IMPACT: Record<string, { text: string; cls: string }> = {
   data_loss: { text: "丢数据", cls: "bg-destructive/10 text-destructive" },
   overwrite: { text: "覆盖", cls: "bg-destructive/10 text-destructive" },
   public: { text: "公开", cls: "bg-primary/10 text-primary" },
+  lockout: { text: "可能失联", cls: "bg-destructive/10 text-destructive" },
   privilege: { text: "提权", cls: "bg-destructive/10 text-destructive" },
 };
 
