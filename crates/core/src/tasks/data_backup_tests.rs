@@ -82,6 +82,7 @@ async fn seed_servers_service_and_task(
           spec: json!({
             "server": "s1",
             "source": { "image": "alpine:3.22" },
+            "volumes": [{ "name": "data", "target": "/data" }],
             "backup": { "to": backup_to }
           }),
           meta: json!({}),
@@ -503,6 +504,7 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
             spec: json!({
               "server": "s1",
               "source": { "image": "alpine:3.22" },
+              "volumes": [{ "name": "data", "target": "/data" }],
               "backup": { "to": "s2" }
             }),
             meta: json!({}),
@@ -539,6 +541,7 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
   let svc_hits_s1 = svc_hits.clone();
   state.hub.mock_agent("s1", false, move |op| match op {
     AgentOp::Probe { .. } => Ok(json!([true])),
+    AgentOp::ProjectStatus { .. } => Ok(json!([])),
     AgentOp::ServiceStopForData { .. } => {
       Ok(json!({ "containers": [] }))
     }
