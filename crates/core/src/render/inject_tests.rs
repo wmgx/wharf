@@ -34,6 +34,7 @@ fn default_off_renders_byte_for_byte_identical_and_keeps_default_image()
   // 未配置 inject 的旧路由反序列化/序列化零变化。
   let spec: RouteSpec = serde_json::from_value(json!({
     "hostname": "app.example.test",
+    "gateway": "edge",
     "upstream": "127.0.0.1:8080"
   }))
   .unwrap();
@@ -103,6 +104,7 @@ fn default_off_renders_byte_for_byte_identical_and_keeps_default_image()
       id: "r2".into(),
       spec: serde_json::from_value(json!({
         "hostname": "go.example.test",
+        "gateway": "edge",
         "redirect": "https://target.example.test"
       }))
       .unwrap(),
