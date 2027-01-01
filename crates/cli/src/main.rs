@@ -3543,7 +3543,13 @@ async fn main() {
         let _ = err.print();
         std::process::exit(0);
       }
-      if wants_json() && !ssh::proxy_invocation(&app, &argv) {
+      let cloud = argv.windows(2).any(|pair| {
+        pair[0] == "server"
+          && (pair[1] == "firewall" || pair[1] == "power")
+      });
+      if (cloud || wants_json())
+        && !ssh::proxy_invocation(&app, &argv)
+      {
         let text = err.to_string();
         let message = text
           .lines()
@@ -3556,6 +3562,8 @@ async fn main() {
           .find_map(|line| line.trim().strip_prefix("tip: "))
         {
           api = api.with_hint(hint);
+        } else if cloud {
+          api = api.with_hint("使用 --help 查看服务器操作参数");
         }
         print::error(&api, true);
       } else {
@@ -3585,12 +3593,13 @@ async fn main() {
   if cli.page_size.is_some() || cli.changed.is_some() {
     cli.json = true;
   }
-  if matches!(
+  let cloud = matches!(
     cli.command,
     Command::Server(
       ServerCmd::Firewall { .. } | ServerCmd::Power { .. }
     )
-  ) {
+  );
+  if cloud {
     cli.json = true;
   }
   print::set_json(cli.json);
@@ -3632,7 +3641,10 @@ async fn main() {
   let code = match commands::run(cli).await {
     Ok(()) => 0,
     Err(client::CliError::Exit(code)) => code,
-    Err(client::CliError::Api(e)) => {
+    Err(client::CliError::Api(mut e)) => {
+      if cloud && e.hint.is_none() {
+        e = e.with_hint("请先核对云端状态和执行记录，再重新预览");
+      }
       print::error(&e, as_json);
       e.code.exit_code()
     }
