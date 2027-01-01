@@ -1,4 +1,6 @@
 //! 阿里云接入。每次换临时凭证时都以角色实际挂载的策略为准。
+mod ingress;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use aws_lc_rs::{hmac, rand};

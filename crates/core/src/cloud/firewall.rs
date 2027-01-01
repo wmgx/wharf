@@ -53,24 +53,47 @@ pub(crate) async fn list(
   Path(server): Path<String>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
-  let result = tokio::time::timeout(Duration::from_secs(90),async {
-    let snap=snapshot::load(&s.db).await?;
-    let (client,id,account,_)=machine(&s,&snap,&server,false).await?;
-    let vm=client.instance(&id).await.map_err(provider)?;
-    let mut items=Vec::new();
-    for key in groups(&vm)? {
-      let (name,permissions)=client.ingress(&id.region,key).await.map_err(provider)?;
-      let rows:Vec<_>=permissions.iter().map(|r|{
-        let mut item=rules::view(r);
-        item["choice"]=json!(choice(key,Some(r)));
-        item
-      }).collect();
-      items.push(json!({"choice":choice(key,None),"name":title(&name,key),"rules":rows}));
-    }
-    let watches=watch::active(&s,&id).await?;
-    Ok::<_,ApiError>(json!({"server":server,"account":account,"groups":items,"level":if client.manage {"manage"}else{"read"},"observations":watches}))
-  }).await.map_err(|_| ApiError::new(ErrorCode::Timeout,"读取防火墙超时").with_hint("请稍后刷新"))??;
+  let result = tokio::time::timeout(
+    Duration::from_secs(90),
+    inventory(&s, &server),
+  )
+  .await
+  .map_err(|_| {
+    ApiError::new(ErrorCode::Timeout, "读取防火墙超时")
+      .with_hint("请稍后刷新")
+  })??;
   Ok(Json(result))
+}
+
+async fn inventory(
+  s: &AppState,
+  server: &str,
+) -> Result<Value, ApiError> {
+  let snap = snapshot::load(&s.db).await?;
+  let (client, id, account, _) =
+    machine(s, &snap, server, false).await?;
+  let vm = client.instance(&id).await.map_err(provider)?;
+  let mut items = Vec::new();
+  for key in groups(&vm)? {
+    let (name, permissions) =
+      client.ingress(&id.region, key).await.map_err(provider)?;
+    let rows: Vec<_> = permissions
+      .iter()
+      .map(|r| {
+        let mut item = rules::view(r);
+        item["choice"] = json!(choice(key, Some(r)));
+        item
+      })
+      .collect();
+    items.push(json!({
+      "choice":choice(key,None), "name":title(&name,key), "rules":rows
+    }));
+  }
+  let watches = watch::active(s, &id).await?;
+  Ok(json!({
+    "server":server, "account":account, "groups":items,
+    "level":if client.manage {"manage"}else{"read"}, "observations":watches
+  }))
 }
 
 fn select_group(
