@@ -35,6 +35,12 @@ enum HandleRule<'a> {
   PathRoute(&'a SitePath),
 }
 
+/// Caddy `sortRoutes` 的单路径顺序：去掉末尾 `*` 后长的在前，同长时精确路径先于通配。
+pub(super) fn caddy_sort_key(path: &str) -> (Reverse<usize>, bool) {
+  let trimmed = path.strip_suffix('*').unwrap_or(path);
+  (Reverse(trimmed.len()), trimmed.len() != path.len())
+}
+
 struct HandleCandidate<'a> {
   match_path: &'a str,
   rule: HandleRule<'a>,
@@ -72,7 +78,7 @@ pub(super) fn eval_routing_phase(
   let req = ctx.req;
   let uses_handle = route_rules::uses_handle_paths(site);
 
-  // 12.1 顶层 handle 阶段：按 Caddy `sortRoutes`（单路径长度降序、同长保 Caddyfile 源码序）互斥求首个命中。
+  // 12.1 顶层 handle 阶段：按 Caddy `sortRoutes`（去掉末尾 * 的路径长度降序、同长保 Caddyfile 源码序）互斥求首个命中。
   let mut handles: Vec<HandleCandidate<'_>> = Vec::new();
   if let Some(gate) = &site.gate
     && gate.site_endpoints
@@ -117,7 +123,7 @@ pub(super) fn eval_routing_phase(
       });
     }
   }
-  handles.sort_by_key(|h| Reverse(h.match_path.len()));
+  handles.sort_by_key(|h| caddy_sort_key(h.match_path));
 
   for cand in handles {
     if let Some(caddy_path) = req.caddy_path.as_deref() {
@@ -288,7 +294,7 @@ pub(super) fn eval_routing_phase(
     ));
   }
 
-  // 12.3 非 handle 模式下的裸 reverse_proxy 子路径（同按 Caddy `sortRoutes` 单路径长度降序）。
+  // 12.3 非 handle 模式下的裸 reverse_proxy 子路径（同按 Caddy `sortRoutes` 去掉末尾 * 的路径长度降序）。
   if !uses_handle
     && let Some(dest) = eval_plain_path_routes(ctx, steps)
   {
@@ -413,7 +419,7 @@ fn eval_plain_path_routes(
     return None;
   };
   let mut sorted: Vec<&SitePath> = site.paths.iter().collect();
-  sorted.sort_by_key(|p| Reverse(p.path.len()));
+  sorted.sort_by_key(|p| caddy_sort_key(&p.path));
   let matched = sorted
     .into_iter()
     .find(|p| route_rules::caddy_path_matches(&p.path, caddy_path));

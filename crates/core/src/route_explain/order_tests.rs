@@ -10,7 +10,10 @@ use wharf_api_types::{
   view::IpBanScopeKind,
 };
 
-use super::tests::{add_route, base_world, explain};
+use super::{
+  routing::caddy_sort_key,
+  tests::{add_route, base_world, explain},
+};
 use crate::{
   ip_acl::{IpAclSnapshot, IpBanRule},
   render::BasicAuth,
@@ -237,8 +240,8 @@ fn parse_rendered_caddy_order(
     let rank =
       order.iter().position(|&d| d == *dir).unwrap_or(order.len());
     let path_rank = match single_path {
-      Some(p) => (0u8, Reverse(p.len())),
-      None => (1u8, Reverse(0usize)),
+      Some(p) => (0u8, caddy_sort_key(p)),
+      None => (1u8, (Reverse(0usize), false)),
     };
     (rank, path_rank, *line)
   });
@@ -515,12 +518,12 @@ fn cross_length_handles_match_caddy_sort_routes() {
     Some("/v2/v2/users")
   );
 
-  // handle /*（长 2）排在 handle /（长 1）前，访问根路径应转发到 api 而非 default_path 302。
+  // 前缀相同时精确路径 / 排在 /* 前，访问根路径应 302 跳转。
   let rendered_catchall =
     parse_rendered_caddy_order(&rendered.config, catchall_host);
   assert_eq!(
     rendered_catchall,
-    ["path_routes", "default_path", "primary_upstream"]
+    ["default_path", "path_routes", "primary_upstream"]
   );
   let root = explain(
     &world,
@@ -532,7 +535,7 @@ fn cross_length_handles_match_caddy_sort_routes() {
   );
   assert_eq!(
     root.destination.kind,
-    RouteExplainOutcomeKind::Upstream
+    RouteExplainOutcomeKind::Redirect
   );
-  assert_eq!(root.destination.service.as_deref(), Some("api"));
+  assert_eq!(root.destination.target.as_deref(), Some("/ui/"));
 }
