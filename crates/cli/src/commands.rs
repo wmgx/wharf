@@ -45,11 +45,15 @@ use crate::{
   fleet, print,
 };
 
+pub(crate) mod diff;
 pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
+pub(crate) mod passkeys;
 pub(crate) mod route_advanced;
+pub(crate) mod route_explain;
 pub(crate) mod route_rules;
+pub(crate) mod up;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -156,6 +160,9 @@ pub async fn run(cli: Cli) -> CliResult<()> {
       let name = match name { Some(name) => name, None => dir_name(&dir)? };
       let port = port.first().or_else(|| add_port.first()).map(|p| parse_port(p)).transpose()?.and_then(|p| p.container);
       crate::deploy::detect_only(&dir, &name, &build, port, j)
+    }
+    Command::Up(args) if args.init && args.from.is_none() => {
+      up::run_init_offline(&args.dir, j)
     }
     Command::Token(cmd) => {
       crate::token::run(cmd, cli.url, cli.token, j).await
@@ -532,6 +539,7 @@ async fn dispatch_command(
     Command::PubSvc(cmd) => {
       crate::public_service::run(c, cmd, j).await
     }
+    Command::Up(args) => up::run(c, args, j).await,
     Command::Deploy {
       dir,
       name,
@@ -1480,6 +1488,7 @@ async fn dispatch_command(
       .await
     }
     Command::Undo(args) => crate::exec_guard::undo(c, args, j).await,
+    Command::Diff(args) => diff::run_diff(c, args, j).await,
     Command::Run(cmd) => run_cmd(c, cmd, j).await,
     Command::Import(args) => crate::bundle::import(c, args, j).await,
     Command::Export {
@@ -3615,7 +3624,7 @@ fn parse_port(s: &str) -> CliResult<PortSpec> {
   })
 }
 
-fn reconcile_source_switch(
+pub(crate) fn reconcile_source_switch(
   spec: &mut ServiceSpec,
   source: Source,
   refresh_compose_ports: bool,
@@ -5689,7 +5698,11 @@ async fn service(
       )
       .await
     }
+    ServiceCmd::File { cmd: Some(cmd), .. } => {
+      diff::run_service_file_diff(c, cmd, j).await
+    }
     ServiceCmd::File {
+      cmd: None,
       name,
       container,
       path,
@@ -5699,6 +5712,10 @@ async fn service(
       metadata,
       apply,
     } => {
+      let name = name.ok_or_else(|| {
+        ApiError::invalid("请指定服务名")
+          .suggest("wharf service file --help")
+      })?;
       let mut spec = c
         .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
         .await?
@@ -5980,7 +5997,7 @@ async fn service(
 }
 
 /// 目录名转成服务名：小写，非字母数字换成 `-`。
-fn dir_name(dir: &std::path::Path) -> CliResult<String> {
+pub(crate) fn dir_name(dir: &std::path::Path) -> CliResult<String> {
   let abs = std::fs::canonicalize(dir).map_err(|e| {
     ApiError::invalid(format!("{}：{e}", dir.display()))
   })?;
@@ -6007,7 +6024,7 @@ fn dir_name(dir: &std::path::Path) -> CliResult<String> {
 }
 
 /// 只有一台已加入的服务器时自动选它。
-async fn pick_server(c: &Client) -> CliResult<String> {
+pub(crate) async fn pick_server(c: &Client) -> CliResult<String> {
   let servers: Vec<ServerView> = c.get("/api/servers").await?;
   let joined: Vec<&ServerView> =
     servers.iter().filter(|s| s.joined).collect();
@@ -6906,6 +6923,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     }
     RouteCmd::Logs(args) => {
       crate::access_logs::route(c, args, j).await
+    }
+    RouteCmd::Explain(args) => {
+      route_explain::run_explain(c, args, j).await
     }
     RouteCmd::DnsCheck { hostname } => {
       crate::external::dns(

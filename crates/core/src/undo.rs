@@ -2,7 +2,8 @@
 
 mod history;
 pub(crate) use history::{
-  check_in_tx, save_in_tx, sync_deployment_pins,
+  Content, check_in_tx, content, read_row, save_in_tx,
+  sync_deployment_pins,
 };
 
 use std::{
@@ -48,13 +49,13 @@ pub(crate) struct UndoRecord {
   #[serde(default)]
   pub inverse_changes: Vec<Change>,
   #[serde(default)]
-  after: BTreeMap<String, Option<history::Content>>,
+  pub(crate) after: BTreeMap<String, Option<history::Content>>,
   #[serde(default)]
-  scope_services: Option<BTreeSet<String>>,
+  pub(crate) scope_services: Option<BTreeSet<String>>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  sensitive_resources: Vec<String>,
+  pub(crate) sensitive_resources: Vec<String>,
   #[serde(skip)]
-  seq: i64,
+  pub(crate) seq: i64,
   #[serde(skip)]
   undo_of: Option<String>,
   #[serde(skip)]

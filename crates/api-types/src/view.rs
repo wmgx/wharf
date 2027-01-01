@@ -3324,6 +3324,9 @@ pub struct SsoUserView {
   /// 当前活跃的浏览器登录会话数。
   #[serde(default)]
   pub active_sessions: u32,
+  /// 已注册的通行密钥数量。
+  #[serde(default)]
+  pub passkey_count: u32,
   pub created_at: DateTime<Utc>,
   pub updated_at: DateTime<Utc>,
 }
@@ -3386,6 +3389,54 @@ pub struct SsoUserRevokeResult {
   pub username: String,
   pub sessions_revoked: usize,
   pub refresh_tokens_revoked: usize,
+}
+
+/// 已注册的通行密钥（Passkey）元数据；只含公开标识与时间，不含私钥或密钥材料。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyView {
+  pub id: String,
+  pub name: String,
+  pub rp_id: String,
+  pub created_at: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_used_at: Option<i64>,
+}
+
+/// `POST /api/passkeys/register/begin` 请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyRegisterBeginRequest {
+  pub name: String,
+  pub password: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub code: String,
+}
+
+/// WebAuthn 注册或登录开始接口返回的一次性挑战与浏览器选项。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyChallengeResponse {
+  pub challenge_id: String,
+  pub options: serde_json::Value,
+}
+
+/// `PUT /api/passkeys/{id}` 重命名通行密钥的请求体。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyRenameRequest {
+  pub name: String,
+}
+
+/// `POST /api/passkeys/{id}/delete` 删除通行密钥的请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyDeleteRequest {
+  pub password: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub code: String,
+}
+
+/// 删除通行密钥的返回值。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyDeleteResult {
+  pub id: String,
+  pub name: String,
 }
 
 /// 门禁访问凭证；列表不包含明文或哈希。
