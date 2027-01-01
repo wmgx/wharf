@@ -6,6 +6,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
+use rusqlite::Connection;
 use wharf_api_types::{ApiError, ErrorCode};
 
 use super::{
@@ -71,6 +72,22 @@ pub(super) fn cleanup_historical_prev_after_promote(
   data_dir: &Path,
   expected_fp: &str,
 ) -> Result<bool, ApiError> {
+  cleanup_historical_prev_with_key(
+    &inner.conn,
+    &inner.credentials,
+    data_dir,
+    expected_fp,
+  )
+}
+
+/// 供 Step 4 与启动恢复分支 A 共用的 §5.4 #5 守卫：校验无 `.next`、重读磁盘 `secrets.key` 并
+/// 直接用磁盘密钥验证全量 7 类位点可解、确认 `.prev` 非同 inode，再覆写清零删除。
+pub(super) fn cleanup_historical_prev_with_key(
+  conn: &Connection,
+  active_key: &CredentialsKey,
+  data_dir: &Path,
+  expected_fp: &str,
+) -> Result<bool, ApiError> {
   let key_path = data_dir.join(CREDENTIALS_KEY_FILE);
   let next_path = data_dir.join(CREDENTIALS_KEY_NEXT_FILE);
   let prev_path = data_dir.join(CREDENTIALS_KEY_PREV_FILE);
@@ -83,17 +100,19 @@ pub(super) fn cleanup_historical_prev_after_promote(
       "检测到 secrets.key.next 仍存在",
     ));
   }
-  let disk_ok = matches!(
-    read_regular_key_file(&key_path),
-    Ok(KeyFileRead::Valid(ref k)) if k.fingerprint() == expected_fp
-  );
-  if !disk_ok
-    || verify_all_slots_decryptable(
-      &inner.conn,
-      &inner.credentials,
-      false,
-    )
-    .is_err()
+  let disk_key = match read_regular_key_file(&key_path) {
+    Ok(KeyFileRead::Valid(bytes)) => bytes,
+    _ => {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "新 secrets.key 缺失或非普通 32 字节文件",
+      ));
+    }
+  };
+  let disk_cred = CredentialsKey::new(&disk_key.0);
+  if disk_cred.fingerprint() != expected_fp
+    || active_key.fingerprint() != expected_fp
+    || verify_all_slots_decryptable(conn, &disk_cred, false).is_err()
   {
     return Err(ApiError::new(
       ErrorCode::Conflict,
@@ -237,6 +256,7 @@ pub(super) fn cleanup_next_before_commit_or_freeze(
 
 /// 探测库内实际密钥归属以对齐内存密钥（或置位 credentials_broken），
 /// 并立即对 SQLite 连接开启 `PRAGMA query_only = ON`。
+/// 空库判定口径与启动恢复 `recover_interrupted_rekey` 完全一致。
 pub(super) fn enter_uncertain_freeze(
   inner: &mut DbInner,
   new_credentials: CredentialsKey,
@@ -244,6 +264,7 @@ pub(super) fn enter_uncertain_freeze(
 ) {
   let db_fp = setting(&inner.conn, KEY_FINGERPRINT_SETTING);
   let has_cipher = has_any_encrypted_row(&inner.conn);
+  let old_fp = inner.credentials.fingerprint();
   match (db_fp, has_cipher) {
     (Ok(db_fp), Ok(has_cipher)) => {
       let has_cipher = has_cipher.is_some();
@@ -255,7 +276,7 @@ pub(super) fn enter_uncertain_freeze(
         )
         .is_ok()
       } else {
-        db_fp.as_deref() != Some(new_fp)
+        db_fp.is_none() || db_fp.as_deref() == Some(old_fp)
       };
       let new_ok = if has_cipher {
         verify_all_slots_decryptable(

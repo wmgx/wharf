@@ -3,8 +3,8 @@
 use std::{sync::Mutex, time::Duration};
 
 use axum::{
-  body::to_bytes,
-  http::{Method, StatusCode},
+  body::{Body, to_bytes},
+  http::{Method, Request, StatusCode, header},
 };
 use serde_json::json;
 use tower::ServiceExt as _;
@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
   api::router,
-  db::{Db, now_ms, previous_secrets, set_setting, sql_err},
+  auth::{encode_perms, hash_token},
+  db::{
+    Db, ZeroizingKey, now_ms, previous_secrets, set_setting, sql_err,
+  },
 };
 
 /// ① handler future 在轮换期间被丢弃（客户端断开），独立 tokio 任务仍跑完，
@@ -290,4 +293,73 @@ async fn panic_after_commit_freezes_writes_and_restarts_with_new_key()
     })
     .await
     .unwrap();
+}
+
+/// 限次令牌（max_uses = 1）调用 POST /api/core/rekey 时必须正常扣减次数并失效，且无自死锁。
+#[tokio::test]
+async fn max_uses_token_consumes_use_on_rekey() {
+  let tc = setup_core(true).await;
+  let app = router(tc.state.clone());
+  let peer = local_peer(47);
+
+  let once_token = format!(
+    "once-{}",
+    hex::encode(&ZeroizingKey::random().unwrap().0[..12])
+  );
+  let tok_hash = hash_token(&once_token);
+  let scope = encode_perms(&[Perm::Read, Perm::Admin, Perm::Confirm]);
+  tc.state
+    .db
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO api_tokens (name, hash, scope, created_at, max_uses, used_count)
+         VALUES ('once-rekey', ?1, ?2, 1, 1, 0)",
+        rusqlite::params![tok_hash, scope],
+      )
+      .map_err(sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let req = authed_request(
+    Method::POST,
+    "/api/core/rekey",
+    &once_token,
+    peer,
+    json!({
+      "confirm": "core/rekey",
+      "password": tc.admin_password,
+      "skip_snapshot": true,
+      "keep_prev_hours": 168
+    }),
+  );
+  let resp = app.clone().oneshot(req).await.unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+
+  // 次数已扣尽并清理，再次使用同一令牌必须被拒绝（401）。
+  let remaining: i64 = tc
+    .state
+    .db
+    .call(|c| {
+      c.query_row(
+        "SELECT COUNT(*) FROM api_tokens WHERE name = 'once-rekey'",
+        [],
+        |r| r.get(0),
+      )
+      .map_err(sql_err)
+    })
+    .await
+    .unwrap();
+  assert_eq!(remaining, 0);
+
+  let mut reuse = Request::builder()
+    .method(Method::GET)
+    .uri("/api/core/rekey")
+    .header(header::AUTHORIZATION, format!("Bearer {once_token}"))
+    .body(Body::empty())
+    .unwrap();
+  reuse.extensions_mut().insert(ConnectInfo(peer));
+  let reuse_resp = app.clone().oneshot(reuse).await.unwrap();
+  assert_eq!(reuse_resp.status(), StatusCode::UNAUTHORIZED);
 }

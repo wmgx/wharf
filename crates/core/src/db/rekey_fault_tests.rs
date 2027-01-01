@@ -443,3 +443,80 @@ async fn fault_f6_deletion_guards_and_synchronous_elevation() {
   );
   assert!(ALL_ENCRYPTED_SLOTS.contains(&EncryptedSlot::SsoUserTotp));
 }
+
+#[tokio::test]
+async fn fault_f4_keep_prev_zero_cleans_historical_prev_on_restart() {
+  let fx = seed_all_seven_slots().await;
+  let prev_path = fx.dir.path().join(CREDENTIALS_KEY_PREV_FILE);
+  let next_path = fx.dir.path().join(CREDENTIALS_KEY_NEXT_FILE);
+
+  // 第 1 次轮换保留 .prev。
+  let _ = fx
+    .db
+    .rekey_with_snapshot(params_for(fx.dir.path(), 168, true, None))
+    .await
+    .unwrap();
+  assert!(prev_path.exists());
+
+  // 第 2 次轮换指定 keep_prev_hours = 0 并在提交后、改名前崩溃。
+  let _ = fx
+    .db
+    .rekey_with_snapshot(params_for(
+      fx.dir.path(),
+      0,
+      true,
+      Some(RekeyFault::CrashAfterCommitBeforeRename),
+    ))
+    .await
+    .unwrap_err();
+  assert!(next_path.exists());
+  assert!(prev_path.exists());
+  let next_bytes = fs::read(&next_path).unwrap();
+  drop(fx.db);
+
+  // 重启命中分支 A：晋升 .next 为 secrets.key，同时按 §5.4 #5 守卫清掉历史 .prev。
+  let reopened = Db::open(&fx.db_path).unwrap();
+  assert!(!next_path.exists());
+  assert!(!prev_path.exists());
+  assert_eq!(
+    fs::read(fx.dir.path().join(CREDENTIALS_KEY_FILE)).unwrap(),
+    next_bytes
+  );
+  assert_all_plaintexts_readable(&reopened).await;
+}
+
+#[tokio::test]
+async fn empty_db_mismatched_fp_rekey_crash_still_boots() {
+  let dir = tempfile::tempdir().unwrap();
+  let db_path = dir.path().join("wharf.db");
+  let db = Db::open(&db_path).unwrap();
+  let old_fp = db.key_fingerprint().await.unwrap();
+  let stale_fp = if old_fp == "00000000" {
+    "ffffffff"
+  } else {
+    "00000000"
+  };
+  db.call(move |c| {
+    set_setting(c, KEY_FINGERPRINT_SETTING, Some(stale_fp))
+  })
+  .await
+  .unwrap();
+
+  // 轮换前应修正空库陈旧指纹；随后在写 .next 后崩溃，重启须命中分支 B 正常启动。
+  let _ = db
+    .rekey_with_snapshot(params_for(
+      dir.path(),
+      168,
+      true,
+      Some(RekeyFault::CrashAfterNextStaged),
+    ))
+    .await
+    .unwrap_err();
+  let next_path = dir.path().join(CREDENTIALS_KEY_NEXT_FILE);
+  assert!(next_path.exists());
+  drop(db);
+
+  let reopened = Db::open(&db_path).unwrap();
+  assert!(!next_path.exists());
+  assert_eq!(reopened.key_fingerprint().await.unwrap(), old_fp);
+}

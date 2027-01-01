@@ -35,6 +35,7 @@ const MAX_KEEP_PREV_HOURS: u16 = 720;
 const CONFIRM_REKEY: &str = "core/rekey";
 const CONFIRM_PURGE_PREV: &str = "core/rekey/purge-prev";
 const REKEY_PAUSE_REASON: &str = "控制面正在轮换主密钥";
+const PURGE_PREV_PAUSE_REASON: &str = "控制面正在清理旧主密钥";
 const REKEY_FREEZE_REASON: &str =
   "主密钥轮换落盘异常，写入已冻结，请检查磁盘并重启控制面";
 
@@ -491,10 +492,29 @@ pub async fn purge_prev(
         "控制面正在搬迁，禁止清理旧主密钥",
       ));
     }
+    // 与 rekey_inner 严格保持相同加锁顺序：operation -> Global -> key.operation -> pause_writes。
+    let Some(move_op) = s.core_move.try_lock_operation() else {
+      return Err(ApiError::new(
+        ErrorCode::Busy,
+        "控制面正在执行搬迁操作，禁止清理旧主密钥",
+      ));
+    };
     let global_lock =
       s.locks.acquire(LockSpec::Global, "清理旧控制面主密钥")?;
+    let Ok(key_op) = s.key.operation.try_lock() else {
+      return Err(ApiError::new(
+        ErrorCode::Busy,
+        "控制面正在执行密钥或备份操作，请稍后重试",
+      ));
+    };
     let write_pause =
-      s.core_move.pause_writes(REKEY_PAUSE_REASON).await?;
+      s.core_move.pause_writes(PURGE_PREV_PAUSE_REASON).await?;
+    if s.core_move.frozen() || s.core_move.is_takeover() {
+      return Err(ApiError::new(
+        ErrorCode::Busy,
+        "控制面正在搬迁，禁止清理旧主密钥",
+      ));
+    }
 
     let removed_prev_key =
       s.db.purge_prev_key_file(s.data_dir.clone()).await?;
@@ -516,7 +536,9 @@ pub async fn purge_prev(
     };
 
     drop(write_pause);
+    drop(key_op);
     drop(global_lock);
+    drop(move_op);
 
     audit.skip_record();
     let detail = format!(

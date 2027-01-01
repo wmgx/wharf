@@ -106,6 +106,8 @@ fn validate_restore(
   dir: &Path,
   id: &str,
 ) -> Result<(), ApiError> {
+  // 2a：无条件拦截残留 secrets.key.next（含 --no-pre-snapshot 与无指纹旧快照）。
+  crate::core_rekey::reject_if_pending_rekey(data_dir)?;
   let info = entry(dir, id, false)?;
   let source = dir.join(format!("{id}.db"));
   for suffix in ["-wal", "-shm", "-journal"] {
@@ -148,7 +150,7 @@ fn validate_restore(
       return Err(
         conflict("快照主密钥不匹配（该快照由轮换前的旧主密钥加密）")
           .with_hint(
-            "检测到数据目录中存在匹配的 secrets.key.prev。如需回退到此快照，请先在控制面停机状态下手工备份当前 secrets.key，将 secrets.key.prev 复制为 secrets.key（权限 0600），再重新执行 snapshot restore",
+            "检测到数据目录中存在匹配的 secrets.key.prev。如需回退到此快照，请先在控制面停机状态下手工备份当前 secrets.key，将 secrets.key.prev 复制为 secrets.key（权限 0600），再重新执行 snapshot restore 并附加 --no-pre-snapshot（原库文件会改名留底）",
           ),
       );
     }
@@ -283,6 +285,39 @@ pub(super) fn restore(
           "当前库损坏时可加 --no-pre-snapshot，原库文件会改名留底",
         )
       })?;
+      // 2b：生成 PreRestore 快照前先确认当前库与当前 secrets.key 匹配，
+      // 避免回退旧快照时生成密文与 key_fingerprint 错配的不可恢复快照。
+      let mismatch_err = || {
+        conflict(
+          "当前库与现有 secrets.key 不匹配，无法生成恢复前留底快照",
+        )
+        .with_hint(
+          "请加 --no-pre-snapshot 重新执行，原库文件会改名留底",
+        )
+      };
+      db::verify_snapshot_decryptable(
+        &c,
+        &data_dir.join(db::CREDENTIALS_KEY_FILE),
+      )
+      .map_err(|_| mismatch_err())?;
+      let has_settings: bool = c
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'settings')",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(|_| mismatch_err())?;
+      if has_settings
+        && let Some(db_fp) =
+          db::setting(&c, db::KEY_FINGERPRINT_SETTING)
+            .map_err(|_| mismatch_err())?
+      {
+        let current_fp =
+          fingerprint(data_dir).map_err(|_| mismatch_err())?;
+        if db_fp != current_fp {
+          return Err(mismatch_err());
+        }
+      }
       let started = Instant::now();
       let pre = write_snapshot(
         &c,

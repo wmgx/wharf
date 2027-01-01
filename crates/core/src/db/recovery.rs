@@ -16,9 +16,10 @@ use super::{
     CREDENTIALS_KEY_NEXT_FILE, CREDENTIALS_KEY_PREV_FILE,
     CREDENTIALS_KEY_PREV_TMP, KEY_FINGERPRINT_SETTING, KeyFileRead,
     PREV_EXPIRES_AT_SETTING, ZeroizingKey, clean_stale_tmp_key_files,
-    has_stale_tmp_file, read_regular_key_file, sync_dir,
-    wal_checkpoint_truncate, write_atomic_key_file,
+    has_stale_tmp_file, read_key_file_follow, read_regular_key_file,
+    sync_dir, wal_checkpoint_truncate, write_atomic_key_file,
   },
+  rekey_purge::cleanup_historical_prev_with_key,
   setting,
   slots::{
     ENCRYPTED, EncryptedSlot, has_any_encrypted_row,
@@ -56,7 +57,7 @@ fn load_regular(
   path: &Path,
   fenced: bool,
 ) -> anyhow::Result<CredentialsKey> {
-  match read_regular_key_file(path)
+  match read_key_file_follow(path)
     .with_context(|| format!("读取主密钥 {}", path.display()))?
   {
     KeyFileRead::Valid(bytes) => {
@@ -263,6 +264,24 @@ fn recover_interrupted_rekey(
     })?;
     wal_checkpoint_truncate(conn)
       .map_err(|e| anyhow::anyhow!(e.message))?;
+    // §5.4 #5：keep_prev_hours == 0（!need_prev）提交后崩溃重启，分支 A 同步按守卫清理历史 .prev；
+    // 清理失败仅打告警，不阻断启动。
+    if !need_prev {
+      let prev_path = data_dir.join(CREDENTIALS_KEY_PREV_FILE);
+      if fs::symlink_metadata(&prev_path).is_ok()
+        && let Err(err) = cleanup_historical_prev_with_key(
+          conn,
+          &next_key,
+          data_dir,
+          next_key.fingerprint(),
+        )
+      {
+        tracing::warn!(
+          "启动恢复分支 A 已完成主密钥替换，但清理历史 secrets.key.prev 未通过守卫（已保留）：{}",
+          err.message
+        );
+      }
+    }
     let _ = clean_stale_tmp_key_files(data_dir, &[key_path]);
     tracing::warn!(
       "检测到中断的主密钥轮换已完成数据库提交，已自动完成 secrets.key 替换（{} → {}）",

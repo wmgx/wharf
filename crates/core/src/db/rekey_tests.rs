@@ -468,3 +468,48 @@ async fn legacy_bad_prev_and_sso_totp_warns_on_boot_but_blocks_rekey()
   );
   assert!(!fx.dir.path().join(CREDENTIALS_KEY_NEXT_FILE).exists());
 }
+
+#[tokio::test]
+async fn symlink_key_boots_and_verifies_but_rekey_rejects() {
+  let dir = tempfile::tempdir().unwrap();
+  let real_key = dir.path().join("external-secrets.key");
+  let link_key = dir.path().join(CREDENTIALS_KEY_FILE);
+  let db_path = dir.path().join("wharf.db");
+
+  let key_bytes = ZeroizingKey::random().unwrap();
+  fs::write(&real_key, key_bytes.0).unwrap();
+  std::os::unix::fs::symlink(&real_key, &link_key).unwrap();
+
+  let db = Db::open(&db_path).unwrap();
+  db.call_credentials(|c, key| {
+    key.put_secret(c, "SYMLINK_SECRET", "from-symlink", 1, false)
+  })
+  .await
+  .unwrap();
+  drop(db);
+
+  // 常规启动与只读快照校验均允许跟随符号链接。
+  let reopened = Db::open(&db_path).unwrap();
+  let link_check = link_key.clone();
+  reopened
+    .call_credentials(move |c, key| {
+      assert_eq!(
+        key.secret(c, "SYMLINK_SECRET")?.as_deref(),
+        Some("from-symlink")
+      );
+      verify_snapshot_decryptable(c, &link_check)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  // 在线轮换在写任何文件前严格拒绝符号链接并附带提示。
+  let err = reopened
+    .rekey_with_snapshot(params_for(dir.path(), 168, true, None))
+    .await
+    .unwrap_err();
+  assert!(!err.freeze_until_restart);
+  assert_eq!(err.error.code, ErrorCode::Conflict);
+  assert!(err.error.hint.is_some());
+  assert!(!dir.path().join(CREDENTIALS_KEY_NEXT_FILE).exists());
+}

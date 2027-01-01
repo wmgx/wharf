@@ -30,14 +30,13 @@ mod slots;
 pub use credentials::CredentialsKey;
 pub use key_files::{
   CREDENTIALS_KEY_FILE, CREDENTIALS_KEY_NEXT_FILE,
-  CREDENTIALS_KEY_PREV_FILE, PREV_EXPIRES_AT_SETTING,
-  PREV_FINGERPRINT_SETTING, REKEY_AT_SETTING,
-};
-#[cfg(test)]
-pub(crate) use key_files::{
-  KEY_FINGERPRINT_SETTING, ZeroizingKey, key_fingerprint,
+  CREDENTIALS_KEY_PREV_FILE, KEY_FINGERPRINT_SETTING,
+  PREV_EXPIRES_AT_SETTING, PREV_FINGERPRINT_SETTING,
+  REKEY_AT_SETTING,
 };
 pub(crate) use key_files::{KeyFileRead, read_regular_key_file};
+#[cfg(test)]
+pub(crate) use key_files::{ZeroizingKey, key_fingerprint};
 pub(crate) use rekey::RekeyParams;
 #[cfg(test)]
 pub(crate) use rekey::{RekeyFault, RekeyPauseHook};

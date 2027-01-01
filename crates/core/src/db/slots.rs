@@ -7,7 +7,7 @@ use wharf_api_types::{ApiError, ErrorCode};
 
 use super::{
   credentials::CredentialsKey,
-  key_files::{KeyFileRead, read_regular_key_file},
+  key_files::{KeyFileRead, read_key_file_follow},
   sql_err,
 };
 
@@ -341,24 +341,55 @@ pub(super) fn has_any_encrypted_row(
   Ok(None)
 }
 
-/// 离线恢复与快照校验：统一使用 `ALL_ENCRYPTED_SLOTS` 校验全部 7 类位点。
+/// 离线恢复与快照校验：仅在遇到密文行时按需跟随软链读取 32B 主密钥并遍历全部 7 类位点。
+/// 无密文且无密钥文件时放行；历史漏检两列（`secrets.prev_value`、`sso_users.totp_secret`）
+/// 坏密文仅打警告放行，保持与启动不变量 4 一致；其余 5 类核心列解密失败时拒绝并指明表、列、行名（不含值）。
 pub fn verify_snapshot_decryptable(
   c: &Connection,
   path: &Path,
 ) -> Result<(), ApiError> {
-  let invalid = || {
+  let invalid = |detail: &str| {
     ApiError::new(
       ErrorCode::Conflict,
-      "快照中的加密凭据无法用当前主密钥解密",
+      format!("快照中的加密凭据无法用当前主密钥解密（{detail}）"),
     )
     .with_hint("核对数据目录中的 secrets.key")
   };
-  let key = match read_regular_key_file(path) {
-    Ok(KeyFileRead::Valid(bytes)) => CredentialsKey::new(&bytes.0),
-    _ => return Err(invalid()),
-  };
-  verify_all_slots_decryptable(c, &key, true)
-    .map_err(|_| invalid())?;
+  let mut key: Option<CredentialsKey> = None;
+  for &slot in ALL_ENCRYPTED_SLOTS {
+    let rows =
+      slot.read_rows(c, true).map_err(|e| invalid(&e.message))?;
+    for (row_id, value) in rows {
+      if !value.starts_with(ENCRYPTED) {
+        continue;
+      }
+      if key.is_none() {
+        let loaded = match read_key_file_follow(path) {
+          Ok(KeyFileRead::Valid(bytes)) => {
+            CredentialsKey::new(&bytes.0)
+          }
+          _ => {
+            return Err(invalid(
+              "secrets.key 缺失、不可读或长度不是 32 字节",
+            ));
+          }
+        };
+        key = Some(loaded);
+      }
+      if key.as_ref().is_some_and(|k| {
+        k.decrypt_slot(slot, &row_id, &value).is_err()
+      }) {
+        let loc = slot.describe_row(&row_id);
+        if slot.is_legacy_warn_only_on_boot() {
+          tracing::warn!(
+            "快照校验跳过历史坏密文（已放行恢复，轮换主密钥前需先修复或清理）：{loc}"
+          );
+          continue;
+        }
+        return Err(invalid(&loc));
+      }
+    }
+  }
   Ok(())
 }
 

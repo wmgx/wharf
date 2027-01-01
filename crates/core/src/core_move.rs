@@ -461,6 +461,17 @@ pub(crate) fn busy() -> ApiError {
     .suggest("wharf ops core unfreeze-move")
 }
 
+/// 轮换写冻结态或盘上残留 `secrets.key.next` 时拒绝会产生远端副作用的搬迁推进操作
+///（不用于 `unfreeze` / `rollback` 恢复路径）。
+pub(super) fn reject_if_rekey_blocked(
+  s: &AppState,
+) -> Result<(), ApiError> {
+  if s.core_move.writes_locked_until_restart() {
+    return Err(s.core_move.busy_error());
+  }
+  crate::core_rekey::reject_if_pending_rekey(&s.data_dir)
+}
+
 #[derive(Clone)]
 pub(crate) struct WriteAdmitted {
   _write: Arc<ActiveWrite>,
@@ -525,7 +536,7 @@ pub async fn freeze_guard(
     && !path.ends_with("/terminal")
     && !path.ends_with("/connect")
     && !crate::audit::should_record(&Method::GET, path);
-  if move_operation || rekey_operation {
+  if move_operation {
     req.extensions_mut().insert(SkipAuthActivity);
   }
   if move_operation || rekey_operation || (read && !audit_file) {
@@ -730,6 +741,7 @@ pub async fn freeze(
     );
   }
   let operation = s.core_move.operation.clone().lock_owned().await;
+  reject_if_rekey_blocked(&s)?;
   if s.core_move.frozen() || s.core_move.takeover {
     return Err(busy().into());
   }
@@ -1034,6 +1046,7 @@ pub async fn export_bundle(
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
+  reject_if_rekey_blocked(&s)?;
   let mut pending = source_fence(&s, &req.fence).await?;
   if let Some(bundle) =
     bundle(&s).filter(|b| b.move_id == pending.status.move_id)
@@ -1254,6 +1267,7 @@ pub async fn stage(
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
+  reject_if_rekey_blocked(&s)?;
   let mut pending = source_fence(&s, &req.fence).await?;
   if let Some(container) = staged_container(&s, &pending).await? {
     if pending.status.phase == "cutting_over" {

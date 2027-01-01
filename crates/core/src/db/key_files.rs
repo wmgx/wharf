@@ -85,10 +85,39 @@ pub(crate) fn read_regular_key_file(
   if !meta.is_file() {
     return Ok(KeyFileRead::NotRegular);
   }
-  let mut file = OpenOptions::new()
+  let file = OpenOptions::new()
     .read(true)
     .custom_flags(libc::O_NOFOLLOW)
     .open(path)?;
+  read_key_from_file(file)
+}
+
+/// 仅用于常规只读启动加载与快照只读校验：允许跟随符号链接，
+/// 仍严格要求目标为普通文件且长度恰好 32 字节；悬空符号链接返回 `NotRegular`。
+pub(crate) fn read_key_file_follow(
+  path: &Path,
+) -> io::Result<KeyFileRead> {
+  let meta = match fs::metadata(path) {
+    Ok(meta) => meta,
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      return match fs::symlink_metadata(path) {
+        Ok(_) => Ok(KeyFileRead::NotRegular),
+        Err(se) if se.kind() == io::ErrorKind::NotFound => {
+          Ok(KeyFileRead::Missing)
+        }
+        Err(se) => Err(se),
+      };
+    }
+    Err(e) => return Err(e),
+  };
+  if !meta.is_file() {
+    return Ok(KeyFileRead::NotRegular);
+  }
+  let file = File::open(path)?;
+  read_key_from_file(file)
+}
+
+fn read_key_from_file(mut file: File) -> io::Result<KeyFileRead> {
   if !file.metadata()?.is_file() {
     return Ok(KeyFileRead::NotRegular);
   }

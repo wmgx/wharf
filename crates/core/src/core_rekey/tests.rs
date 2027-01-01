@@ -31,11 +31,15 @@ pub(super) async fn setup_core(with_admin: bool) -> TestCore {
   let dir = tempfile::tempdir().unwrap();
   let db_path = dir.path().join("wharf.db");
   let db = Db::open(&db_path).unwrap();
-  // core_export 需要 core.key 存在。
+  // core_export / core_restore 要求 core.key 为 64 位十六进制字符串。
   let signing = ed25519_dalek::SigningKey::from_bytes(
     &ZeroizingKey::random().unwrap().0,
   );
-  fs::write(dir.path().join("core.key"), signing.to_bytes()).unwrap();
+  fs::write(
+    dir.path().join("core.key"),
+    hex::encode(signing.to_bytes()),
+  )
+  .unwrap();
 
   let admin_password = format!(
     "pw-{}",

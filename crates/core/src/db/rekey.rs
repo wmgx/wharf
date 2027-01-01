@@ -27,7 +27,8 @@ use super::{
   },
   set_setting, setting,
   slots::{
-    ALL_ENCRYPTED_SLOTS, EncryptedSlot, verify_all_slots_decryptable,
+    ALL_ENCRYPTED_SLOTS, EncryptedSlot, has_any_encrypted_row,
+    verify_all_slots_decryptable,
   },
   sql_err,
 };
@@ -206,10 +207,15 @@ fn rekey_locked(
       )));
     }
     Ok(KeyFileRead::NotRegular) => {
-      return Err(RekeyError::normal(ApiError::new(
-        ErrorCode::Conflict,
-        "secrets.key 不是普通文件，已拒绝轮换",
-      )));
+      return Err(RekeyError::normal(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "secrets.key 不是普通文件（例如符号链接），已拒绝在线轮换",
+        )
+        .with_hint(
+          "如需在线轮换，请先将 secrets.key 替换为数据目录内的普通 0600 文件；若由外部密钥管理挂载软链，请通过外部流程轮换",
+        ),
+      ));
     }
     Ok(KeyFileRead::WrongLength) => {
       return Err(RekeyError::normal(ApiError::new(
@@ -288,6 +294,24 @@ fn rekey_locked(
       )
       .with_hint("请先修复或清理该条无法解密的历史凭据后再重试"),
     ));
+  }
+
+  // 空库且库内 credentials.key_fingerprint 与当前 secrets.key 不符时，
+  // 在 Step 1/写 .next 之前修正为当前主密钥指纹，确保后续中断能确定性走分支 B 而非落入分支 C。
+  let has_cipher = has_any_encrypted_row(&inner.conn)
+    .map_err(RekeyError::normal)?
+    .is_some();
+  if !has_cipher
+    && let Some(stale_fp) =
+      setting(&inner.conn, KEY_FINGERPRINT_SETTING)
+        .map_err(RekeyError::normal)?
+    && stale_fp != old_fp
+  {
+    tracing::warn!(
+      "检测到空库 credentials.key_fingerprint（{stale_fp}）与当前 secrets.key（{old_fp}）不符，轮换前已修正为当前主密钥指纹"
+    );
+    set_setting(&inner.conn, KEY_FINGERPRINT_SETTING, Some(&old_fp))
+      .map_err(RekeyError::normal)?;
   }
 
   // [Step 1] 轮换前本机热快照（默认执行，可由 --skip-snapshot 跳过）。
