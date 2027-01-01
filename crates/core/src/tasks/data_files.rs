@@ -102,7 +102,7 @@ pub async fn list(
         (&server, conn),
         AgentOp::TaskFiles {
           task: name,
-          op: TaskFilesOp::List { path: q.path },
+          file_op: TaskFilesOp::List { path: q.path },
         },
         files_api::CHUNK_TIMEOUT,
         None,
@@ -131,7 +131,7 @@ pub async fn download(
     let _drop = Arc::clone(&drop_guard);
     let op = AgentOp::TaskFiles {
       task: name.clone(),
-      op: TaskFilesOp::Read {
+      file_op: TaskFilesOp::Read {
         path: path.clone(),
         offset,
         len: FILE_CHUNK,
@@ -208,7 +208,7 @@ pub async fn tail(
       (&server, conn),
       AgentOp::TaskFiles {
         task: name,
-        op: TaskFilesOp::Tail {
+        file_op: TaskFilesOp::Tail {
           path: q.path,
           lines: q.lines,
           max_bytes: q.max_bytes,
@@ -245,7 +245,7 @@ pub async fn grep(
       (&server, conn),
       AgentOp::TaskFiles {
         task: name,
-        op: TaskFilesOp::Grep {
+        file_op: TaskFilesOp::Grep {
           path: q.path,
           pattern: q.pattern,
           regex: q.regex,
@@ -316,7 +316,7 @@ async fn edit<T: serde::de::DeserializeOwned>(
         (&server, conn),
         AgentOp::TaskFiles {
           task: name.to_owned(),
-          op,
+          file_op: op,
         },
         Duration::from_secs(timeout),
         None,
@@ -468,7 +468,7 @@ mod tests {
       Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let store_ref = store.clone();
     state.hub.mock_agent("s1", false, move |op| {
-      let AgentOp::TaskFiles { task, op } = op else {
+      let AgentOp::TaskFiles { task, file_op: op } = op else {
         panic!("意外操作：{op:?}");
       };
       assert_eq!(task, "data-files-nightly");

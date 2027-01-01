@@ -751,7 +751,7 @@ impl Ops {
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
       }
-      AgentOp::TaskFiles { task, op } => {
+      AgentOp::TaskFiles { task, file_op: op } => {
         let _guard = match &op {
           wharf_api_types::agent::TaskFilesOp::Write { .. }
           | wharf_api_types::agent::TaskFilesOp::AbortWrite {

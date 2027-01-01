@@ -899,7 +899,7 @@ pub enum AgentOp {
   /// 脚本任务 `/data` 持久目录的文件操作。
   TaskFiles {
     task: String,
-    op: TaskFilesOp,
+    file_op: TaskFilesOp,
   },
   /// 入口服务器上仍在使用的代登录目录和运行容器。
   SsoCleanup {

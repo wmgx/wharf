@@ -280,7 +280,7 @@ impl AbortOnDrop {
       }),
       UploadTarget::TaskData { task, .. } => AgentOp::TaskFiles {
         task: task.clone(),
-        op: TaskFilesOp::AbortWrite {
+        file_op: TaskFilesOp::AbortWrite {
           path: self.path.clone(),
           upload,
         },
@@ -480,7 +480,7 @@ pub(crate) async fn upload_file(
               (server, *conn_id),
               AgentOp::TaskFiles {
                 task: task.clone(),
-                op: TaskFilesOp::Write {
+                file_op: TaskFilesOp::Write {
                   path: path.clone(),
                   offset,
                   data,
