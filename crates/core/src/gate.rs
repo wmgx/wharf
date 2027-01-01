@@ -302,7 +302,11 @@ pub fn render_context(
   world: &crate::world::World,
   net: &crate::render::Net,
 ) -> (Option<String>, Option<String>) {
-  if !world.routes.values().any(|r| r.spec.uses_gate()) {
+  if !world
+    .routes
+    .values()
+    .any(|r| r.spec.uses_gate() || r.spec.uses_inject_auth())
+  {
     return (None, None);
   }
   #[cfg(test)]
@@ -330,7 +334,11 @@ pub fn render_context(
 pub(crate) fn render_prev_public(
   world: &crate::world::World,
 ) -> Option<String> {
-  if !world.routes.values().any(|r| r.spec.uses_gate()) {
+  if !world
+    .routes
+    .values()
+    .any(|r| r.spec.uses_gate() || r.spec.uses_inject_auth())
+  {
     return None;
   }
   let now = now_ms();

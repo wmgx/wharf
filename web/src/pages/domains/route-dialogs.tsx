@@ -5,7 +5,9 @@ import { TargetFields, sameTarget, targetError, type Target } from "@/components
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { useStatus } from "@/status";
+import type { RouteInjectSpec } from "@/types.gen";
 
 /** 修改指向：只改详情里的本地状态，由底部“预览改动”统一提交。 */
 export function EditTargetDialog({ hostname, target, onSave, onClose }: { hostname: string; target: Target; onSave: (t: Target) => void; onClose: () => void }) {
@@ -120,6 +122,152 @@ export function CaddyDialog({ hostname, value, onSave, onClose }: { hostname: st
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>取消</Button>
           <Button disabled={text === value} onClick={() => { onSave(text); onClose(); }}>确定</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function parseInjectPaths(raw: string): string[] {
+  return raw
+    .split(/[\s,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function injectPathsError(paths: string[]): string | null {
+  if (paths.length > 32) return "路径前缀最多 32 条";
+  const seen = new Set<string>();
+  for (const p of paths) {
+    if (
+      p.length > 200 ||
+      !p.startsWith("/") ||
+      p.includes("//") ||
+      p.includes("*") ||
+      p.includes("?") ||
+      /[\s{}"#`\\]/.test(p) ||
+      p.split("/").some((seg) => seg === "." || seg === "..")
+    ) {
+      return `路径前缀 ${p} 不合法`;
+    }
+    const norm = p === "/" ? "/" : p.replace(/\/+$/, "");
+    if (norm === "/_wharf" || norm.startsWith("/_wharf/")) {
+      return `不能指向 /_wharf 保留路径：${p}`;
+    }
+    if (seen.has(norm)) return `路径前缀 ${p} 重复`;
+    seen.add(norm);
+  }
+  return null;
+}
+
+function injectJsError(js: string): string | null {
+  if (!js.trim()) return null;
+  if (new TextEncoder().encode(js).length > 64 * 1024) return "脚本超过 64 KB";
+  if (
+    /\[\[(?:WHARF_|ACME_DNS_)/.test(js) ||
+    /\[\[(?:(?:url|b64|json|FILE):)?(?:[A-Za-z0-9_-]+|account\.[A-Za-z0-9_-]+\.(?:username|password))\]\]/.test(js)
+  ) {
+    return "脚本不能包含密钥或应用账号占位符";
+  }
+  return null;
+}
+
+function normalizeInjectSpec(v: RouteInjectSpec | null): RouteInjectSpec | null {
+  if (!v || !v.js.trim()) return null;
+  return {
+    js: v.js,
+    ...(v.paths?.length ? { paths: v.paths } : {}),
+    ...(v.auth_only ? { auth_only: true } : {}),
+  };
+}
+
+/** 路由级自定义网页脚本注入。 */
+export function InjectDialog({
+  hostname,
+  value,
+  onSave,
+  onClose,
+}: {
+  hostname: string;
+  value: RouteInjectSpec | null;
+  onSave: (next: RouteInjectSpec | null) => void;
+  onClose: () => void;
+}) {
+  const [js, setJs] = useState(value?.js ?? "");
+  const [pathsText, setPathsText] = useState((value?.paths ?? []).join(", "));
+  const [authOnly, setAuthOnly] = useState(!!value?.auth_only);
+
+  const parsedPaths = parseInjectPaths(pathsText);
+  const pathsErr = injectPathsError(parsedPaths);
+  const jsErr = injectJsError(js);
+  const next = normalizeInjectSpec({
+    js,
+    paths: parsedPaths,
+    auth_only: authOnly,
+  });
+  const unchanged = JSON.stringify(next) === JSON.stringify(normalizeInjectSpec(value));
+  const canSave = !!next && !pathsErr && !jsErr && !unchanged;
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-2xl" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle className="break-all">{hostname} 的网页脚本</DialogTitle>
+        </DialogHeader>
+        <div className="grid gap-4">
+          <Field label="JavaScript 脚本" htmlFor="route-inject-js">
+            <CodeEditor
+              id="route-inject-js"
+              lang="js"
+              className="min-h-64"
+              value={js}
+              onChange={setJs}
+              placeholder={"console.log('ready');"}
+            />
+            {jsErr && <p className="text-xs text-destructive">{jsErr}</p>}
+          </Field>
+          <Field label="生效路径前缀" htmlFor="route-inject-paths">
+            <Input
+              id="route-inject-paths"
+              className="font-mono"
+              placeholder="/login"
+              value={pathsText}
+              onChange={(e) => setPathsText(e.target.value)}
+            />
+            {pathsErr && <p className="text-xs text-destructive">{pathsErr}</p>}
+          </Field>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-sm">仅已过门禁用户注入</span>
+            <Switch
+              checked={authOnly}
+              onCheckedChange={(v) => setAuthOnly(v === true)}
+              aria-label="仅已过门禁用户注入"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          {value && (
+            <Button
+              variant="destructive"
+              className="mr-auto"
+              onClick={() => {
+                onSave(null);
+                onClose();
+              }}
+            >
+              删除
+            </Button>
+          )}
+          <Button variant="ghost" onClick={onClose}>取消</Button>
+          <Button
+            disabled={!canSave}
+            onClick={() => {
+              onSave(next);
+              onClose();
+            }}
+          >
+            确定
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

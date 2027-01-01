@@ -1298,6 +1298,12 @@ pub fn compact_status(status: &mut Status) {
         .omitted
         .insert("spec.error_page_404".into(), page.len());
     }
+    if let Some(inject) = view.spec.inject.as_mut() {
+      view
+        .omitted
+        .insert("spec.inject.js".into(), inject.js.len());
+      inject.js.clear();
+    }
     if let Some(script) = view
       .spec
       .sso

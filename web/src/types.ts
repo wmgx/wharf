@@ -289,6 +289,8 @@ export interface RouteSpec {
   }[];
   /** 自定义 Caddy 配置，原样插进网关里这个域名的站点块。 */
   caddy?: string;
+  /** 路由级自定义网页脚本注入（网关油猴能力）。 */
+  inject?: Gen.RouteInjectSpec | null;
 }
 
 export interface RouteView {

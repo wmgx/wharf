@@ -563,6 +563,39 @@ func redirectAppLogin(w http.ResponseWriter, r *http.Request, target string, tak
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
+type ssoCtxKey struct{}
+
+type ssoContext struct {
+	marker        string
+	access        string
+	refresh       string
+	authenticated bool
+}
+
+func withSSOContext(r *http.Request, st *ssoContext) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), ssoCtxKey{}, st))
+}
+
+func getSSOContext(r *http.Request) *ssoContext {
+	st, _ := r.Context().Value(ssoCtxKey{}).(*ssoContext)
+	return st
+}
+
+func updateMarkerFromRefresh(st *ssoContext, hdr http.Header) {
+	if st == nil || hdr == nil {
+		return
+	}
+	for _, c := range (&http.Response{Header: hdr}).Cookies() {
+		if c.Name == "wharf_sso" {
+			if c.MaxAge < 0 || c.Value == "" {
+				st.marker = ""
+			} else {
+				st.marker = c.Value
+			}
+		}
+	}
+}
+
 func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	clean, encodedSlash, ok := normalizeRequestPath(r)
 	if !ok {
@@ -577,7 +610,7 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 	r.Header.Del("X-Wharf-Share")
 	r.Header.Del("X-Wharf-Path")
 	r.Header.Del("X-Wharf-Raw-Path")
-	if strings.HasPrefix(clean, "/_wharf/") && (!s.Public || s.AppLogin || s.Takeover != nil) {
+	if strings.HasPrefix(clean, "/_wharf/") && clean != injectScriptPath && (!s.Public || s.AppLogin || s.Takeover != nil) {
 		if s.Public && s.Takeover != nil && clean == "/_wharf/native" {
 			s.native(w, r)
 			return nil
@@ -595,10 +628,20 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 		takeoverPath = s.Takeover.loginPath(r)
 	}
 	appLogin := takeoverPath
-	if s.Takeover == nil && s.AppLogin && markerError != nil && html {
+	if s.Takeover == nil && s.AppLogin && markerError != nil && html && clean != injectScriptPath {
 		appLogin = "/_wharf/login?rd=" + url.QueryEscape(r.URL.RequestURI())
 	}
 	access, refresh := stripCookies(r)
+	markerVal := ""
+	if marker != nil {
+		markerVal = marker.Value
+	}
+	ctxState := &ssoContext{
+		marker:  markerVal,
+		access:  access,
+		refresh: refresh,
+	}
+	r = withSSOContext(r, ctxState)
 	if s.Public && takeoverPath == "" {
 		return next.ServeHTTP(w, r)
 	}
@@ -625,6 +668,7 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 		return err
 	}
 	if user, ok := s.verifyAccess(access, requestHost(r), time.Now().Unix()); ok {
+		ctxState.authenticated = true
 		s.setUser(r, user)
 		if appLogin != "" {
 			redirectAppLogin(w, r, appLogin, takeoverPath != "")
@@ -647,6 +691,8 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 			w.Header().Add("Set-Cookie", cookie)
 		}
 		if result.status == 200 {
+			ctxState.authenticated = true
+			updateMarkerFromRefresh(ctxState, result.header)
 			s.setUser(r, result.header.Get("X-Wharf-User"))
 			if appLogin != "" {
 				redirectAppLogin(w, r, appLogin, takeoverPath != "")

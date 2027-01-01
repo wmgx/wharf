@@ -30,30 +30,39 @@ type revocationPoll struct {
 	cutoffs map[string]int64
 }
 
-func (s *SSO) provisionRevocations() error {
-	if s.RevocationKey == "" {
-		return nil
+func startRevocationPoll(core, revKey string, interval caddy.Duration, client *http.Client) (revocationSource, *revocationPoll, error) {
+	if revKey == "" {
+		return revocationSource{}, nil, nil
 	}
-	key, err := hex.DecodeString(s.RevocationKey)
+	key, err := hex.DecodeString(revKey)
 	if err != nil || len(key) != 32 {
-		return fmt.Errorf("门禁吊销回调密钥格式不对")
+		return revocationSource{}, nil, fmt.Errorf("门禁吊销回调密钥格式不对")
 	}
-	interval := time.Duration(s.RevocationInterval)
-	if interval == 0 {
-		interval = 15 * time.Second
+	d := time.Duration(interval)
+	if d == 0 {
+		d = 15 * time.Second
 	}
-	if interval < time.Second {
-		return fmt.Errorf("门禁吊销拉取间隔至少为 1 秒")
+	if d < time.Second {
+		return revocationSource{}, nil, fmt.Errorf("门禁吊销拉取间隔至少为 1 秒")
 	}
-	s.revocationSource = revocationSource{strings.TrimRight(s.Core, "/"), s.RevocationKey, interval}
-	value, _, err := revocationPolls.LoadOrNew(s.revocationSource, func() (caddy.Destructor, error) {
+	src := revocationSource{strings.TrimRight(core, "/"), revKey, d}
+	value, _, err := revocationPolls.LoadOrNew(src, func() (caddy.Destructor, error) {
 		ctx, cancel := context.WithCancel(context.Background())
 		poll := &revocationPoll{cancel: cancel}
-		go poll.run(ctx, s.client, s.revocationSource)
+		go poll.run(ctx, client, src)
 		return poll, nil
 	})
+	if err != nil {
+		return revocationSource{}, nil, err
+	}
+	return src, value.(*revocationPoll), nil
+}
+
+func (s *SSO) provisionRevocations() error {
+	src, poll, err := startRevocationPoll(s.Core, s.RevocationKey, s.RevocationInterval, s.client)
 	if err == nil {
-		s.revocations = value.(*revocationPoll)
+		s.revocationSource = src
+		s.revocations = poll
 	}
 	return err
 }

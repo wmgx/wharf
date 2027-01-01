@@ -325,6 +325,23 @@ pub(super) fn gateway_items_with_remote(
         }
       }
     }
+    if r.sites.iter().any(|s| s.inject.is_some())
+      && !crate::render::caddy_image_supports_inject(
+        gw.spec.image.as_deref(),
+      )
+    {
+      return Err(
+        ApiError::invalid(format!(
+          "入口 {name} 当前网关镜像不支持网页脚本注入（需要 wharf-caddy:2.11.9-14 或更新版本）"
+        ))
+        .with_hint(format!(
+          "先将入口 {name} 的网关镜像升级到 wharf-caddy:2.11.9-14 或更新版本，再开启网页脚本注入"
+        ))
+        .suggest(format!(
+          "wharf gateway update {name} --tag 2.11.9-14 --apply"
+        )),
+      );
+    }
     let online = hub.is_online(server);
     if r.needs_link_cert && online {
       crate::link_cert::require_gateway_agent(hub, server, name)?;

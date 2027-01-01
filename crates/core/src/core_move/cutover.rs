@@ -493,7 +493,10 @@ async fn render_gateways(
       None
     };
     if key.is_none()
-      && after.sites.iter().any(|site| site.gate.is_some())
+      && after.sites.iter().any(|site| {
+        site.gate.is_some()
+          || site.inject.as_ref().is_some_and(|i| i.auth_only)
+      })
     {
       // 真实密钥在冻结事务里初始化。
       key = Some(if preflight {
