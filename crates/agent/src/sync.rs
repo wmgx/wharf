@@ -366,7 +366,7 @@ async fn push_in(
     let Some(opened) =
       crate::files::open_task_data_root(srv, &p.service, false)?
     else {
-      ctx.say("源机尚无 /data 目录，跳过数据传输".into());
+      ctx.say("源机尚无 /data 目录，跳过数据传输");
       return Ok(serde_json::json!({
         "synced": true,
         "source_missing": true

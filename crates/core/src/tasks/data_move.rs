@@ -238,8 +238,11 @@ pub(crate) async fn plan(
       }),
     );
 
-  let keep_days =
-    state.db.call(crate::jobs::cleanup_policy).await?.keep_days;
+  let keep_days = state
+    .db
+    .call(|c| crate::jobs::cleanup_policy(c))
+    .await?
+    .keep_days;
   let mut b = Builder::default();
   if super::is_running(&req.task) {
     b.warnings.push(format!(
@@ -267,6 +270,7 @@ pub(crate) async fn plan(
       &net,
       &from,
       &req.to,
+      "迁移任务数据",
       crate::link::ProbeMode::Plan,
     )
     .await?;

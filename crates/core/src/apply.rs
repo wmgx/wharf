@@ -6967,7 +6967,7 @@ mod tests {
       &dns,
       Arc::new(|_| {}),
       &cancel,
-      (Some(false), None),
+      (Some(false), None, false),
     )
     .await
     .unwrap_err();

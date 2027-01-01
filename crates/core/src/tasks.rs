@@ -2816,6 +2816,7 @@ pub async fn remove(
     }
   }
   let task_name = name.clone();
+  let task_server = spec.server.clone();
   let mut servers: std::collections::BTreeSet<String> = s.db.call(move |c| {
     let tx = c.transaction().map_err(sql_err)?;
     let servers = {
@@ -2829,7 +2830,7 @@ pub async fn remove(
     if q.data && is_script {
       tx.execute(
         "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",
-        params![format!("{TASK_DATA_PREFIX}{name}"), spec.server],
+        params![format!("{TASK_DATA_PREFIX}{name}"), task_server],
       )
       .map_err(sql_err)?;
     }
