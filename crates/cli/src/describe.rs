@@ -147,7 +147,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     entry["returns"] = json!(returns(&command));
     if matches!(
       command.as_str(),
-      "exec" | "service exec" | "service debug"
+      "exec" | "service exec" | "service debug" | "session run"
     ) {
       entry["exit_code"] = json!("remote");
     }
@@ -181,6 +181,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     }
     match command.as_str() {
       "shell" => entry["service_perms"] = json!(["exec"]),
+      "session list" => {
+        entry["flag_variants"] = json!({
+          "<server>": {"returns": "server_shell_sessions"}
+        });
+      }
       "ssh setup" => {
         entry["flag_variants"] = json!({
           "--authorize": {"effect": "direct", "perms": ["read", "host"]}
@@ -511,6 +516,13 @@ fn effect(
       return ("direct", &["apply", "exec", "confirm"]);
     }
     "cp" | "edit" => return ("direct", &["exec", "host"]),
+    "session list" | "session read" => {
+      return ("read", &["exec", "host"]);
+    }
+    "session start" | "session run" | "session send"
+    | "session stop" => {
+      return ("direct", &["exec", "host"]);
+    }
     "shell" => return ("direct", &["host", "admin"]),
     "service shell" => return ("direct", &["exec"]),
     "server rename" | "server rm" => return ("direct", &["admin"]),
@@ -820,6 +832,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "service files mv" => "file_mv",
     "service files mkdir" => "file_mkdir",
     "service sessions" => "service_session",
+    "session list" => "shell_session_list",
     "wait server" | "wait dns" | "wait cert" => "wait",
     "status" => "status",
     "brief" => "brief",
@@ -1018,6 +1031,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           ]
           | ["server", "cloud" | "firewall" | "power", ..]
           | ["note" | "forget" | "cp" | "edit"]
+          | ["session", ..]
           | ["kb", "hint", ..]
           | ["core", "status"]
           | ["events", "webhook", ..]

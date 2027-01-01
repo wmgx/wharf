@@ -35,6 +35,12 @@ pub struct Args {
   /// 接入指定的远端 tmux 会话，没有就新建。仅限单台服务器。
   #[arg(long, conflicts_with = "browser")]
   session: Option<String>,
+  /// 临时指定服务器登录用户，已有的指定会话保留原用户。
+  #[arg(long, conflicts_with_all = ["root", "browser"])]
+  user: Option<String>,
+  /// 临时以 root 登录，等同于 --user root。
+  #[arg(long, conflicts_with = "browser")]
+  root: bool,
   /// 在浏览器中打开单台服务器终端。
   #[arg(long)]
   browser: bool,
@@ -81,6 +87,14 @@ pub(crate) async fn run(
     );
   }
   let work = async {
+    let user = if args.root {
+      Some("root")
+    } else {
+      args.user.as_deref()
+    };
+    if let Some(user) = user {
+      wharf_api_types::session::validate_user(user)?;
+    }
     let c = Client::new(url.clone(), token.clone()).await?;
     let choice = if picking {
       picker::pick(&c, &args).await?
@@ -92,10 +106,10 @@ pub(crate) async fn run(
     };
     let (names, session) = match choice {
       Choice::Service(name, component) => {
-        if args.session.is_some() || args.browser {
+        if args.session.is_some() || args.browser || user.is_some() {
           return Err(
             ApiError::invalid(
-              "服务终端不支持 --session 或 --browser",
+              "服务终端不支持 --session、--user、--root 或 --browser",
             )
             .with_hint(format!("请运行 wharf service shell {name}"))
             .into(),
@@ -111,6 +125,7 @@ pub(crate) async fn run(
       return panes::open(
         &names,
         args.sync,
+        user,
         c.base(),
         token.as_deref().unwrap_or_default(),
       )
@@ -120,7 +135,7 @@ pub(crate) async fn run(
     if args.browser {
       return host_browser(url, name);
     }
-    host(&c, url, name, session.as_deref()).await
+    host(&c, url, name, session.as_deref(), user).await
   };
   if picking {
     with_signals(work).await
@@ -361,6 +376,7 @@ struct Host<'a> {
   client: &'a Client,
   server: &'a str,
   session: Option<&'a str>,
+  user: Option<&'a str>,
   retry_until: Option<Instant>,
   delay: Duration,
 }
@@ -370,11 +386,13 @@ impl<'a> Host<'a> {
     client: &'a Client,
     server: &'a str,
     session: Option<&'a str>,
+    user: Option<&'a str>,
   ) -> Self {
     Self {
       client,
       server,
       session,
+      user,
       retry_until: None,
       delay: Duration::from_secs(1),
     }
@@ -389,6 +407,9 @@ impl<'a> Host<'a> {
     if let Some(session) = self.session {
       path.push_str(&format!("&session={}", seg(session)));
     }
+    if let Some(user) = self.user {
+      path.push_str(&format!("&user={}", seg(user)));
+    }
     connect(self.client, &path).await
   }
 }
@@ -398,15 +419,18 @@ async fn host(
   base: Option<String>,
   server: &str,
   session: Option<&str>,
+  user: Option<&str>,
 ) -> CliResult<()> {
-  let host = Host::new(c, server, session);
+  let host = Host::new(c, server, session, user);
   eprintln!("正在连接 {}，按 Ctrl-C 取消…", picker::clean(server));
   match host.connect().await {
     Ok(ws) => {
       let _ = remember(server);
       attach(ws, Some(host)).await
     }
-    Err(HandshakeError::Http(403, e)) => {
+    Err(HandshakeError::Http(403, e))
+      if user.is_none() && session.is_none() =>
+    {
       eprintln!("{}\n改为在浏览器打开：", e.message);
       host_browser(base, server)
     }
@@ -976,7 +1000,7 @@ async fn reconnect_discards_typing_and_sends_size_before_input() {
     .unwrap();
   };
   let client = async {
-    let mut host = Host::new(&c, "s1", Some("test"));
+    let mut host = Host::new(&c, "s1", Some("test"), None);
     // 缩短退避，直接注入过期时间，避免测试真实等待。
     host.delay = Duration::from_nanos(1);
     let ws = reconnect(&mut host, &input).await.unwrap();

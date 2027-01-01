@@ -359,6 +359,14 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       schema_for!(wharf_api_types::agent::ServiceSession),
     ),
     (
+      "shell_session_list",
+      schema_for!(wharf_api_types::session::ListResult),
+    ),
+    (
+      "server_shell_sessions",
+      schema_for!(Vec<wharf_api_types::session::SessionInfo>),
+    ),
+    (
       "egress_log",
       schema_for!(wharf_api_types::agent::EgressLogResult),
     ),

@@ -20,7 +20,7 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 9. 计划结果里的 `notes` 会自动带出涉及服务、路由、网关和服务器的公开备注及生效决策，修改前先核对。排查完故障记 `wharf kb incident add`，关键取舍记 `wharf kb decision add`，排障解法沉淀到 `wharf kb hint add`，结束会话写 `wharf kb handoff add`；跨服务通用约定用 `wharf note --append` 记入全局备忘。
 
 退出码：`0` 成功，`1` 出错，`2` 需确认，`3` 计划过期（重新 plan），`4` 部分失败。
-`server exec` 和 `service exec` 会立即运行远端命令，并透传远端退出码，包括 JSON 模式。排障先用 `wharf server host-units s1 --json` 或 `wharf service show app --json` 确认目标和状态。
+`server exec` 和 `service exec` 会立即运行远端命令，并透传远端退出码，包括 JSON 模式。排障先用 `wharf server host-units s1 --json` 或 `wharf service show app --json` 确认目标和状态。需要保留目录、变量和后台程序时用 `wharf session`，先 start 再 run，超时后用 read 和返回的 cursor 继续读取。
 
 ## 登录和状态
 

@@ -666,6 +666,7 @@ async fn dispatch_command(
           .await
       }
     }
+    Command::Session(cmd) => crate::session::run(c, cmd).await,
     Command::Cp(args) => crate::cp::run(c, args, j).await,
     Command::Edit { .. } => unreachable!(),
     Command::Shell(_) => unreachable!(),
@@ -2489,6 +2490,7 @@ async fn server(
       tailscale_route,
       clear_tailscale_routes,
       github_mirror,
+      shell_user,
       host_terminal,
       host_exec,
       host_docker,
@@ -2541,6 +2543,7 @@ async fn server(
         || !tailscale_route.is_empty()
         || clear_tailscale_routes
         || github_mirror.is_some()
+        || shell_user.is_some()
         || host_terminal.is_some()
         || host_exec.is_some()
         || host_docker.is_some()
@@ -2798,6 +2801,9 @@ async fn server(
           "public" => Some(NetworkMode::Public),
           _ => None,
         };
+      }
+      if let Some(user) = shell_user {
+        settings.shell_user = (!user.is_empty()).then_some(user);
       }
       if let Some(enabled) = host_terminal {
         settings.host_terminal = enabled;

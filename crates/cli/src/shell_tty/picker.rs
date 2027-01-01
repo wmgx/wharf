@@ -26,6 +26,7 @@ use wharf_api_types::{
   agent::HostSession,
   knowledge::{BriefServer, BriefView},
   resources::{UsageKind, UsageRow},
+  session::validate_session,
   view::{Actual, ServerView, ServiceView},
 };
 
@@ -36,13 +37,6 @@ use super::{
 
 pub(super) fn clean(text: &str) -> String {
   text.chars().filter(|c| !c.is_control()).collect()
-}
-
-fn valid_session(name: &str) -> bool {
-  (1..=64).contains(&name.len())
-    && name
-      .bytes()
-      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn ago(last: Option<SystemTime>) -> String {
@@ -295,14 +289,15 @@ impl<'a> Picker<'a> {
     self.sessions.clear();
     match result {
       Ok(list) => self.sessions.extend(
-        list.into_iter().filter(|s| valid_session(&s.name)).map(
-          |s| Row {
+        list
+          .into_iter()
+          .filter(|s| validate_session(&s.name).is_ok())
+          .map(|s| Row {
             kind: Kind::Session(s.created),
             name: s.name,
             online: Some(true),
             last: None,
-          },
-        ),
+          }),
       ),
       Err(_) => {
         self.hint = "会话读取失败，请检查权限或按 → 重试";
@@ -341,7 +336,11 @@ impl<'a> Picker<'a> {
           input.pop();
         }
         Enter if !input.is_empty() => {
-          if self.sessions.iter().any(|s| s.name == *input) {
+          if input.starts_with("ai-")
+            || validate_session(input).is_err()
+          {
+            self.hint = "新会话名不能以 - 或 ai- 开头";
+          } else if self.sessions.iter().any(|s| s.name == *input) {
             self.hint = "会话已存在，请换名或按 Esc 返回接入";
           } else if let Some(server) = &self.expanded {
             return Ok(Some(Choice::Servers(
@@ -350,7 +349,11 @@ impl<'a> Picker<'a> {
             )));
           }
         }
-        Char(c) if valid_session(&format!("{input}{c}")) => {
+        Char(c)
+          if input.len() < 64
+            && (c.is_ascii_alphanumeric()
+              || matches!(c, '_' | '-')) =>
+        {
           input.push(c)
         }
         _ => self.hint = "名字限 1～64 个英文字母、数字、_ 或 -",
@@ -752,15 +755,22 @@ async fn picks_host_session_panes_and_service_by_keyboard() {
   press(&mut p, Right);
   assert!(p.loading);
   p.set_sessions(Ok(vec![HostSession {
-    name: "work".into(),
+    name: "ai-work".into(),
     attached: 0,
     created: 1,
   }]));
   press(&mut p, Down);
-  assert_eq!(press(&mut p, Enter), single(Some("work".into())));
-  for k in [Down, Enter, Char('d')] {
+  assert_eq!(press(&mut p, Enter), single(Some("ai-work".into())));
+  press(&mut p, Down);
+  press(&mut p, Enter);
+  press(&mut p, Char('-'));
+  assert_eq!(press(&mut p, Enter), None);
+  for k in [Backspace, Char('a'), Char('i'), Char('-')] {
     press(&mut p, k);
   }
+  assert_eq!(press(&mut p, Enter), None);
+  p.editing = Some(String::new());
+  press(&mut p, Char('d'));
   assert_eq!(press(&mut p, Enter), single(Some("d".into())));
   press(&mut p, Esc);
   press(&mut p, Up);
