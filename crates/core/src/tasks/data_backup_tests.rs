@@ -485,6 +485,22 @@ async fn task_backup_failure_paths_busy_move_collision_delete_keeps_key_and_old_
   assert!(!http_exists);
 }
 
+/// 等待超时时带出运行记录，便于从 CI 日志直接看出停在哪一步。
+async fn run_bodies(state: &AppState) -> String {
+  state
+    .db
+    .call(|c| {
+      c.query_row(
+        "SELECT COALESCE(group_concat(status || ' ' || body, char(10)), '') FROM runs",
+        [],
+        |r| r.get(0),
+      )
+      .map_err(db::sql_err)
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn scheduled_backup_empty_task_does_not_starve_services() {
   let state = test_state();
@@ -601,7 +617,7 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
 
   // 第 1 轮：已有到期服务 svc-a 优先于从未成功过的空任务 empty-job 执行。
   crate::jobs::backups(&state).await.unwrap();
-  tokio::time::timeout(Duration::from_secs(10), async {
+  let waited = tokio::time::timeout(Duration::from_secs(10), async {
     loop {
       if svc_hits.load(Ordering::Relaxed) >= 1
         && state
@@ -617,13 +633,13 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
       tokio::time::sleep(Duration::from_millis(15)).await;
     }
   })
-  .await
-  .unwrap();
+  .await;
+  assert!(waited.is_ok(), "等待超时：{}", run_bodies(&state).await);
   assert_eq!(empty_hits.load(Ordering::Relaxed), 0);
 
   // 第 2 轮：只剩 empty-job 到期，跳过无 /data 后进入冷却。
   crate::jobs::backups(&state).await.unwrap();
-  tokio::time::timeout(Duration::from_secs(10), async {
+  let waited = tokio::time::timeout(Duration::from_secs(10), async {
     loop {
       if is_scheduled_cooling("empty-job", "s2", db::now_ms())
         && state
@@ -639,8 +655,8 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
       tokio::time::sleep(Duration::from_millis(15)).await;
     }
   })
-  .await
-  .unwrap();
+  .await;
+  assert!(waited.is_ok(), "等待超时：{}", run_bodies(&state).await);
   assert_eq!(empty_hits.load(Ordering::Relaxed), 1);
 
   // 第 3 轮：svc-b 到期后立即轮到 svc-b，处于冷却中的 empty-job 不再占槽。
@@ -657,7 +673,7 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
     .await
     .unwrap();
   crate::jobs::backups(&state).await.unwrap();
-  tokio::time::timeout(Duration::from_secs(10), async {
+  let waited = tokio::time::timeout(Duration::from_secs(10), async {
     loop {
       if svc_hits.load(Ordering::Relaxed) >= 2
         && state
@@ -673,8 +689,8 @@ async fn scheduled_backup_empty_task_does_not_starve_services() {
       tokio::time::sleep(Duration::from_millis(15)).await;
     }
   })
-  .await
-  .unwrap();
+  .await;
+  assert!(waited.is_ok(), "等待超时：{}", run_bodies(&state).await);
   assert_eq!(empty_hits.load(Ordering::Relaxed), 1);
   clear_scheduled_cooldown_task("empty-job");
 }
