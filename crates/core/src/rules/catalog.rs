@@ -88,6 +88,7 @@ pub(super) const RULES: &[Rule] = &[
   external::RELAY,
   external::INCIDENT,
   external::VENDOR,
+  external::ALIYUN,
   service_checks::LOG,
   service_checks::PORT,
   service_checks::HEARTBEAT,

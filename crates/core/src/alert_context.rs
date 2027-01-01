@@ -654,6 +654,9 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
     | "tailnet_relay"
     | "tailnet_key_expiring"
     | "external_incident" => "/network".into(),
+    "aliyun_auth_invalid" => {
+      format!("/security?tab=external-creds&account={name}")
+    }
     "vendor_token_invalid" => "/security?tab=external-creds".into(),
     "expiry_soon" | "expiry_urgent" => {
       match subject.split_once(':') {

@@ -93,6 +93,7 @@ pub fn issues(
   }));
   for (rule, level) in [
     ("vendor_token_invalid", IssueLevel::Fault),
+    ("aliyun_auth_invalid", IssueLevel::Fault),
     ("tailnet_key_expiring", IssueLevel::Warn),
     ("tailnet_relay", IssueLevel::Warn),
     ("external_incident", IssueLevel::Warn),
@@ -103,6 +104,15 @@ pub fn issues(
           if !vendor_checks::active_account(snap, &name) =>
         {
           continue;
+        }
+        "aliyun_auth_invalid" => {
+          if !snap.aliyun_accounts.values().any(|a| a == &name) {
+            continue;
+          }
+          Some(IssueSubject {
+            kind: "account".into(),
+            name: name.clone(),
+          })
         }
         "tailnet_key_expiring" => {
           if !snap.world.servers.contains_key(&name)

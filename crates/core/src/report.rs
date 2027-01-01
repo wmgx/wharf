@@ -516,6 +516,7 @@ fn alert_matches_filter(
     | "unmanaged_container"
     | "ssh_login" => server(s),
     "vendor_token_invalid"
+    | "aliyun_auth_invalid"
     | "external_incident"
     | "login"
     | "recovery"
