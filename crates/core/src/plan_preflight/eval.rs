@@ -53,15 +53,11 @@ pub(super) fn platform_matches(
 
 /// 拆分镜像引用为 `(registry, path)`，规则与 agent `docker::split_image` 保持一致。
 pub(super) fn split_image_ref(image: &str) -> (String, String) {
-  let name = match image.find('@') {
-    Some(i) => &image[..i],
-    None => {
-      let last_slash = image.rfind('/').map_or(0, |i| i + 1);
-      match image[last_slash..].find(':') {
-        Some(i) => &image[..last_slash + i],
-        None => image,
-      }
-    }
+  let tagged = image.split('@').next().unwrap_or(image);
+  let last_slash = tagged.rfind('/').map_or(0, |i| i + 1);
+  let name = match tagged[last_slash..].find(':') {
+    Some(i) => &tagged[..last_slash + i],
+    None => tagged,
   };
   let (raw_registry, path) = match name.split_once('/') {
     Some((first, rest))

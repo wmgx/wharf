@@ -2924,19 +2924,17 @@ fn parse_repo_digests(stdout: &str) -> Vec<String> {
 
 /// 镜像引用拆成 (registry, 路径, 标签或 digest 后缀)。
 pub(crate) fn split_image(image: &str) -> (String, String, String) {
-  let (name, suffix) = match image.find('@') {
-    Some(i) => (&image[..i], image[i..].to_string()),
-    None => {
-      let last_slash = image.rfind('/').map(|i| i + 1).unwrap_or(0);
-      match image[last_slash..].find(':') {
-        Some(i) => (
-          &image[..last_slash + i],
-          image[last_slash + i..].to_string(),
-        ),
-        None => (image, ":latest".to_string()),
-      }
-    }
+  // `镜像:标签@摘要` 以摘要为准，标签不属于仓库名。
+  let (tagged, digest) = match image.find('@') {
+    Some(i) => (&image[..i], Some(&image[i..])),
+    None => (image, None),
   };
+  let last_slash = tagged.rfind('/').map_or(0, |i| i + 1);
+  let (name, tag) = match tagged[last_slash..].find(':') {
+    Some(i) => tagged.split_at(last_slash + i),
+    None => (tagged, ":latest"),
+  };
+  let suffix = digest.unwrap_or(tag).to_string();
   let (raw_registry, path) = match name.split_once('/') {
     Some((first, rest))
       if first.contains('.')
@@ -4328,6 +4326,19 @@ fn split_image_normalizes_docker_hub_aliases() {
       split_image(input),
       ("docker.io".into(), "library/nginx".into(), ":1.27".into()),
       "输入 {input} 应统一归一为 docker.io/library/nginx"
+    );
+  }
+  // 带标签的摘要引用：标签不能混进仓库名，否则查询会得到 404。
+  for (input, registry, path) in [
+    ("ghcr.io/a/b:1.2-3@sha256:abc", "ghcr.io", "a/b"),
+    ("localhost:5000/a:1@sha256:abc", "localhost:5000", "a"),
+    ("nginx:1.27@sha256:abc", "docker.io", "library/nginx"),
+    ("localhost:5000/a@sha256:abc", "localhost:5000", "a"),
+  ] {
+    assert_eq!(
+      split_image(input),
+      (registry.into(), path.into(), "@sha256:abc".into()),
+      "{input}"
     );
   }
   let mut mirrors = std::collections::BTreeMap::new();
