@@ -24,9 +24,6 @@ use super::{
   target_prune::{LinkKey, item_matches_target},
 };
 
-const MAX_DOWNSTREAM_DEPTH: usize = 16;
-const MAX_DOWNSTREAM_SERVICES: usize = 128;
-
 /// `finalize` 阶段由 `classify_item` 核准放行的运行时联动资源集合。
 #[derive(Default)]
 pub(super) struct RuntimeAllowed {
@@ -39,6 +36,7 @@ pub(super) struct RuntimeAllowed {
 
 impl TargetContext {
   /// 递归发现因目标变更导致渲染哈希变化的下游服务，按纯哈希前后对比并排除服务自身漂移。
+  /// 每个服务最多入队一次，必然终止；不设数量上限，截断会留下仍用旧配置的下游。
   pub(crate) fn discover_hash_changed_downstreams(
     &mut self,
     snap: &Snapshot,
@@ -89,10 +87,10 @@ impl TargetContext {
     }
 
     let mut visited = BTreeSet::<TargetAddr>::new();
-    let mut queue = VecDeque::<(TargetAddr, usize)>::new();
+    let mut queue = VecDeque::<TargetAddr>::new();
     for addr in &changed_sources {
       if visited.insert(addr.clone()) {
-        queue.push_back((addr.clone(), 0));
+        queue.push_back(addr.clone());
       }
     }
     for addr in self.closure.keys() {
@@ -114,16 +112,8 @@ impl TargetContext {
       .cloned()
       .collect();
 
-    while let Some((src, depth)) = queue.pop_front() {
-      if depth >= MAX_DOWNSTREAM_DEPTH
-        || self.auto_downstream.len() >= MAX_DOWNSTREAM_SERVICES
-      {
-        break;
-      }
+    while let Some(src) = queue.pop_front() {
       for svc in &candidates {
-        if self.auto_downstream.len() >= MAX_DOWNSTREAM_SERVICES {
-          break;
-        }
         if self.auto_downstream.contains_key(svc) {
           continue;
         }
@@ -137,7 +127,7 @@ impl TargetContext {
           );
           let next = TargetAddr::new(TargetKind::Service, svc);
           if visited.insert(next.clone()) {
-            queue.push_back((next, depth + 1));
+            queue.push_back(next);
           }
         }
       }
@@ -145,9 +135,6 @@ impl TargetContext {
 
     // 兜底扫一遍剩余非闭包服务，防止服务器设置等间接因素改写哈希却未走直接引用边。
     for svc in &candidates {
-      if self.auto_downstream.len() >= MAX_DOWNSTREAM_SERVICES {
-        break;
-      }
       if self.auto_downstream.contains_key(svc) {
         continue;
       }
