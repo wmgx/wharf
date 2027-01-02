@@ -279,6 +279,117 @@ mod planning {
   }
 
   #[tokio::test]
+  async fn clone_strips_dangling_and_out_of_scope_links() {
+    use wharf_api_types::{agent::AgentOp, plan::ServiceAction};
+
+    let state = crate::rules::tests::test_state();
+    let mut world = world();
+    let mut extra = world.services["app"].clone();
+    extra.spec.ports.clear();
+    extra.host_ports.clear();
+    let mut peer = extra.clone();
+    peer.instance_id = "svc_peer".into();
+    world.services.insert("peer".into(), peer);
+    let mut secret = extra;
+    secret.instance_id = "svc_secret".into();
+    world.services.insert("secret".into(), secret);
+
+    let row = world.services.get_mut("app").unwrap();
+    row.spec.stopped = true;
+    row.spec.links.insert("peer".into(), "范围内部".into());
+    row.spec.links.insert("secret".into(), "范围外".into());
+    row.spec.links.insert("ghost".into(), "目标已删".into());
+
+    state.hub.mock_safe_migrate_agent("s1", |op, _| {
+      Some(Ok(match op {
+        AgentOp::ProjectStatus { .. } => {
+          json!([{"project":"app","hash":"fixture","containers":[]}])
+        }
+        AgentOp::ProjectMounts { .. } => json!({}),
+        AgentOp::BindMountUsers(_) => json!([]),
+        AgentOp::ServiceCopy(
+          wharf_api_types::agent::ServiceCopy::Check { .. },
+        ) => json!({"committed":false}),
+        _ => panic!("克隆预览不应执行写操作"),
+      }))
+    });
+    state.hub.enable_mock_service_copy("s1");
+
+    let scoped = BTreeSet::from([
+      "app".into(),
+      "copy-scoped".into(),
+      "peer".into(),
+    ]);
+    let scoped_plan = make_service_action_plan(
+      &state,
+      PlanRequest {
+        service_action: Some(ServiceAction::Clone {
+          source: "app".into(),
+          target: "copy-scoped".into(),
+          server: None,
+          copy_data: false,
+        }),
+        ..Default::default()
+      },
+      Snapshot {
+        world: world.clone(),
+        ..Default::default()
+      },
+      Some(&scoped),
+      false,
+    )
+    .await
+    .unwrap();
+    let scoped_cfg = scoped_plan
+      .plan
+      .items
+      .iter()
+      .find(|item| {
+        item.address == "service/copy-scoped"
+          && item.layer == Layer::Config
+      })
+      .unwrap();
+    assert_eq!(
+      scoped_cfg.after.as_ref().unwrap()["links"],
+      json!({"peer": "范围内部"})
+    );
+
+    let admin_plan = make_service_action_plan(
+      &state,
+      PlanRequest {
+        service_action: Some(ServiceAction::Clone {
+          source: "app".into(),
+          target: "copy-admin".into(),
+          server: None,
+          copy_data: false,
+        }),
+        ..Default::default()
+      },
+      Snapshot {
+        world,
+        ..Default::default()
+      },
+      None,
+      true,
+    )
+    .await
+    .unwrap();
+    let admin_cfg = admin_plan
+      .plan
+      .items
+      .iter()
+      .find(|item| {
+        item.address == "service/copy-admin"
+          && item.layer == Layer::Config
+      })
+      .unwrap();
+    assert_eq!(
+      admin_cfg.after.as_ref().unwrap()["links"],
+      json!({"peer": "范围内部", "secret": "范围外"})
+    );
+  }
+
+  #[tokio::test]
   async fn copy_apply_rechecks_capability_before_plan_and_run_writes()
   {
     use wharf_api_types::{
@@ -4955,6 +5066,91 @@ mod planning {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert!(err.message.contains("git-b"));
+  }
+
+  #[test]
+  fn inject_version_gate_and_zero_plan_drift() {
+    let host = "a.example.com";
+    let mut current = world();
+    current
+      .gateways
+      .insert("edge".into(), gateway_fixture("caddy", "s1"));
+    current.routes.insert(host.into(), route_fixture());
+    let snap = Snapshot {
+      world: current.clone(),
+      ..Default::default()
+    };
+    let net = snap.net(&current);
+    let before =
+      snapshot::gateway_render(&current, &net, "edge").unwrap();
+    let running: ProjectState = serde_json::from_value(json!({
+      "project": "wharf-gw-edge",
+      "hash": before.compose_hash,
+      "config_hash": before.config_hash,
+      "containers": [{"service":"caddy","name":"edge-1","state":"running"}]
+    }))
+    .unwrap();
+    let status = StatusMap::from([(
+      "s1".into(),
+      Some(BTreeMap::from([(running.project.clone(), running)])),
+    )]);
+
+    // 未开启 inject 时升级后计划零变化。
+    let mut b_zero = Builder::default();
+    gateway_items(
+      &mut b_zero,
+      &snap,
+      (&current, &net),
+      (&current, &net),
+      &status,
+      &crate::hub::Hub::default(),
+    )
+    .unwrap();
+    assert!(b_zero.items.is_empty());
+
+    // 在旧默认镜像和 2.11.9-13 上配置 inject，计划阶段直接报清楚的错误。
+    let mut desired = current.clone();
+    desired.routes.get_mut(host).unwrap().spec.inject =
+      Some(wharf_api_types::spec::RouteInjectSpec {
+        js: "console.log('ok');".into(),
+        paths: vec!["/login".into()],
+        auth_only: false,
+      });
+    for old_img in
+      [None, Some("ghcr.io/wmgx/wharf-caddy:2.11.9-13".to_string())]
+    {
+      desired.gateways.get_mut("edge").unwrap().spec.image = old_img;
+      let mut b_err = Builder::default();
+      let err = gateway_items(
+        &mut b_err,
+        &snap,
+        (&current, &net),
+        (&desired, &net),
+        &status,
+        &crate::hub::Hub::default(),
+      )
+      .unwrap_err();
+      assert_eq!(err.code, ErrorCode::InvalidInput);
+      assert!(err.message.contains("2.11.9-14"));
+      assert!(err.suggest.iter().any(|s| {
+        s.contains("wharf gateway update edge --tag 2.11.9-14")
+      }));
+    }
+
+    // 升级到 2.11.9-14 后计划正常通过。
+    desired.gateways.get_mut("edge").unwrap().spec.image =
+      Some("ghcr.io/wmgx/wharf-caddy:2.11.9-14".into());
+    let mut b_ok = Builder::default();
+    gateway_items(
+      &mut b_ok,
+      &snap,
+      (&current, &net),
+      (&desired, &net),
+      &status,
+      &crate::hub::Hub::default(),
+    )
+    .unwrap();
+    assert!(b_ok.items.iter().any(|i| i.address == "gateway/edge"));
   }
 }
 

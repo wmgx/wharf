@@ -847,8 +847,11 @@ pub async fn freeze(
     normal_recreated: false,
   };
   cutover::validate_gateways(&s, &snap, &pending).await?;
-  let needs_gate =
-    snap.world.routes.values().any(|row| row.spec.uses_gate());
+  let needs_gate = snap
+    .world
+    .routes
+    .values()
+    .any(|row| row.spec.uses_gate() || row.spec.uses_inject_auth());
   let status = pending.status.clone();
   let request_source = crate::login::source(peer.ip(), &headers);
   let detail = format!(

@@ -805,6 +805,10 @@ impl World {
           }
           normalize_runtime_options(&mut spec)?;
           normalize_display_metadata(&mut spec)?;
+          wharf_api_types::spec::normalize_service_links(
+            name,
+            &mut spec.links,
+          )?;
           if let Source::Compose {
             content: Some(content),
             ..
@@ -1660,6 +1664,7 @@ impl World {
       || route.mask_5xx
       || !route.well_known.is_empty()
       || route.cors.is_some()
+      || route.inject.is_some()
       || route.offline
       || route.offline_page.is_some()
     {
@@ -1705,6 +1710,16 @@ impl World {
   ) -> Result<(), ApiError> {
     let bad =
       |m: String| Err(ApiError::invalid(format!("路由 {host}：{m}")));
+    if route.inject.is_some()
+      && self.route_gateways(route).iter().any(|name| {
+        self
+          .gateways
+          .get(*name)
+          .is_some_and(|g| g.spec.kind != GatewayKind::Caddy)
+      })
+    {
+      return bad("网页脚本注入只支持 caddy 网关".into());
+    }
     if route.has_caddy_route_rules()
       && self.route_gateways(route).iter().any(|name| {
         self
@@ -1799,7 +1814,10 @@ impl World {
     }
     let mut seen_internal = BTreeSet::new();
     for path in &route.internal_paths {
-      if let Err(msg) = validate_route_path(path) {
+      // 整站仅内网只接受 `/*`，紧急关门靠它关闭公网访问。
+      if path != "/*"
+        && let Err(msg) = validate_route_path(path)
+      {
         return bad(format!("内网限定路径 {path}：{msg}"));
       }
       if !seen_internal.insert(path.as_str()) {
@@ -1904,6 +1922,9 @@ impl World {
     if let Some(cors) = &route.cors {
       validate_route_cors(host, cors)?;
     }
+    if let Some(inject) = &route.inject {
+      crate::caddy_validate::validate_route_inject(host, inject)?;
+    }
     Ok(())
   }
 
@@ -1916,6 +1937,14 @@ impl World {
   pub fn validate_against(
     &self,
     current: &Self,
+  ) -> Result<(), ApiError> {
+    self.validate_against_rename(current, None)
+  }
+
+  pub(crate) fn validate_against_rename(
+    &self,
+    current: &Self,
+    rename: Option<(&str, &str)>,
   ) -> Result<(), ApiError> {
     crate::oidc::validate_names(self)?;
     crate::secret_policy::validate_world(self)?;
@@ -2005,6 +2034,29 @@ impl World {
       }
     }
     crate::shared_volumes::validate_world(self)?;
+    for (name, row) in &self.services {
+      let previous_name = match rename {
+        Some((from, to)) if name == to => from,
+        _ => name.as_str(),
+      };
+      for target in row.spec.links.keys() {
+        if !self.services.contains_key(target) {
+          let preexisting = current
+            .services
+            .get(previous_name)
+            .is_some_and(|old| old.spec.links.contains_key(target));
+          if !preexisting {
+            return Err(
+              ApiError::invalid(format!(
+                "服务 {name} 声明关联的目标服务 {target} 不存在"
+              ))
+              .with_hint("确认目标服务名，或先部署目标服务")
+              .suggest("wharf service list"),
+            );
+          }
+        }
+      }
+    }
     crate::named_networks::validate_world(self)?;
     for (name, app) in &self.edge_apps {
       crate::edge::validate_app(self, name, &app.spec)?;
@@ -4219,6 +4271,7 @@ fn validate_service(
   crate::shared_volumes::validate_service(name, spec)?;
   crate::data::validate_extra_logs(name, spec)?;
   wharf_api_types::spec::validate_wait_for(spec)?;
+  wharf_api_types::spec::validate_service_links(name, &spec.links)?;
   if let Some(schedule) = &spec.restart_schedule {
     crate::tasks::restart_schedule::validate(schedule)?;
   }
@@ -5212,6 +5265,7 @@ mod tests {
       group: None,
       hidden: false,
       primary_domain: None,
+      links: Default::default(),
       server: server.into(),
       source: Source::Image("traefik/whoami".into()),
       ports: vec![PortSpec {

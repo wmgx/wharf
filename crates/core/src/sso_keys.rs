@@ -73,7 +73,7 @@ async fn build_status(
       continue;
     }
     let has_gate = snap.world.routes.values().any(|r| {
-      r.spec.uses_gate()
+      (r.spec.uses_gate() || r.spec.uses_inject_auth())
         && snap.world.route_gateways(&r.spec).contains(&name.as_str())
     });
     if !has_gate {
@@ -620,5 +620,112 @@ mod tests {
     .unwrap();
     assert!(!imm_gate.status.gate.in_grace);
     assert!(imm_gate.revoked);
+  }
+
+  #[tokio::test]
+  async fn gate_key_rotation_lists_inject_auth_only_gateway_for_sync()
+  {
+    let _lock = TEST_LOCK.lock().await;
+    let _oidc_lock =
+      crate::oidc::extra_tests::OIDC_TEST_LOCK.lock().await;
+    reset_memory();
+    let state = test_state();
+    state
+      .db
+      .call_credentials(|c, key| {
+        let now = now_ms();
+        crate::gate::sync_key_cache_from_conn(c, key, now)?;
+        crate::oidc::sync_ring_from_conn(c, key, now)?;
+        for (kind, name, spec) in [
+          ("server", "s1", json!({"public_ip": "203.0.113.10"})),
+          (
+            "gateway",
+            "edge",
+            json!({
+              "kind": "caddy",
+              "server": "s1",
+              "default": true,
+              "image": "ghcr.io/wmgx/wharf-caddy:2.11.9-14"
+            }),
+          ),
+          (
+            "gateway",
+            "plain",
+            json!({
+              "kind": "caddy",
+              "server": "s1",
+              "http_port": 8080
+            }),
+          ),
+          (
+            "route",
+            "blog.example.test",
+            json!({
+              "hostname": "blog.example.test",
+              "upstream": "127.0.0.1:8080",
+              "gateway": "edge",
+              "inject": {
+                "js": "console.log('admin');",
+                "paths": ["/login"],
+                "auth_only": true
+              }
+            }),
+          ),
+          (
+            "route",
+            "pub.example.test",
+            json!({
+              "hostname": "pub.example.test",
+              "upstream": "127.0.0.1:8081",
+              "gateway": "plain"
+            }),
+          ),
+        ] {
+          db::apply_write(
+            c,
+            &db::Write::Upsert {
+              kind: kind.into(),
+              name: name.into(),
+              spec,
+              meta: json!({}),
+            },
+          )?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let old_pub = state
+      .db
+      .call_credentials(|c, key| Ok(gate_public_from_db(c, key)))
+      .await
+      .unwrap();
+
+    let rot = crate::gate::with_test_render_context(
+      &old_pub,
+      "https://core.example.test",
+      async {
+        rotate(
+          State(state.clone()),
+          auth(false),
+          ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+          HeaderMap::new(),
+          Json(SsoRotateKeysRequest {
+            target: SsoKeyTarget::Gate,
+            grace_secs: Some(3600),
+            immediate: false,
+            finalize: false,
+          }),
+        )
+        .await
+        .unwrap()
+        .0
+      },
+    )
+    .await;
+
+    assert_eq!(rot.status.gateways_need_sync, ["edge"]);
+    assert!(rot.next.as_deref().is_some_and(|n| n.contains("edge")));
   }
 }

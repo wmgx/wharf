@@ -133,6 +133,10 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::BookmarkView>();
   let _ = generator.subschema_for::<spec::Change>();
   let _ = generator.subschema_for::<plan::Impact>();
+  let _ = generator.subschema_for::<plan::PlanImpactScope>();
+  let _ = generator.subschema_for::<plan::PreflightCheck>();
+  let _ = generator.subschema_for::<plan::PreflightLevel>();
+  let _ = generator.subschema_for::<plan::PreflightFinding>();
   let _ = generator.subschema_for::<plan::PlanItem>();
   let _ = generator.subschema_for::<plan::Plan>();
   let _ = generator.subschema_for::<plan::PlanSummary>();

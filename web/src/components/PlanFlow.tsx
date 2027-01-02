@@ -256,10 +256,11 @@ export function PlanFlow({
     hasActiveArmed,
   );
   const allConfirmed = needs.every((a) => confirmed.has(a));
+  const hasPreflightBlockers = !plan?.preflight_exempt && (plan?.preflight ?? []).some((f) => f.level === "will_fail");
   const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
   const apply = async () => {
-    if (!plan || applying || applyLocked) return;
+    if (!plan || applying || applyLocked || (!noteDirty && hasPreflightBlockers)) return;
     setApplying(true);
     setError(null);
     setReplanNotice(null);
@@ -488,18 +489,20 @@ export function PlanFlow({
               {undoPlanId || changes?.length === 0 ? "返回执行记录" : "返回修改"}
             </Button>
           )}
-          {!!error && !applyLocked && !preparedPlan && (
+          {(!!error || hasPreflightBlockers) && !applyLocked && !preparedPlan && (
             <Button variant={plan ? "outline" : "default"} disabled={applying} onClick={() => requestPlan(noteText.trim() || undefined)}>
               {plan ? "重新规划" : "重试生成计划"}
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
-            <Button variant={forceRemove ? "destructive" : "default"} disabled={applying || applyLocked || (!noteDirty && !allConfirmed)} onClick={apply}>
+            <Button variant={forceRemove ? "destructive" : "default"} disabled={applying || applyLocked || (!noteDirty && (hasPreflightBlockers || !allConfirmed))} onClick={apply}>
               {applying
                 ? "提交中…"
                 : noteDirty
                   ? "更新备注并重新预览"
-                  : undoPlanId
+                  : hasPreflightBlockers
+                    ? "校验阻断"
+                    : undoPlanId
                     ? "确认回滚"
                     : forceRemove
                       ? "确认强制移除"
@@ -807,6 +810,8 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
   const [risk, setRisk] = useState("");
   const needs = plan.needs_confirm ?? [];
   const notes = plan.notes ?? [];
+  const scope = plan.impact_scope;
+  const targets = plan.targets ?? [];
   const toggle = (a: string) => {
     const next = new Set(confirmed);
     if (next.has(a)) next.delete(a);
@@ -819,6 +824,41 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
         onCancel={() => setRisk("")} onConfirm={() => { toggle(risk); setRisk(""); }}>
         {plan.items.find((item) => item.address === risk)?.reason}
       </ConfirmDialog>
+      {targets.length > 0 && (
+        <div className="text-xs text-muted-foreground">
+          目标：<span className="font-mono text-foreground">{targets.map(formatPlanAddress).join("、")}</span>
+        </div>
+      )}
+      {scope && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-muted-foreground">影响范围</div>
+          <div className="rounded-lg border divide-y bg-card text-xs">
+            {(scope.disrupted_services?.length ?? 0) > 0 && (
+              <div className="px-3 py-2">
+                <span className="text-muted-foreground">重建/中断服务：</span>
+                <span className="font-mono">{scope.disrupted_services!.join("、")}</span>
+              </div>
+            )}
+            {(scope.affected_domains?.length ?? 0) > 0 && (
+              <div className="px-3 py-2">
+                <span className="text-muted-foreground">受影响域名：</span>
+                <span className="font-mono">{scope.affected_domains!.join("、")}</span>
+              </div>
+            )}
+            {((scope.downstream_services?.length ?? 0) > 0 || !!scope.hidden_downstream_services) && (
+              <div className="px-3 py-2">
+                <span className="text-muted-foreground">下游关联服务：</span>
+                <span className="font-mono">{scope.downstream_services?.join("、")}</span>
+                {!!scope.hidden_downstream_services && (
+                  <span className="text-muted-foreground">
+                    {(scope.downstream_services?.length ?? 0) > 0 ? "，" : ""}另有 {scope.hidden_downstream_services} 个不可见
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {notes.length > 0 && (
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-muted-foreground">相关备注</div>
@@ -846,7 +886,20 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                   <span className="ml-2 font-sans text-xs text-muted-foreground">{PLAN_LAYER_LABELS[it.layer] ?? it.layer}</span>
                 </div>
                 <div className="text-xs text-muted-foreground">{it.reason}</div>
+                {it.auto_included_reason && (
+                  <div className="text-xs text-muted-foreground">自动包含：{it.auto_included_reason}</div>
+                )}
                 {(it.changes?.length ?? 0) > 0 && <Changes changes={it.changes!} />}
+                {!needs.includes(it.address) && ((it.dependents?.length ?? 0) > 0 || !!it.hidden_dependents) && (
+                  <ul className="mt-1 text-xs text-muted-foreground">
+                    {it.dependents?.map((dep) => (
+                      <li key={JSON.stringify([dep.address, dep.kind, dep.field])}>
+                        <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}{dep.note ? `（${dep.note}）` : ""}
+                      </li>
+                    ))}
+                    {!!it.hidden_dependents && <li>{it.hidden_dependents} 项不可见</li>}
+                  </ul>
+                )}
               </div>
               <div className="flex shrink-0 gap-1">
                 {(it.impacts ?? []).map((k) =>
@@ -881,7 +934,7 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                     <ul className="ml-6 mt-1 text-xs text-muted-foreground">
                       {affected.dependents?.map((dep) => (
                         <li key={JSON.stringify([dep.address, dep.kind, dep.field])}>
-                          <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}
+                          <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}{dep.note ? `（${dep.note}）` : ""}
                         </li>
                       ))}
                       {!!affected.hidden_dependents && <li>{affected.hidden_dependents} 项不可见</li>}
@@ -893,7 +946,57 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
           </div>
         </div>
       )}
+      <PreflightFindings plan={plan} />
       <Warnings plan={plan} showAll={showAllWarnings} />
+    </div>
+  );
+}
+
+const PREFLIGHT_LEVEL: Record<string, { text: string; cls: string }> = {
+  will_fail: { text: "会失败", cls: "bg-destructive/10 text-destructive" },
+  may_fail: { text: "可能失败", cls: "bg-warning/10 text-warning" },
+  unchecked: { text: "未检查", cls: "bg-muted text-muted-foreground" },
+};
+
+const PREFLIGHT_CHECK: Record<string, string> = {
+  image: "镜像",
+  port: "端口",
+  disk: "磁盘",
+  mount: "挂载",
+  compose: "Compose",
+};
+
+function PreflightFindings({ plan }: { plan: Plan }) {
+  const items = plan.preflight ?? [];
+  if (!items.length && !plan.preflight_timed_out) return null;
+  const blocked = !plan.preflight_exempt && items.some((f) => f.level === "will_fail");
+  return (
+    <div className={cn("rounded-lg border p-3 text-xs space-y-2", blocked ? "border-destructive/40 bg-destructive/5" : "border-border bg-card")}>
+      <div className="flex items-center justify-between gap-2 font-medium">
+        <span>空跑校验{blocked ? " · 已阻断" : ""}</span>
+        {plan.preflight_timed_out && <span className="text-warning">总超时 · 部分结果</span>}
+      </div>
+      {items.length > 0 && (
+        <div className="divide-y rounded-md border bg-background">
+          {items.map((f, i) => {
+            const lv = PREFLIGHT_LEVEL[f.level] ?? PREFLIGHT_LEVEL.unchecked;
+            return (
+              <div key={`${f.address}-${f.check}-${f.level}-${i}`} className="flex items-start gap-2 px-2.5 py-2">
+                <Badge variant="outline" className={cn("border-transparent shrink-0", lv.cls)}>
+                  {lv.text}
+                </Badge>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-mono text-[11px] text-muted-foreground">
+                    {PREFLIGHT_CHECK[f.check] ?? f.check} · {formatPlanAddress(f.address)}
+                    {f.server ? ` @${f.server}` : ""}
+                  </div>
+                  <div className="text-foreground break-words">{f.message}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

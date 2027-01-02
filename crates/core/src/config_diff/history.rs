@@ -62,6 +62,15 @@ pub(super) enum Reconstructed {
   Unknown(String),
 }
 
+impl Reconstructed {
+  /// 受限令牌看不到指向范围外服务的关联。
+  pub(super) fn hide_links(&mut self, allowed: &BTreeSet<String>) {
+    if let Self::Present(Content::Service { spec, .. }, _) = self {
+      crate::scope_filter::filter_service_spec_links(allowed, spec);
+    }
+  }
+}
+
 pub(super) struct ReconstructCtx<'a> {
   pub(super) conn: &'a Connection,
   pub(super) world: &'a World,

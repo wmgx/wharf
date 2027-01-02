@@ -2177,3 +2177,94 @@ pub struct CoreMoveControlResult {
   pub container_id: Option<String>,
   pub rolled_back: bool,
 }
+
+/// 计划空跑只读预检请求（发往支持 `plan_preflight_v1` 的 agent）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanPreflightJob {
+  #[serde(default)]
+  pub check_ports: bool,
+  #[serde(default)]
+  pub check_disk: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mount_paths: Vec<PreflightMountPath>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub compose_checks: Vec<PreflightComposeCheck>,
+}
+
+/// 需要校验的宿主机目录/挂载类型。
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightMountKind {
+  /// 外部挂载目录（VolumeSpec.host_path）：必须已存在、为目录且无符号链接。
+  ExternalDir,
+  /// 受管目录（`/srv/<service>/...`）：`/srv` 须存在，已有路径组件不得为文件或符号链接。
+  ManagedDir,
+  /// Compose 原始绝对路径挂载：检查宿主机路径是否存在。
+  ComposeBind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightMountPath {
+  pub address: String,
+  pub path: String,
+  pub kind: PreflightMountKind,
+  /// 是否要求路径在当前时刻已存在（Compose 的只读或 `create_host_path: false` 挂载）。
+  #[serde(default)]
+  pub must_exist: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightComposeCheck {
+  pub address: String,
+  pub project: String,
+  pub compose: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanPreflightResult {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub listens: Option<Vec<Listen>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ports_error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub disk: Option<crate::agent::Disk>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub docker_disk: Option<crate::agent::Disk>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mounts: Vec<PreflightMountResult>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub compose: Vec<PreflightComposeResult>,
+}
+
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightMountState {
+  Ok,
+  Missing,
+  NotDir,
+  Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightMountResult {
+  pub address: String,
+  pub path: String,
+  pub kind: PreflightMountKind,
+  #[serde(default)]
+  pub must_exist: bool,
+  pub state: PreflightMountState,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightComposeResult {
+  pub address: String,
+  pub ok: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}

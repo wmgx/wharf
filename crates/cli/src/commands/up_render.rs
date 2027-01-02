@@ -280,7 +280,10 @@ pub(crate) fn manifest_from_service(
     env: (!safe_env.is_empty()).then_some(safe_env),
     volumes: (!service.spec.volumes.is_empty())
       .then(|| service.spec.volumes.clone()),
+    links: (!service.spec.links.is_empty())
+      .then(|| service.spec.links.clone()),
     routes: (!routes.is_empty()).then_some(routes),
+    verify: None,
   };
 
   Ok(ReverseBuild {
@@ -361,11 +364,18 @@ pub(crate) fn render_init_toml(
      # [[volumes]]\n\
      # name = \"data\"\n\
      # target = \"/data\"\n\n\
+     # [links]\n\
+     # db = \"管理面板里填的上游地址\"\n\n\
      # [[routes]]\n\
      # hostname = \"{name}.example.test\"\n\
      # port = \"http\"\n\
      # [routes.sso]\n\
-     # mode = \"gate\"\n"
+     # mode = \"gate\"\n\n\
+     # [verify]\n\
+     # timeout = \"60s\"\n\
+     # path = \"/health\"\n\
+     # status = 200\n\
+     # keyword = \"ok\"\n"
   ))
 }
 

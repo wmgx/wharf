@@ -9,7 +9,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils";
 import type { SecretView } from "@/types";
 
-export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy" | "json";
+export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy" | "json" | "js";
 
 const C = {
   comment: "text-muted-foreground/80 italic",
@@ -76,6 +76,19 @@ const RULES: Record<Lang, { lineStart?: Rule[]; inline: Rule[] }> = {
       SECRET,
       BOOL,
       [/-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y, "number"],
+    ],
+  },
+  js: {
+    inline: [
+      [/\/\/.*/y, "comment"],
+      [/\/\*[\s\S]*?\*\//y, "comment"],
+      [/`(?:\\.|[^`\\])*`/y, "string"],
+      STRING,
+      [
+        /\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|async|await|try|catch|finally|throw|new|typeof|instanceof|in|of|class|export|import|from|default|true|false|null|undefined)\b/y,
+        "keyword",
+      ],
+      [/-?\b\d+(?:\.\d+)?\b/y, "number"],
     ],
   },
 };

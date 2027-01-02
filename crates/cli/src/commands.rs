@@ -50,10 +50,15 @@ pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
 pub(crate) mod passkeys;
+pub(crate) mod plan_target;
 pub(crate) mod route_advanced;
 pub(crate) mod route_explain;
+pub(crate) mod route_inject;
 pub(crate) mod route_rules;
+pub(crate) mod service_link;
 pub(crate) mod up;
+pub(crate) mod verify;
+pub(crate) mod waste;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -540,6 +545,7 @@ async fn dispatch_command(
       crate::public_service::run(c, cmd, j).await
     }
     Command::Up(args) => up::run(c, args, j).await,
+    Command::Verify(args) => verify::run(c, args, j).await,
     Command::Deploy {
       dir,
       name,
@@ -685,6 +691,7 @@ async fn dispatch_command(
     }
     Command::Tree(args) => crate::catalog::tree(c, args, j).await,
     Command::Lint(args) => crate::lint_cmd::run(c, args, j).await,
+    Command::Waste(args) => waste::run(c, args, j).await,
     Command::Search(args) => crate::catalog::search(c, args, j).await,
     Command::Defaults(args) => {
       crate::defaults::run(c, *args, j).await
@@ -1404,6 +1411,7 @@ async fn dispatch_command(
       file,
       partial,
       no_defaults,
+      target,
       apply,
     } => {
       if let Some(cmd) = cmd {
@@ -1411,6 +1419,7 @@ async fn dispatch_command(
         if file.is_some()
           || partial
           || no_defaults
+          || !target.is_empty()
           || apply.brief
           || apply.dns_verify.mode().is_some()
         {
@@ -1421,37 +1430,12 @@ async fn dispatch_command(
         }
         return crate::plan_cmd::run(c, cmd, j).await;
       }
-      let req = match file {
-        Some(path) => {
-          let fleet = fleet::load(&path)?;
-          // 完整状态里一定有服务器；没有多半是局部导出的文件，按完整状态会删掉其余一切。
-          if !partial && fleet.servers.is_empty() {
-            return Err(
-              ApiError::invalid(format!(
-                "{} 里没有服务器，像是局部的意图文件；按完整期望状态计划会删掉文件里没写的服务、网关和路由",
-                path.display()
-              ))
-              .with_hint("只改文件里写到的对象：加 --partial")
-              .suggest(format!("wharf plan -f {} --partial", path.display()))
-              .into(),
-            );
-          }
-          if partial {
-            PlanRequest {
-              partial: Some(fleet),
-              no_defaults,
-              ..Default::default()
-            }
-          } else {
-            PlanRequest {
-              fleet: Some(fleet),
-              no_defaults,
-              ..Default::default()
-            }
-          }
-        }
-        None => PlanRequest::default(),
-      };
+      let req = plan_target::build_request(
+        file,
+        partial,
+        no_defaults,
+        target,
+      )?;
       plan_and_maybe_apply(c, req, apply, j).await
     }
     Command::Apply {
@@ -1712,6 +1696,53 @@ pub(crate) async fn apply_prepared_plan(
   finish_prepared_plan(c, plan, flags, j, None, context).await
 }
 
+/// 执行准备好的计划并返回 `(plan, run, armed)`；预览或无变化时直接输出并返回 `Ok(None)`。
+pub(crate) async fn run_prepared_plan(
+  c: &Client,
+  plan: Plan,
+  flags: ApplyFlags,
+  j: bool,
+  context: Option<(&str, serde_json::Value)>,
+) -> CliResult<Option<(Plan, Run, bool)>> {
+  if !flags.apply || plan.items.is_empty() {
+    finish_prepared_plan(c, plan, flags, j, None, context).await?;
+    return Ok(None);
+  }
+  let verify_before_dns = flags.dns_verify.mode();
+  let missing: Vec<&String> = plan
+    .needs_confirm
+    .iter()
+    .filter(|a| !flags.confirm.contains(a))
+    .collect();
+  if !missing.is_empty() {
+    finish_prepared_plan(c, plan, flags, j, None, context).await?;
+    return Ok(None);
+  }
+  if !j && !print::is_quiet() {
+    print::plan_with(&plan, false);
+  }
+  let confirm_within_secs = crate::exec_guard::parse_confirm_within(
+    flags.confirm_within.as_deref(),
+  )?;
+  let wait_lock_secs =
+    crate::exec_guard::validate_wait_lock(flags.wait_lock)?;
+  let armed = confirm_within_secs.is_some();
+  let req = ApplyRequest {
+    plan_id: plan.plan_id.clone(),
+    confirm: flags.confirm,
+    skip_snapshot: false,
+    verify_before_dns,
+    confirm_within_secs,
+    wait_lock_secs,
+  };
+  let resp: ApplyResponse = c.post("/api/apply", &req).await?;
+  let mut run = wait_run(c, &resp.run_id, j, &[]).await?;
+  if flags.brief {
+    crate::plan_cmd::compact_run(&mut run);
+  }
+  Ok(Some((plan, run, armed)))
+}
+
 async fn finish_prepared_plan(
   c: &Client,
   plan: Plan,
@@ -1734,6 +1765,44 @@ async fn finish_prepared_plan(
       out(j, &plan, print::plan);
     }
     return Ok(());
+  }
+  if plan.has_preflight_blockers() {
+    if !j && !print::is_quiet() {
+      print::plan(&plan);
+    }
+    let blockers: Vec<_> = plan
+      .preflight
+      .iter()
+      .filter(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      })
+      .collect();
+    let summary = blockers
+      .iter()
+      .take(3)
+      .map(|item| item.message.as_str())
+      .collect::<Vec<_>>()
+      .join("；");
+    let mut err = ApiError::new(
+      ErrorCode::Conflict,
+      format!(
+        "计划空跑校验发现确定会失败的问题，已阻止执行：{summary}"
+      ),
+    )
+    .with_hint("修正上述问题后重新生成计划再执行")
+    .with_details(json!({
+      "plan_id": plan.plan_id,
+      "preflight": blockers,
+    }));
+    if let Some((key, value)) = context {
+      let mut details = err
+        .details
+        .take()
+        .unwrap_or_else(|| json!({"plan_id": plan.plan_id}));
+      details[key] = value;
+      err = err.with_details(details);
+    }
+    return Err(err.into());
   }
   let verify_before_dns = flags.dns_verify.mode();
   let missing: Vec<&String> = plan
@@ -3666,6 +3735,7 @@ async fn service(
   j: bool,
 ) -> CliResult<()> {
   match cmd {
+    ServiceCmd::Link(args) => service_link::run(c, args, j).await,
     ServiceCmd::Probe(args) => {
       crate::probe::service(c, args, j).await
     }
@@ -5081,6 +5151,7 @@ async fn service(
             group: None,
             hidden: false,
             primary_domain: None,
+            links: Default::default(),
           }
         }
       };
@@ -7686,6 +7757,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     }
     RouteCmd::Bearer(args) => {
       route_advanced::run_bearer(c, *args, j).await
+    }
+    RouteCmd::Inject(args) => {
+      route_inject::run_inject(c, *args, j).await
     }
     RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {

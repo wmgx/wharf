@@ -156,7 +156,7 @@ pub(crate) async fn standard_plan(
   query: BriefQuery,
   audit: crate::audit::AuditSlot,
   cli_version: Option<u32>,
-  req: PlanRequest,
+  mut req: PlanRequest,
 ) -> ApiResult<Plan> {
   if let Err(error) =
     planner::require_plan_request(&s, &auth, &req).await
@@ -201,6 +201,11 @@ pub(crate) async fn standard_plan(
     audit.skip_record();
     return Err(error.into());
   }
+  crate::token_scope::preserve_hidden_service_links(
+    &auth,
+    &snap.world,
+    &mut req,
+  );
   if req.changes.iter().any(|change| {
     matches!(
       change,
@@ -244,6 +249,14 @@ pub(crate) async fn standard_plan(
         })
         .flatten()
     }));
+  }
+  let mut visible_servers = std::collections::BTreeSet::new();
+  if let Some(services) = &auth.services {
+    for name in services {
+      if let Some(row) = snap.world.services.get(name) {
+        visible_servers.insert(row.spec.server.clone());
+      }
+    }
   }
   let planned = if req.service_action.is_some() {
     planner::make_service_action_plan(
@@ -305,10 +318,35 @@ pub(crate) async fn standard_plan(
     auth.services.as_ref(),
     &visible_routes,
   );
+  crate::service_links::project_warnings(
+    &mut plan,
+    auth.services.as_ref(),
+  );
+  crate::planner::impact_scope::project(
+    &mut plan,
+    auth.services.as_ref(),
+    &visible_routes,
+  );
+  crate::service_links::project_plan_links(
+    &mut plan,
+    auth.services.as_ref(),
+  );
   crate::brief::project_plan_notes(
     &mut plan,
     auth.services.as_ref(),
     &visible_routes,
+  );
+  if let Some(services) = auth.services.as_ref() {
+    crate::plan_preflight::extend_visible_servers_from_plan(
+      &mut visible_servers,
+      &plan,
+      services,
+    );
+  }
+  crate::plan_preflight::project_scoped(
+    &mut plan,
+    auth.services.as_ref(),
+    auth.services.as_ref().map(|_| &visible_servers),
   );
   crate::token_scope::redact_plan_baseline(
     &auth,

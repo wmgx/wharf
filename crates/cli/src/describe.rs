@@ -175,6 +175,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         "core move" => json!(["admin", "host", "confirm"]),
         "data push" => json!(["exec"]),
         "server rm" => json!(["admin"]),
+        "route inject" => json!(["admin", "apply"]),
         "service env sync" => json!(["plan", "apply"]),
         _ => json!(["apply"]),
       };
@@ -501,6 +502,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "route cors"
       | "route well-known"
       | "route bearer"
+      | "route inject"
       | "route add"
       | "alert set"
       | "alert options"
@@ -533,7 +535,9 @@ fn effect(
     "ssh" | "ssh proxy" => return ("direct", &["exec", "host"]),
     "ssh setup" => return ("direct", &["read"]),
     "x" => return ("direct", &["use"]),
-    "service actions" => return ("plan", &["plan", "admin"]),
+    "service actions" | "route inject" => {
+      return ("plan", &["plan", "admin"]);
+    }
     "backup maintenance" => return ("read", &["read"]),
     "backup check" => return ("direct", &["read", "plan"]),
     "backup migrate" => return ("direct", &["admin"]),
@@ -764,6 +768,7 @@ fn effect(
       | "schedule"
       | "whoami"
       | "doctor"
+      | "verify"
       | "metrics"
       | "data"
       | "egress"
@@ -788,6 +793,7 @@ fn effect(
       | "service render"
       | "service inspect"
       | "service env live"
+      | "service link"
       | "service history"
       | "service timeline"
       | "server exposure"
@@ -815,6 +821,7 @@ fn effect(
       | "tree"
       | "search"
       | "lint"
+      | "waste"
       | "config"
       | "config get"
       | "secret refs"
@@ -881,7 +888,7 @@ fn effect(
 fn returns(command: &str) -> Option<&'static str> {
   Some(match command {
     "x" => "action_list",
-    "service actions" => "plan",
+    "service actions" | "route inject" => "plan",
     "export" => "fleet",
     "data pull" => "data-pull-summary",
     "data push" => "data-push-plan",
@@ -959,6 +966,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "gate pass list" => "gate_pass",
     "gate pass add" => "gate_pass_created",
     "doctor" => "doctor",
+    "verify" => "verify",
     "network" => "network",
     "data" => "data",
     "data cleanup" => "data_cleanup",
@@ -1030,12 +1038,15 @@ fn returns(command: &str) -> Option<&'static str> {
     "tree" => "tree",
     "search" => "search",
     "lint" => "lint",
+    "waste" => "waste",
     "defaults" | "config" | "config list" | "config get"
     | "config set" | "config unset" => "config",
     "secret import" => "secret_import",
     "service env" | "service env list" => "service_env",
     "service env live" => "service_env_live",
     "service env sync" => "service_env_sync",
+    "service link" | "service link list" => "service_link",
+    "service link add" | "service link rm" => "plan",
     "egress log" => "egress_log",
     "task artifacts" => "task_artifacts",
     "token list" => "token",
@@ -1736,6 +1747,7 @@ mod view_meta_tests {
     }
     for (name, perm, schema) in [
       ("wharf inspect capacity", "read", "capacity"),
+      ("wharf waste", "read", "waste"),
       ("wharf server disk", "read", "server_disk"),
       ("wharf inspect uptime", "read", "uptime"),
       ("wharf inspect events", "read", "events"),
@@ -1830,6 +1842,13 @@ mod view_meta_tests {
       up_cmd["flag_variants"]["--apply"]["returns"],
       "up_run"
     );
+    let verify_cmd = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf verify")
+      .unwrap();
+    assert_eq!(verify_cmd["effect"], "read");
+    assert_eq!(verify_cmd["perms"], serde_json::json!(["read"]));
+    assert_eq!(verify_cmd["returns"], "verify");
   }
 
   #[test]

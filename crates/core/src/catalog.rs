@@ -375,12 +375,16 @@ pub(crate) fn direct_dependents_with_pubsvc(
 ) -> std::collections::BTreeSet<wharf_api_types::plan::Dependent> {
   use wharf_api_types::plan::{Dependent, DependentDisposition};
   let mut out = std::collections::BTreeSet::new();
-  let mut add = |address: String, kind: &str, field: String| {
+  let mut add = |address: String,
+                 kind: &str,
+                 field: String,
+                 note: Option<String>| {
     out.insert(Dependent {
       address,
       kind: kind.into(),
       field,
       disposition: DependentDisposition::Retained,
+      note,
     });
   };
   for (service, row) in &world.services {
@@ -393,7 +397,7 @@ pub(crate) fn direct_dependents_with_pubsvc(
         .filter_map(parse_service_ref)
         .any(|r| r.service == target)
       {
-        add(address.clone(), "service_ref", field);
+        add(address.clone(), "service_ref", field, None);
       }
     }
     for v in &row.spec.volumes {
@@ -407,19 +411,33 @@ pub(crate) fn direct_dependents_with_pubsvc(
           address.clone(),
           "shared_volume",
           format!("volume:{}", v.name),
+          None,
         );
       }
     }
     for (key, wait) in &row.spec.wait_for {
       if wait.service() == Some(target) {
-        add(address.clone(), "wait_for", format!("wait_for.{key}"));
+        add(
+          address.clone(),
+          "wait_for",
+          format!("wait_for.{key}"),
+          None,
+        );
       }
+    }
+    if let Some(remark) = row.spec.links.get(target) {
+      add(
+        address.clone(),
+        "service_link",
+        format!("links.{target}"),
+        (!remark.is_empty()).then(|| remark.clone()),
+      );
     }
   }
   for (host, row) in &world.routes {
     let address = format!("route/{host}");
     if row.spec.service == target {
-      add(address.clone(), "route_target", "service".into());
+      add(address.clone(), "route_target", "service".into(), None);
     }
     for path in &row.spec.paths {
       if path.service.as_deref() == Some(target) {
@@ -427,6 +445,7 @@ pub(crate) fn direct_dependents_with_pubsvc(
           address.clone(),
           "route_target",
           format!("paths[{}]", path.path),
+          None,
         );
       }
     }
@@ -438,6 +457,7 @@ pub(crate) fn direct_dependents_with_pubsvc(
           format!("gateway/{name}"),
           "layer4",
           format!("layer4:{}", rule.listen),
+          None,
         );
       }
     }
@@ -450,6 +470,7 @@ pub(crate) fn direct_dependents_with_pubsvc(
             format!("service/{}", b.service),
             "public_service",
             format!("pubsvc:{}", ps.name),
+            None,
           );
         }
       }
@@ -486,6 +507,31 @@ fn collect_refs(
     .flatten();
   let name = route_name.as_deref().unwrap_or(name);
   let mut hits = Vec::new();
+  if kind == "service" {
+    for dep in direct_dependents_with_pubsvc(
+      world,
+      &snap.public_services,
+      &snap.public_service_bindings,
+      name,
+    ) {
+      if dep.kind == "service_link" && !visible(scope, name) {
+        continue;
+      }
+      if scope.is_none_or(|allowed| {
+        dependent_visible(world, allowed, &dep.address)
+      }) && let Some((dep_kind, resource)) =
+        dep.address.split_once('/')
+      {
+        hits.push(RefHit {
+          kind: dep_kind.into(),
+          name: resource.into(),
+          field: dep.field,
+          relation: dep.kind,
+          detail: dep.note,
+        });
+      }
+    }
+  }
   let mut add =
     |kind: &str, name: &str, field: &str, relation: &str| {
       hits.push(RefHit {
@@ -496,31 +542,10 @@ fn collect_refs(
         detail: None,
       });
     };
-  if kind == "service" {
-    for dep in direct_dependents_with_pubsvc(
-      world,
-      &snap.public_services,
-      &snap.public_service_bindings,
-      name,
-    ) {
-      if scope.is_none_or(|allowed| {
-        dependent_visible(world, allowed, &dep.address)
-      }) && let Some((kind, resource)) =
-        dep.address.split_once('/')
-      {
-        add(kind, resource, &dep.field, &dep.kind);
-      }
-    }
-    if scope.is_none() {
-      for ps in snap.public_services.values() {
-        if ps.service_name() == Some(name) {
-          add(
-            "public_service",
-            &ps.name,
-            "source.service",
-            "provides",
-          );
-        }
+  if kind == "service" && scope.is_none() {
+    for ps in snap.public_services.values() {
+      if ps.service_name() == Some(name) {
+        add("public_service", &ps.name, "source.service", "provides");
       }
     }
   }
@@ -1083,6 +1108,17 @@ fn search_snapshot_with_all(
         add("service", service, &field, text);
       }
     }
+    for (target, remark) in &row.spec.links {
+      if !visible(scope, target) {
+        continue;
+      }
+      let text = if remark.is_empty() {
+        target.clone()
+      } else {
+        format!("{target} {remark}")
+      };
+      add("service", service, &format!("links.{target}"), &text);
+    }
     if scope.is_some() {
       related.extend(snap.secrets.keys().filter(|name| {
         crate::secret_policy::service_uses_secret(&row.spec, name)
@@ -1551,6 +1587,77 @@ mod tests {
     assert_eq!(limited.total, 1);
     assert_eq!(limited.hits[0].kind, "decision");
     assert_eq!(limited.hits[0].name, "dec_1");
+  }
+
+  #[test]
+  fn refs_tree_and_search_include_declared_links_and_allow_cycles() {
+    let mut snap = seeded();
+    snap
+      .world
+      .services
+      .get_mut("api")
+      .unwrap()
+      .spec
+      .links
+      .insert("db".into(), "管理面板 SQLite 上游".into());
+    snap
+      .world
+      .services
+      .get_mut("db")
+      .unwrap()
+      .spec
+      .links
+      .insert("api".into(), "回调通知".into());
+
+    let report = collect_refs(&snap, &vec![], None, "service", "db");
+    assert!(report.refs.iter().any(|h| {
+      h.kind == "service"
+        && h.name == "api"
+        && h.field == "links.db"
+        && h.relation == "service_link"
+        && h.detail.as_deref() == Some("管理面板 SQLite 上游")
+    }));
+    // spec.files 中的 [[@db]] 也在引用清单中。
+    assert!(report.refs.iter().any(|h| {
+      h.kind == "service"
+        && h.name == "api"
+        && h.field == "file:/etc/app.conf"
+        && h.relation == "service_ref"
+    }));
+
+    // 树视图处理双向循环不死循环，并带出声明关联备注。
+    let tree = build_tree(
+      &snap,
+      None,
+      &TreeQuery::default(),
+      &Default::default(),
+    )
+    .unwrap();
+    let api_node =
+      tree.routes.iter().find_map(|r| r.service.as_ref()).unwrap();
+    assert_eq!(api_node.dependencies, vec!["db"]);
+    assert!(api_node.dependency_details.iter().any(|d| {
+      d.service == "db"
+        && d.kind == "service_link"
+        && d.note.as_deref() == Some("管理面板 SQLite 上游")
+    }));
+
+    // 受限令牌隐藏范围外服务的声明关联与备注。
+    let scope = BTreeSet::from(["db".into()]);
+    let scoped_refs =
+      collect_refs(&snap, &vec![], Some(&scope), "service", "db");
+    assert!(scoped_refs.refs.is_empty());
+    let scoped_search = search_snapshot(
+      &snap,
+      &vec![],
+      Some(&scope),
+      &SearchQuery {
+        q: "SQLite".into(),
+        kind: None,
+        limit: None,
+      },
+    );
+    assert_eq!(scoped_search.total, 0);
   }
 }
 

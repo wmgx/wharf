@@ -290,6 +290,8 @@ export interface RouteSpec {
   }[];
   /** 自定义 Caddy 配置，原样插进网关里这个域名的站点块。 */
   caddy?: string;
+  /** 路由级自定义网页脚本注入（网关油猴能力）。 */
+  inject?: Gen.RouteInjectSpec | null;
 }
 
 export interface RouteView {
@@ -480,7 +482,7 @@ export type Change =
 export type Impact =
   "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public" | "privilege" | "lockout";
 
-export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service"> {
+export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service" | "auto_included_reason"> {
   id: number;
   address: string;
   layer: string;
@@ -505,6 +507,11 @@ export interface Plan {
   suggest?: string[];
   can_arm?: boolean;
   require_armed?: boolean;
+  targets?: string[];
+  impact_scope?: Gen.PlanImpactScope | null;
+  preflight?: Gen.PreflightFinding[];
+  preflight_exempt?: boolean;
+  preflight_timed_out?: boolean;
 }
 
 export interface PlanDetail extends Plan, Pick<Gen.Plan, "status" | "service_action"> {

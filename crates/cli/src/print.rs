@@ -259,12 +259,24 @@ pub fn plan_with(p: &Plan, next_step: bool) {
   if p.items.is_empty() {
     println!("没有变化，现实和配置一致。");
   } else {
-    println!(
-      "计划 {}（{} 项，{} 前有效）",
-      p.plan_id,
-      p.items.len(),
-      p.expires_at.with_timezone(&chrono::Local).format("%H:%M")
-    );
+    let expires =
+      p.expires_at.with_timezone(&chrono::Local).format("%H:%M");
+    if p.targets.is_empty() {
+      println!(
+        "计划 {}（{} 项，{} 前有效）",
+        p.plan_id,
+        p.items.len(),
+        expires
+      );
+    } else {
+      println!(
+        "计划 {}（目标：{}，{} 项，{} 前有效）",
+        p.plan_id,
+        p.targets.join("、"),
+        p.items.len(),
+        expires
+      );
+    }
     let width = p
       .items
       .iter()
@@ -293,6 +305,9 @@ pub fn plan_with(p: &Plan, next_step: bool) {
         layer(item.layer),
         item.reason,
       );
+      if let Some(why) = &item.auto_included_reason {
+        println!("      自动包含：{why}");
+      }
       if let Some(hint) = &item.hint {
         println!("      提示：{hint}");
       }
@@ -307,8 +322,13 @@ pub fn plan_with(p: &Plan, next_step: bool) {
           Removed => "本次删除",
           Stopping => "本次停止",
         };
+        let note = dep
+          .note
+          .as_deref()
+          .filter(|n| !n.is_empty())
+          .map_or_else(String::new, |n| format!("（{n}）"));
         println!(
-          "      {} {} · {disposition}",
+          "      {} {} · {disposition}{note}",
           dep.address, dep.field
         );
       }
@@ -316,6 +336,9 @@ pub fn plan_with(p: &Plan, next_step: bool) {
         println!("      {} 项不可见", item.hidden_dependents);
       }
     }
+  }
+  if let Some(scope) = &p.impact_scope {
+    crate::commands::plan_target::print_impact_scope(scope);
   }
   if !p.notes.is_empty() {
     println!("相关备注：");
@@ -327,6 +350,34 @@ pub fn plan_with(p: &Plan, next_step: bool) {
           println!("    {line}");
         }
       }
+    }
+  }
+  if !p.preflight.is_empty() || p.preflight_timed_out {
+    let suffix = if p.preflight_timed_out {
+      "（总超时，返回已完成部分）"
+    } else {
+      ""
+    };
+    println!("空跑校验{suffix}：");
+    for item in &p.preflight {
+      let loc = item
+        .server
+        .as_deref()
+        .map(|s| format!(" @{s}"))
+        .unwrap_or_default();
+      println!(
+        "  [{}][{}] {}{loc}  {}",
+        item.level.label(),
+        item.check.label(),
+        item.address,
+        item.message,
+      );
+      if let Some(hint) = &item.hint {
+        println!("      提示：{hint}");
+      }
+    }
+    if p.has_preflight_blockers() {
+      println!("存在确定会失败的校验项，已阻止执行。");
     }
   }
   for w in &p.warnings {

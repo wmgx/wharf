@@ -38,6 +38,7 @@ fn item(address: &str, action: Action) -> PlanItem {
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    auto_included_reason: None,
     hint: None,
   }
 }
@@ -152,6 +153,11 @@ fn plan_notes_respect_scope_and_compact() {
     ],
     can_arm: false,
     require_armed: false,
+    targets: vec![],
+    impact_scope: None,
+    preflight: vec![],
+    preflight_exempt: false,
+    preflight_timed_out: false,
   };
   let scope: BTreeSet<String> = ["blog".into()].into();
   let visible_routes: BTreeSet<String> =

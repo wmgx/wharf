@@ -20,7 +20,9 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("route", schema_for!(spec::RouteSpec)),
     ("change", schema_for!(spec::Change)),
     ("plan", schema_for!(plan::Plan)),
+    ("plan_impact_scope", schema_for!(plan::PlanImpactScope)),
     ("plan_note", schema_for!(plan::PlanNote)),
+    ("preflight_finding", schema_for!(plan::PreflightFinding)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
     (
@@ -192,6 +194,11 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("gate_pass", schema_for!(view::GatePassView)),
     ("gate_pass_created", schema_for!(view::GatePassCreated)),
     ("doctor", schema_for!(view::DoctorReport)),
+    ("verify", schema_for!(wharf_api_types::verify::VerifyReport)),
+    (
+      "verify_request",
+      schema_for!(wharf_api_types::verify::VerifyRequest),
+    ),
     ("network", schema_for!(view::NetworkView)),
     ("data", schema_for!(view::DataView)),
     ("data_cleanup", schema_for!(view::DataCleanupView)),
@@ -268,12 +275,17 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "service_env_sync",
       schema_for!(crate::env_sync::SyncResponse),
     ),
+    (
+      "service_link",
+      schema_for!(crate::commands::service_link::ServiceLinkEntry),
+    ),
     ("config", schema_for!(view::ConfigItemView)),
     ("service_defaults", schema_for!(spec::ServiceDefaults)),
     ("ref_report", schema_for!(view::RefReport)),
     ("tree", schema_for!(view::TreeView)),
     ("search", schema_for!(view::SearchResponse)),
     ("lint", schema_for!(view::LintReport)),
+    ("waste", schema_for!(wharf_api_types::waste::WasteReport)),
     ("task_artifacts", schema_for!(view::TaskArtifactsView)),
     (
       "missing_ref",
@@ -521,6 +533,8 @@ fn command_output_schema(
         | "wharf service list"
         | "wharf service files"
         | "wharf service files ls"
+        | "wharf service link"
+        | "wharf service link list"
         | "wharf service history"
         | "wharf service sessions"
         | "wharf gateway list"
@@ -662,6 +676,7 @@ mod tests {
     assert!(all.contains_key("brief"));
     assert!(all.contains_key("global_note"));
     assert!(all.contains_key("plan_note"));
+    assert!(all.contains_key("plan_impact_scope"));
     assert!(all.contains_key("kb_incident"));
     assert!(all.contains_key("kb_decision"));
     assert!(all.contains_key("kb_handoff"));
@@ -677,12 +692,30 @@ mod tests {
         .iter()
         .any(|row| row["path"] == "notes[].address")
     );
+    assert!(
+      super::paths(&plan_schema)
+        .iter()
+        .any(|row| row["path"] == "preflight[].level")
+    );
     let brief_schema = serde_json::to_value(&all["brief"]).unwrap();
     assert!(
       super::paths(&brief_schema)
         .iter()
         .any(|row| row["path"] == "handoffs[].summary")
     );
+    let waste_schema = serde_json::to_value(&all["waste"]).unwrap();
+    let waste_paths = super::paths(&waste_schema);
+    for expected in [
+      "items[].command",
+      "items[].evidence",
+      "insufficient[].reason",
+      "source_errors[].message",
+    ] {
+      assert!(
+        waste_paths.iter().any(|row| row["path"] == expected),
+        "缺少 waste schema 路径：{expected}"
+      );
+    }
   }
 
   #[test]

@@ -219,7 +219,7 @@ pub fn require_agent(
   require_agent_on(state, spec, &spec.server)
 }
 
-fn require_agent_on(
+pub(crate) fn require_agent_on(
   state: &AppState,
   spec: &wharf_api_types::spec::ServiceSpec,
   server: &str,

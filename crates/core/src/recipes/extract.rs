@@ -332,6 +332,10 @@ fn extract_route_hints(
         "原路由包含自定义 Caddy 片段，配方未保留；部署后请按需检查",
       );
     }
+    if row.spec.inject.is_some() {
+      ext
+        .warn("原路由包含网页注入脚本，配方未保留；部署后请按需检查");
+    }
     let mut hint = RecipeRouteHint {
       port: row.spec.port.clone(),
       auth: row.spec.auth,

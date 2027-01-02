@@ -85,8 +85,13 @@ pub(crate) async fn check_entry(
   if gw.kind == GatewayKind::Caddy
     && state.hub.supports_gateway_probe(&gw.server)
   {
+    let probe_host = host
+      .strip_prefix("*.")
+      .map(|suffix| format!("wharf-probe.{suffix}"))
+      .unwrap_or_else(|| host.into());
+    // 凭证只对具体域名有效，通配域名要按实际探测的域名签发。
     let gate_cookie = if has_gate(route) {
-      match crate::gate::probe_cookie(&state.db, host)
+      match crate::gate::probe_cookie(&state.db, &probe_host)
         .await
         .and_then(|cookie| cookie.to_str().ok().map(str::to_owned))
       {
@@ -102,10 +107,6 @@ pub(crate) async fn check_entry(
     } else {
       None
     };
-    let probe_host = host
-      .strip_prefix("*.")
-      .map(|suffix| format!("wharf-probe.{suffix}"))
-      .unwrap_or_else(|| host.into());
     let job = GatewayProbeJob {
       hostname: probe_host,
       path: path(snap, net, host, route).into(),

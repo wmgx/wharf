@@ -194,6 +194,11 @@ pub(crate) async fn plan(
   spec.actions = None;
   spec.log_alerts.clear();
   spec.port_checks.clear();
+  spec.links.retain(|dep, _| {
+    dep != &target
+      && current.services.contains_key(dep)
+      && allowed.is_none_or(|names| names.contains(dep))
+  });
   if let Source::Compose {
     content: Some(content),
     ..

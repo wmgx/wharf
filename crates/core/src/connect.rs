@@ -544,6 +544,7 @@ mod tests {
       group: None,
       hidden: false,
       primary_domain: None,
+      links: Default::default(),
     };
     let hp = BTreeMap::from([("pg".to_string(), 20001)]);
     let j = target("db", &spec, &hp, None, None).unwrap();

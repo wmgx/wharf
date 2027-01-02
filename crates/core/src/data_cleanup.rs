@@ -58,6 +58,8 @@ pub struct Filters {
   service: Option<String>,
   kind: Option<CleanupKind>,
   expired_only: bool,
+  #[serde(skip)]
+  allowed_servers: Option<BTreeSet<String>>,
 }
 
 fn machine_item(item: &DataCleanupItem) -> bool {
@@ -176,6 +178,79 @@ pub async fn overview(
       "用 --id <ID>、--expired 或 --all 配合 --apply 申请确认".into(),
     ),
   }))
+}
+
+pub(crate) async fn overview_readonly(
+  state: &AppState,
+  auth: &Auth,
+  cancel: &CancellationToken,
+) -> Result<DataCleanupView, ApiError> {
+  let allowed_servers: Option<BTreeSet<String>> =
+    if let Some(allowed) = &auth.services {
+      let snap = snapshot::load_inner(&state.db).await?;
+      let mut servers = BTreeSet::new();
+      for (name, row) in &snap.world.services {
+        if !allowed.contains(name) {
+          continue;
+        }
+        servers.insert(row.spec.server.clone());
+        if let Some(runtime) =
+          snapshot::service_runtime_server(&snap, name)
+        {
+          servers.insert(runtime.to_string());
+        }
+        if let Some(deployed) = snap.deployed.get(name) {
+          servers.insert(deployed.clone());
+        }
+      }
+      Some(servers)
+    } else {
+      None
+    };
+  let filters = Filters {
+    allowed_servers: allowed_servers.clone(),
+    ..Default::default()
+  };
+  let Listing {
+    policy,
+    items,
+    mut skipped,
+    mut warnings,
+    mut reclaimable,
+  } = list(state, &filters, true, cancel).await?;
+  let mut items: Vec<_> = items
+    .into_iter()
+    .map(|c| c.item)
+    .filter(|item| eligible_scope(auth, item))
+    .collect();
+  if let Some(allowed_servers) = allowed_servers {
+    skipped.retain(|s| {
+      allowed_servers.contains(&s.server)
+        || items.iter().any(|item| item.server == s.server)
+    });
+    warnings.clear();
+    reclaimable = None;
+    for item in &mut items {
+      if item.blocked {
+        item.blocked_reason = Some("资源仍在使用或归属已变化".into());
+      }
+    }
+  }
+  Ok(DataCleanupView {
+    policy,
+    total_items: items.len(),
+    expired_items: items.iter().filter(|i| i.expired).count(),
+    blocked_items: items.iter().filter(|i| i.blocked).count(),
+    total_bytes: total_bytes(items.iter()),
+    expired_bytes: total_bytes(items.iter().filter(|i| i.expired)),
+    prune_reclaimable_bytes: reclaimable,
+    items,
+    skipped_servers: skipped,
+    warnings,
+    hint: Some(
+      "用 --id <ID>、--expired 或 --all 配合 --apply 申请确认".into(),
+    ),
+  })
 }
 
 fn total_bytes<'a>(
@@ -335,6 +410,7 @@ async fn execute(
     service: req.service.clone(),
     kind: req.kind,
     expired_only: req.expired_only,
+    ..Default::default()
   };
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();

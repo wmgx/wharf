@@ -17,6 +17,10 @@ use wharf_api_types::{
   },
   symlink::check_relative_entry,
   validate_name,
+  verify::{
+    MAX_VERIFY_PATHS, VerifyPathCheck, VerifyRequest,
+    validate_path_check, validate_verify_request,
+  },
 };
 
 use crate::client::CliResult;
@@ -57,9 +61,51 @@ pub struct WharfManifest {
   /// 数据目录挂载（复用 `VolumeSpec`）；省略时已有服务保持线上现值。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub volumes: Option<Vec<VolumeSpec>>,
+  /// 显式声明的服务关联（目标服务名 → 备注），仅用于依赖视图与迁移/改名/删除提醒，不改变启停顺序；省略时已有服务保持线上现值。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub links: Option<BTreeMap<String, String>>,
   /// 域名及门禁配置（字段复用 `RouteSpec`）；删掉某个域名时不自动删除线上路由，只提示。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub routes: Option<Vec<UpRouteSpec>>,
+  /// 发布验收配置（`wharf up --apply` 成功后自动执行；加 `--no-verify` 跳过）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub verify: Option<UpVerifySpec>,
+}
+
+/// 项目发布验收配置（`wharf.toml` 的 `[verify]` 段）。
+/// 标量字段声明在数组表字段之前，保证 TOML 序列化兼容。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct UpVerifySpec {
+  /// 总超时上限（如 `"60s"`、`"2m"`），默认 `"60s"`，最大 300 秒。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub timeout: Option<String>,
+  /// 单路径快捷验收路径（以 `/` 开头）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
+  /// 单路径快捷验收的期望状态码（100–599，需配合 `path`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub status: Option<u16>,
+  /// 单路径快捷验收的期望关键字（需配合 `path`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub keyword: Option<String>,
+  /// 指定验收目标域名（省略时默认验收服务自身及其关联路由）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub host: Option<String>,
+  /// 默认端口名（无路由或经端口探测时使用）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub port: Option<String>,
+  /// 多路径验收列表（`[[verify.paths]]`）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<VerifyPathCheck>,
 }
 
 /// 构建覆盖项（复用 `BuildSource` 字段，源码包由 `wharf up` 自动打包上传）。
@@ -524,6 +570,15 @@ fn validate_manifest_semantics(
     }
   }
 
+  if let Some(links) = &m.links
+    && let Err(e) = wharf_api_types::spec::validate_service_links(
+      m.name.as_deref().unwrap_or_default(),
+      links,
+    )
+  {
+    errors.push(format!("links：{}", e.message));
+  }
+
   if let Some(routes) = &m.routes {
     let mut hosts = BTreeSet::new();
     for (idx, r) in routes.iter().enumerate() {
@@ -582,6 +637,115 @@ fn validate_manifest_semantics(
           ));
         }
       }
+    }
+  }
+
+  if let Some(v) = &m.verify {
+    validate_verify(m, v, &port_names, &udp_ports, errors);
+  }
+}
+
+fn validate_verify(
+  m: &WharfManifest,
+  v: &UpVerifySpec,
+  port_names: &BTreeSet<String>,
+  udp_ports: &BTreeSet<String>,
+  errors: &mut Vec<String>,
+) {
+  let start_errors = errors.len();
+  if let Some(raw) = &v.timeout
+    && let Err(err) =
+      crate::commands::verify::parse_verify_timeout(raw)
+  {
+    if let crate::client::CliError::Api(api) = err {
+      errors.push(format!("verify.timeout：{}", api.message));
+    } else {
+      errors.push(format!("verify.timeout={raw:?} 无效"));
+    }
+  }
+  if let Some(host) = &v.host {
+    let trimmed = host.trim();
+    if let Err(e) = validate_verify_request(&VerifyRequest {
+      target: trimmed.to_string(),
+      ..Default::default()
+    }) {
+      errors.push(format!("verify.host={host:?}：{}", e.message));
+    } else {
+      let norm = normalize_host(trimmed);
+      if norm.is_empty() || !norm.contains('.') {
+        errors.push(format!("verify.host={host:?} 不是合法域名"));
+      } else if let Some(routes) = &m.routes
+        && !routes.iter().any(|r| normalize_host(&r.hostname) == norm)
+      {
+        errors.push(format!(
+          "verify.host={norm} 未在 [[routes]] 中声明，验收只能指向本服务已登记域名"
+        ));
+      }
+    }
+  }
+  if let Some(port) = &v.port {
+    if let Err(e) = validate_name("端口", port) {
+      errors.push(format!("verify.port：{}", e.message));
+    } else if m.ports.is_some() {
+      if !port_names.contains(port) {
+        errors.push(format!("verify.port 引用了未声明的端口 {port}"));
+      } else if udp_ports.contains(port) {
+        errors.push(format!(
+          "verify.port={port} 是 UDP 端口，不能做 HTTP 验收"
+        ));
+      }
+    }
+  }
+  if v.path.is_none() && (v.status.is_some() || v.keyword.is_some()) {
+    errors.push(
+      "verify.status / verify.keyword 需要配合 verify.path 使用"
+        .into(),
+    );
+  }
+  if let Some(path) = &v.path {
+    let check = VerifyPathCheck {
+      path: path.clone(),
+      status: v.status,
+      keyword: v.keyword.clone(),
+      port: v.port.clone(),
+    };
+    if let Err(e) = validate_path_check(&check) {
+      errors.push(format!("verify.path：{}", e.message));
+    }
+  }
+  let total = usize::from(v.path.is_some()) + v.paths.len();
+  if total > MAX_VERIFY_PATHS {
+    errors.push(format!(
+      "verify 路径检查总数（{total}）不能超过 {MAX_VERIFY_PATHS} 条"
+    ));
+  }
+  for (idx, item) in v.paths.iter().enumerate() {
+    if let Err(e) = validate_path_check(item) {
+      errors.push(format!("verify.paths[{idx}]：{}", e.message));
+    }
+    if let Some(port) = &item.port
+      && m.ports.is_some()
+    {
+      if !port_names.contains(port) {
+        errors.push(format!(
+          "verify.paths[{idx}] 引用了未声明的端口 {port}"
+        ));
+      } else if udp_ports.contains(port) {
+        errors.push(format!(
+          "verify.paths[{idx}] 使用了 UDP 端口 {port}，不能做 HTTP 验收"
+        ));
+      }
+    }
+  }
+  if errors.len() == start_errors {
+    let target = m.name.as_deref().unwrap_or("service");
+    if let Err(crate::client::CliError::Api(api)) =
+      crate::commands::verify::build_up_verify_request(
+        target,
+        Some(v),
+      )
+    {
+      errors.push(format!("verify：{}", api.message));
     }
   }
 }

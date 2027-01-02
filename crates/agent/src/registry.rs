@@ -16,6 +16,7 @@ use crate::{docker::split_image, exec::Ctx};
 
 /// 每次 registry 请求的超时。
 const ATTEMPT: Duration = Duration::from_secs(20);
+const CLASSIFY_404: Duration = Duration::from_secs(3);
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
@@ -40,13 +41,15 @@ impl Clients {
     cred: Option<&'a RegistryCred>,
   ) -> Repo<'a> {
     let proxy = self.proxy.as_ref().filter(|_| !mirror);
-    Repo::new(
+    let mut repo = Repo::new(
       proxy.unwrap_or(&self.direct),
       proxy.is_some(),
       host,
       path,
       if mirror { None } else { cred },
-    )
+    );
+    repo.is_mirror = mirror;
+    repo
   }
 }
 
@@ -301,6 +304,7 @@ fn registry_host(registry: &str) -> &str {
 struct Repo<'a> {
   client: &'a reqwest::Client,
   proxied: bool,
+  is_mirror: bool,
   /// `https://host`
   origin: String,
   base: String,
@@ -337,6 +341,7 @@ impl<'a> Repo<'a> {
     Self {
       client,
       proxied,
+      is_mirror: false,
       base,
       path: path.to_string(),
       origin,
@@ -471,15 +476,81 @@ impl<'a> Repo<'a> {
     reference: &str,
   ) -> Result<String, String> {
     let url = format!("{}/manifests/{reference}", self.base);
-    self
-      .send(&url, true)
-      .await?
-      .headers()
-      .get("docker-content-digest")
-      .and_then(|v| v.to_str().ok())
-      .filter(|d| d.starts_with("sha256:"))
-      .map(str::to_string)
-      .ok_or_else(|| "仓库没有返回 digest".to_string())
+    match self.send(&url, true).await {
+      Ok(resp) => resp
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .filter(|d| d.starts_with("sha256:"))
+        .map(str::to_string)
+        .ok_or_else(|| "仓库没有返回 digest".to_string()),
+      Err(err) => {
+        if !self.is_mirror && err.starts_with("HTTP 404") {
+          // 只为说明原因，不能拖慢计划；超时就按原错误返回。
+          return Err(
+            tokio::time::timeout(
+              CLASSIFY_404,
+              self.classify_404(&url, err.clone()),
+            )
+            .await
+            .unwrap_or(err),
+          );
+        }
+        Err(err)
+      }
+    }
+  }
+
+  /// 仅在原仓库 HEAD 返回 404 时，只读 GET 清单错误体以区分 MANIFEST_UNKNOWN 与 NAME_UNKNOWN，
+  /// 并在无凭据时通过只读 tags/list?n=1 核实仓库本身是否可匿名访问。
+  async fn classify_404(
+    &mut self,
+    manifest_url: &str,
+    fallback: String,
+  ) -> String {
+    let mut req =
+      self.client.get(manifest_url).header(header::ACCEPT, ACCEPT);
+    if let Some(t) = &self.token {
+      req = req.bearer_auth(t);
+    } else if self.use_basic
+      && let Some(cred) = self.cred
+    {
+      req = req.basic_auth(&cred.username, Some(&cred.password.0));
+    }
+    let Ok(resp) = req.send().await else {
+      return fallback;
+    };
+    if resp.status() != StatusCode::NOT_FOUND {
+      return fallback;
+    }
+    let Ok(body) = read_json(resp, 8 * 1024).await else {
+      return fallback;
+    };
+    let codes: Vec<&str> = body["errors"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .filter_map(|e| e["code"].as_str())
+      .collect();
+    if codes.iter().any(|c| c.eq_ignore_ascii_case("NAME_UNKNOWN")) {
+      return format!("{fallback} (name unknown)");
+    }
+    if codes
+      .iter()
+      .any(|c| c.eq_ignore_ascii_case("MANIFEST_UNKNOWN"))
+    {
+      if self.cred.is_some() {
+        return format!("{fallback} (manifest unknown)");
+      }
+      let tags_url = format!("{}/tags/list?n=1", self.base);
+      if self.send(&tags_url, false).await.is_ok() {
+        return format!(
+          "{fallback} (manifest unknown; 仓库可匿名访问)"
+        );
+      }
+      return format!("{fallback} (manifest unknown)");
+    }
+    fallback
   }
 
   async fn metadata(

@@ -462,6 +462,9 @@ pub enum Command {
     #[arg(long)]
     server: Option<String>,
   },
+  /// 发布验收：一次性检查容器健康、端口、网关到上游、DNS、HTTPS、门禁生效及指定路径。
+  /// 有失败或无法判断时退出码为 1，不自动回滚并给出可直接运行的回滚命令。
+  Verify(commands::verify::VerifyArgs),
   /// 打点：服务器或服务的资源曲线（host.* / svc.*），或加 `--prometheus` 导出 Prometheus 指标。
   Metrics {
     /// 服务器名或服务名（使用 `--prometheus` 时无需填写）。
@@ -584,6 +587,8 @@ pub enum Command {
   Search(catalog::SearchArgs),
   /// 静态体检：检查失效引用和部署配置。
   Lint(lint_cmd::LintArgs),
+  /// 只读盘点可清理资源：长期零流量域名、低占用服务、闲置云 IP、未引用密钥、无主数据和旧镜像。
+  Waste(commands::waste::WasteArgs),
   /// 查看或调整控制面配置。
   Config {
     #[command(subcommand)]
@@ -655,8 +660,8 @@ pub enum Command {
   #[command(subcommand)]
   Task(task::TaskCmd),
   /// 生成计划。不带参数时只检查漂移；`-f` 时以意图文件为完整期望状态，
-  /// 加 `--partial` 时只新建或修改文件里写到的对象，其余不动。
-  /// 例：`wharf plan export --service blog -o blog.toml` 改完后 `wharf plan -f blog.toml --partial`。
+  /// 加 `--partial` 时只新建或修改文件里写到的对象，加 `--target <类型>/<名称>` 只规划选中对象及其必需依赖。
+  /// 例：`wharf plan --target service/blog`、`wharf plan -f blog.toml --partial`。
   Plan {
     #[command(subcommand)]
     cmd: Option<plan_cmd::PlanCmd>,
@@ -668,6 +673,9 @@ pub enum Command {
     /// 跳过新建模板及已有的冻结值。
     #[arg(long, requires = "file")]
     no_defaults: bool,
+    /// 只规划指定对象及其必需依赖（格式 `<类型>/<名称>`，可重复）。
+    #[arg(long = "target", value_name = "KIND/NAME")]
+    target: Vec<String>,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -1544,6 +1552,8 @@ pub enum ServiceCmd {
   },
   /// 查看或同步服务环境变量。
   Env(env_sync::ServiceEnvArgs),
+  /// 查看、新增或删除声明式服务关联（仅用于提示，不重建容器）。
+  Link(commands::service_link::ServiceLinkArgs),
   /// 从服务容器的网络探测一个目标。
   Probe(probe::ServiceProbeArgs),
   /// 查看服务的代码包来自哪台服务器的哪个目录。
@@ -2748,6 +2758,8 @@ pub enum RouteCmd {
   WellKnown(Box<commands::route_advanced::RouteWellKnownArgs>),
   /// 网关级 API 令牌代换（OIDC Bearer）；不给参数时查看当前配置。
   Bearer(Box<commands::route_advanced::RouteBearerArgs>),
+  /// 路由级网页脚本注入（网关油猴能力）；不给参数时查看当前配置。
+  Inject(Box<commands::route_inject::RouteInjectArgs>),
   /// 手动封禁/解封来源 IP 或 CIDR（立即热重载在线 Caddy 网关）。
   #[command(subcommand)]
   Ban(commands::ip_acl::RouteBanCmd),
@@ -3646,6 +3658,17 @@ async fn main() {
     cli.json = true;
   }
   print::set_json(cli.json);
+  if let Command::Verify(ref mut args) = cli.command
+    && let Err(err) = commands::verify::hydrate_checks(
+      args,
+      matches.subcommand_matches("verify"),
+    )
+  {
+    if let client::CliError::Api(api) = err {
+      print::error(&api, cli.json);
+    }
+    std::process::exit(1);
+  }
   if let Some(reason) = &cli.reason {
     let _ = client::REASON.set(reason.clone());
   }

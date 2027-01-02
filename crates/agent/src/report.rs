@@ -682,7 +682,9 @@ fn path_fs_id(path: &std::path::Path) -> Option<(u64, u64)> {
 
 /// agent 容器的根目录是 overlay，statvfs 看到的是 Docker 存储目录所在的磁盘。
 /// 通过 `st_dev` / 非零 `f_fsid` 判同盘，避免两块同容量磁盘被误判为同一块盘。
-fn docker_disk(data_dir: &std::path::Path) -> Option<Disk> {
+pub(crate) fn docker_disk(
+  data_dir: &std::path::Path,
+) -> Option<Disk> {
   let root = std::path::Path::new("/");
   let d = disk(root)?;
   if let (Some((r_dev, r_fsid)), Some((d_dev, d_fsid))) =

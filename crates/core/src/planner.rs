@@ -41,6 +41,7 @@ use crate::{
 
 mod dns;
 mod gateway;
+pub(crate) mod impact_scope;
 mod infra;
 mod pubsvc;
 mod route_impact;
@@ -48,9 +49,14 @@ mod service;
 mod service_batch;
 pub(crate) mod service_clone;
 pub(crate) mod service_rename;
+pub(crate) mod target;
+mod target_closure;
+mod target_closure_svc;
+mod target_guard;
+mod target_prune;
 mod types;
 
-use dns::{affected_hosts, dns_items, retiring_ports};
+use dns::{DnsCleanup, affected_hosts, dns_items, retiring_ports};
 pub(crate) use dns::{
   desired_record, desired_record_at, plan_dns_for_hosts,
 };
@@ -107,6 +113,9 @@ pub(crate) async fn make_plan_for_service(
     true,
     Some(BTreeSet::from([service.to_string()])),
     false,
+    true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
@@ -114,12 +123,17 @@ pub(crate) async fn make_plan_for_service(
 pub(crate) async fn pending_plan(
   state: &AppState,
 ) -> Result<Planned, ApiError> {
-  make_plan_inner(
+  make_plan_scoped(
     state,
     PlanRequest::default(),
     snapshot::load(&state.db).await?,
     false,
     true,
+    None,
+    false,
+    false,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
@@ -209,10 +223,35 @@ pub(crate) async fn make_plan_inner(
     admin,
     None,
     false,
+    true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await?;
   planned.undo_of = undo_of;
   Ok(planned)
+}
+
+#[cfg(test)]
+pub(crate) async fn make_plan_with_preflight_timeout(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  preflight_timeout: Duration,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    true,
+    true,
+    None,
+    false,
+    true,
+    false,
+    preflight_timeout,
+  )
+  .await
 }
 
 pub(crate) async fn make_plan_full(
@@ -230,10 +269,36 @@ pub(crate) async fn make_plan_full(
     admin,
     None,
     true,
+    true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
 
+pub(crate) async fn make_plan_full_exempt(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  check_migrated_images: bool,
+  admin: bool,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    check_migrated_images,
+    admin,
+    None,
+    true,
+    true,
+    true,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn make_plan_scoped(
   state: &AppState,
   mut req: PlanRequest,
@@ -242,12 +307,16 @@ async fn make_plan_scoped(
   admin: bool,
   service_targets: Option<BTreeSet<String>>,
   full_baseline: bool,
+  run_preflight: bool,
+  preflight_exempt: bool,
+  preflight_timeout: Duration,
 ) -> Result<Planned, ApiError> {
   if req.service_action.is_some() {
     return make_service_action_plan(state, req, snap, None, admin)
       .await;
   }
-  let full_baseline = full_baseline || req.fleet.is_some();
+  let full_baseline =
+    (full_baseline || req.fleet.is_some()) && req.targets.is_empty();
   let current = snap.world.clone();
   let mut desired = current.clone();
   let given = usize::from(!req.changes.is_empty())
@@ -344,6 +413,18 @@ async fn make_plan_scoped(
       }
     }
   }
+  let mut target_ctx = target::TargetContext::prepare(
+    &snap,
+    &current,
+    &mut desired,
+    &mut req,
+    &mut extra_secrets,
+    &mut extra_sso_accounts,
+  )?;
+  let mut frozen = frozen;
+  if let Some(ctx) = &target_ctx {
+    frozen.retain(|name, _| ctx.allows_service(name));
+  }
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
     && req.changes.iter().all(|change| {
@@ -360,6 +441,15 @@ async fn make_plan_scoped(
       ..Default::default()
     };
     config_items(&mut builder, &current, &desired, &writes);
+    if let Some(ctx) = &target_ctx {
+      ctx.finalize_config_only(
+        &snap,
+        &current,
+        &desired,
+        &writes,
+        &mut builder,
+      )?;
+    }
     return Ok(finish_plan(
       &snap,
       &desired,
@@ -486,14 +576,26 @@ async fn make_plan_scoped(
     &mut desired,
     heartbeat_net.heartbeat_url.as_deref(),
   )?;
-  desired.allocate_ports_with(&retiring_ports(
-    &snap, &current, &desired,
-  ))?;
+  if let Err(err) = desired
+    .allocate_ports_with(&retiring_ports(&snap, &current, &desired))
+  {
+    return Err(match &target_ctx {
+      Some(ctx) => ctx.wrap_validation_error(&current, &desired, err),
+      None => err,
+    });
+  }
   crate::secret_policy::validate_restrictions(
     &desired,
     &snap.secret_restrictions,
   )?;
-  crate::variables::validate_removals(&current, &desired)?;
+  if let Err(err) =
+    crate::variables::validate_removals(&current, &desired)
+  {
+    return Err(match &target_ctx {
+      Some(ctx) => ctx.wrap_validation_error(&current, &desired, err),
+      None => err,
+    });
+  }
   crate::variables::validate_self_conflicts(
     &current,
     &desired,
@@ -519,7 +621,12 @@ async fn make_plan_scoped(
   for row in desired.egress_proxies.values() {
     crate::egress::proxy_credentials(&row.spec, &snap)?;
   }
-  desired.validate_against(&current)?;
+  if let Err(err) = desired.validate_against(&current) {
+    return Err(match &target_ctx {
+      Some(ctx) => ctx.wrap_validation_error(&current, &desired, err),
+      None => err,
+    });
+  }
   crate::egress::validate_api_via(
     &current,
     &desired,
@@ -666,6 +773,11 @@ async fn make_plan_scoped(
         ..Builder::default()
       };
       config_items(&mut b, &current, &desired, &writes);
+      if let Some(ctx) = &target_ctx {
+        ctx.finalize_config_only(
+          &snap, &current, &desired, &writes, &mut b,
+        )?;
+      }
       return Ok(finish_plan(
         &snap,
         &desired,
@@ -721,6 +833,8 @@ async fn make_plan_scoped(
   let resolve_targets: Option<BTreeSet<String>> =
     if let Some(targets) = &service_targets {
       Some(targets.clone())
+    } else if let Some(ctx) = &target_ctx {
+      Some(ctx.service_names())
     } else if scoped {
       Some(
         desired
@@ -742,15 +856,18 @@ async fn make_plan_scoped(
     } else {
       None
     };
-  let resolved = crate::pins::resolve(
+  let resolved = crate::pins::resolve_for_plan(
     state,
     &snap,
     &mut desired,
     &refresh,
     check_migrated_images,
     resolve_targets.as_ref(),
+    run_preflight,
   )
   .await?;
+  let resolved_observations = resolved.observations;
+  let unpinned_image_blocker = !resolved.unpinned_blockers.is_empty();
   warnings.extend(resolved.warnings);
   for name in &refresh {
     if let Some(why) = desired
@@ -966,11 +1083,16 @@ async fn make_plan_scoped(
       );
     }
   }
+  let migration_scope = b
+    .service_targets
+    .clone()
+    .or_else(|| target_ctx.as_ref().map(|ctx| ctx.service_names()));
   b.migration_mounts = migration_mounts(
     state,
     &snap,
     &current,
     &desired,
+    migration_scope.as_ref(),
     &mut b.warnings,
   )
   .await;
@@ -1093,6 +1215,12 @@ async fn make_plan_scoped(
   }
   // 迁移要源机器把数据推到目标机器（design 2.10）。
   for (name, svc) in &desired.services {
+    if migration_scope
+      .as_ref()
+      .is_some_and(|scope| !scope.contains(name))
+    {
+      continue;
+    }
     let to = &svc.spec.server;
     let explicit = explicit_limits.get(name.as_str()).copied();
     if crate::migrate::requires_limit_support(explicit)
@@ -1180,6 +1308,15 @@ async fn make_plan_scoped(
   if b.service_targets.is_none() {
     pubsvc_revoke_items(&mut b, &snap, &current, &desired);
   }
+  if let Some(ctx) = &mut target_ctx {
+    ctx.discover_hash_changed_downstreams(
+      &snap,
+      &current,
+      &desired,
+      (&before_net, &net),
+    );
+    ctx.prune_service_phase(&mut b);
+  }
   check_missing_uploads(state, &desired, &status, &mut b).await;
   b.warnings.extend(adoption_warnings);
   for job in adoption.into_values() {
@@ -1245,6 +1382,9 @@ async fn make_plan_scoped(
         .service_targets
         .as_ref()
         .is_none_or(|targets| targets.contains(*name))
+      && target_ctx
+        .as_ref()
+        .is_none_or(|ctx| ctx.allows_service(name))
   }) {
     let _ = name;
     crate::workload_egress::validate(
@@ -1268,38 +1408,52 @@ async fn make_plan_scoped(
       &remote_tunnels,
     )?;
     // 带改动的计划只看受影响的域名；只检查漂移（没有改动）时看全部。
-    let scope = (req.fleet.is_none()
-      && (!req.changes.is_empty() || req.partial.is_some()))
-    .then(|| {
-      let mut affected =
-        affected_hosts(&snap, &current, &before_net, &desired, &net);
-      let cleanup_gateways: BTreeSet<_> = snap
-        .pending
-        .tunnel_deletes
-        .iter()
-        .map(|p| p.gateway.as_str())
-        .chain(
-          snap
-            .pending
-            .gateway_downs
-            .iter()
-            .map(|p| p.gateway.as_str()),
-        )
-        .collect();
-      affected.extend(
-        desired
-          .routes
+    let scope = if let Some(ctx) = &target_ctx {
+      Some(ctx.dns_hosts(
+        &snap,
+        &current,
+        &desired,
+        (&before_net, &net),
+      ))
+    } else {
+      (req.fleet.is_none()
+        && (!req.changes.is_empty() || req.partial.is_some()))
+      .then(|| {
+        let mut affected = affected_hosts(
+          &snap,
+          &current,
+          &before_net,
+          &desired,
+          &net,
+        );
+        let cleanup_gateways: BTreeSet<_> = snap
+          .pending
+          .tunnel_deletes
           .iter()
-          .filter(|(host, r)| {
-            desired
-              .live_gateway(host, &r.spec)
-              .is_some_and(|g| cleanup_gateways.contains(g))
-          })
-          .map(|(host, _)| host.clone()),
-      );
-      affected.extend(snap.pending.dns_cutovers.iter().cloned());
-      affected
-    });
+          .map(|p| p.gateway.as_str())
+          .chain(
+            snap
+              .pending
+              .gateway_downs
+              .iter()
+              .map(|p| p.gateway.as_str()),
+          )
+          .collect();
+        affected.extend(
+          desired
+            .routes
+            .iter()
+            .filter(|(host, r)| {
+              desired
+                .live_gateway(host, &r.spec)
+                .is_some_and(|g| cleanup_gateways.contains(g))
+            })
+            .map(|(host, _)| host.clone()),
+        );
+        affected.extend(snap.pending.dns_cutovers.iter().cloned());
+        affected
+      })
+    };
     dns_items(
       &mut b,
       &snap,
@@ -1307,20 +1461,32 @@ async fn make_plan_scoped(
       &net,
       Some((&current, &before_net)),
       scope.as_ref(),
-      true,
+      if target_ctx.is_some() {
+        DnsCleanup::Scoped
+      } else {
+        DnsCleanup::All
+      },
       None,
     )
     .await?;
-    let dns_scope = (req.fleet.is_none()
-      && (!req.changes.is_empty() || req.partial.is_some()))
-    .then(|| {
-      crate::dns_records::affected_ids(
+    let dns_scope = if let Some(ctx) = &target_ctx {
+      Some(ctx.dns_record_ids(
         &current,
-        &before_net,
         &desired,
-        &net,
-      )
-    });
+        (&before_net, &net),
+      ))
+    } else {
+      (req.fleet.is_none()
+        && (!req.changes.is_empty() || req.partial.is_some()))
+      .then(|| {
+        crate::dns_records::affected_ids(
+          &current,
+          &before_net,
+          &desired,
+          &net,
+        )
+      })
+    };
     crate::dns_records::plan_items(
       &mut b,
       &snap,
@@ -1330,13 +1496,24 @@ async fn make_plan_scoped(
       true,
     )
     .await?;
-    crate::dns_records::observe_deletions(&mut b, &snap).await?;
     mark("DNS");
     crate::edge_plan::edge_items(
       state, &mut b, &snap, &current, &desired,
     )
     .await?;
     mark("边缘应用");
+  }
+  if let Some(ctx) = &target_ctx {
+    ctx.finalize(
+      &snap,
+      (&current, &desired),
+      (&before_net, &net),
+      &writes,
+      &mut b,
+    )?;
+  }
+  if b.service_targets.is_none() {
+    crate::dns_records::observe_deletions(&mut b, &snap).await?;
   }
   crate::token_scope::record_dns_routes(
     &mut b.route_effects,
@@ -1423,6 +1600,29 @@ async fn make_plan_scoped(
       }
     }
   }
+  if run_preflight {
+    // 豁免计划（自动回滚、撤销、紧急关门）跳过空跑的远端镜像检查，仅保留本地提示。
+    let exempt = preflight_exempt || req.undo_of.is_some();
+    let preflight = crate::plan_preflight::run(
+      state,
+      &snap,
+      &current,
+      &desired,
+      &net,
+      &status,
+      &b.steps,
+      &b.items,
+      &resolved_observations,
+      exempt,
+      preflight_timeout,
+    )
+    .await;
+    b.preflight = preflight.findings;
+    b.preflight_timed_out = preflight.timed_out;
+    b.unpinned_image_blocker = unpinned_image_blocker;
+    b.preflight_exempt = exempt && !unpinned_image_blocker;
+    mark("空跑校验");
+  }
   tracing::info!(
     "生成计划用时 {}ms：{}",
     started.elapsed().as_millis(),
@@ -1451,6 +1651,10 @@ pub(crate) fn finish_plan(
   b.warnings.extend(crate::lint::plan_warnings(
     snap, desired, &b.items, &b.steps,
   ));
+  b.warnings
+    .extend(crate::service_links::plan_impact_warnings(
+      snap, desired, &b.items, &b.steps,
+    ));
   b.steps.sort_by_key(|s| {
     (
       s.step.order(),
@@ -1518,7 +1722,14 @@ pub(crate) fn finish_plan(
   }
   needs_confirm.sort();
   needs_confirm.dedup();
-  let suggest = if b.items.is_empty() {
+  let preflight_exempt =
+    b.preflight_exempt && !b.unpinned_image_blocker;
+  let has_preflight_blockers = b.unpinned_image_blocker
+    || (!preflight_exempt
+      && b.preflight.iter().any(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      }));
+  let suggest = if b.items.is_empty() || has_preflight_blockers {
     vec![]
   } else {
     let confirms: String = needs_confirm
@@ -1617,6 +1828,13 @@ pub(crate) fn finish_plan(
         &b.steps,
         b.force_remove.is_some(),
       ));
+  let impact_scope = impact_scope::compute(
+    snap,
+    desired,
+    &b.items,
+    &b.steps,
+    &b.warnings,
+  );
   let now = Utc::now();
   let plan = Plan {
     plan_id,
@@ -1638,10 +1856,16 @@ pub(crate) fn finish_plan(
     notes,
     can_arm,
     require_armed,
+    targets: b.targets,
+    impact_scope,
+    preflight: b.preflight,
+    preflight_exempt,
+    preflight_timed_out: b.preflight_timed_out,
   };
   Planned {
     undo_of: None,
     force_remove: b.force_remove,
+    unpinned_image_blocker: b.unpinned_image_blocker,
     plan,
     base_instances,
     baseline_scope,
@@ -1717,6 +1941,9 @@ pub fn compact_plan(plan: &mut Plan) {
     }
   }
   crate::brief::compact_plan_notes(&mut plan.notes);
+  if let Some(scope) = &mut plan.impact_scope {
+    scope.summary = Some(scope.one_line_summary());
+  }
 }
 
 fn to_json<T: Serialize>(v: &T) -> Value {
@@ -2006,7 +2233,7 @@ pub(crate) async fn plan_server_dns(
       &net,
       None,
       Some(&route_hosts),
-      false,
+      DnsCleanup::None,
       None,
     )
     .await?;
@@ -2062,6 +2289,9 @@ pub(crate) fn save_in(
   }
   if let Some(removal) = &planned.force_remove {
     body["force_remove"] = json!(removal);
+  }
+  if planned.unpinned_image_blocker {
+    body["unpinned_image_blocker"] = json!(true);
   }
   body["base_instances"] = json!(&planned.base_instances);
   if let Some(scope) = &planned.baseline_scope {
@@ -2152,5 +2382,14 @@ fn plaintext_hop(
   warnings
 }
 
+#[cfg(test)]
+#[path = "planner/target_edge_tests.rs"]
+mod target_edge_tests;
+#[cfg(test)]
+#[path = "planner/target_rework_tests.rs"]
+mod target_rework_tests;
+#[cfg(test)]
+#[path = "planner/target_tests.rs"]
+mod target_tests;
 #[cfg(test)]
 mod tests;

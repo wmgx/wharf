@@ -1706,11 +1706,22 @@ fn build_route_site_inner(
   } else {
     None
   };
+  let inject = render::inject::build_site_inject(
+    world,
+    net,
+    name,
+    gw_spec,
+    host,
+    &route.spec,
+    gate.as_ref().map(|g| g.core.as_str()),
+    gate_core_direct(net, &gw_spec.server),
+  )?;
   Ok(BuiltRouteSite {
     site: render::Site {
       protection,
       gate,
       bearer,
+      inject,
       core_route: crate::gate::is_core_host(world, net, host),
       wildcard: false,
       internal: route.spec.internal,

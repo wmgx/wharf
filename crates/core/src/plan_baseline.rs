@@ -399,6 +399,16 @@ impl BaselineScope {
         if port_change && let Some(new) = new {
           self.port_servers.insert(new.spec.server.clone());
         }
+        if let Some(new) = new
+          && old.map(|o| &o.spec.links) != Some(&new.spec.links)
+        {
+          for target in new.spec.links.keys() {
+            if !old.is_some_and(|o| o.spec.links.contains_key(target))
+            {
+              self.add("service", target);
+            }
+          }
+        }
         if old.is_some_and(|old| {
           new.is_none_or(|new| {
             new.spec.server != old.spec.server
@@ -577,7 +587,7 @@ impl BaselineScope {
             self.add("server", server);
           }
           self.watch_core_routes |=
-            spec.sso.is_some() || spec.uses_share_gate();
+            spec.uses_gate() || spec.uses_inject_auth();
           if spec.internal
             || !spec.internal_paths.is_empty()
             || spec.mask_5xx

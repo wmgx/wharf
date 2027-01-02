@@ -106,6 +106,7 @@ pub(crate) fn collect_field_disposition(
     group,
     hidden,
     primary_domain,
+    links,
   } = existing;
 
   if m.server.is_none() {
@@ -128,6 +129,9 @@ pub(crate) fn collect_field_disposition(
   }
   if m.volumes.is_none() && !volumes.is_empty() {
     disp.preserved.push("volumes".into());
+  }
+  if m.links.is_none() && !links.is_empty() {
+    disp.preserved.push("links".into());
   }
 
   disp.push_if(!tags.is_empty(), "tags");
@@ -403,6 +407,7 @@ fn collect_preserved_route(
     well_known,
     cors,
     oidc_bearer,
+    inject,
     offline,
     offline_page,
     tls_cert,
@@ -486,6 +491,7 @@ fn collect_preserved_route(
   push_if(!well_known.is_empty(), "well_known");
   push_if(cors.is_some(), "cors");
   push_if(oidc_bearer.is_some(), "oidc_bearer");
+  push_if(inject.is_some(), "inject");
   push_if(*offline, "offline");
   push_if(offline_page.is_some(), "offline_page");
   push_if(tls_cert.is_some(), "tls_cert");
@@ -777,5 +783,6 @@ pub(crate) fn empty_service_spec(
     group: None,
     hidden: false,
     primary_domain: None,
+    links: BTreeMap::new(),
   }
 }

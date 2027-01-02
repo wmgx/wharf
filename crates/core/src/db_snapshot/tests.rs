@@ -31,6 +31,7 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    auto_included_reason: None,
     hint: None,
   };
   let needs_confirm = if item.needs_confirm() {
@@ -55,6 +56,11 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     notes: vec![],
     can_arm: false,
     require_armed: false,
+    targets: vec![],
+    impact_scope: None,
+    preflight: vec![],
+    preflight_exempt: false,
+    preflight_timed_out: false,
   }
 }
 
@@ -137,6 +143,7 @@ async fn apply_snapshot_failure_is_atomic_and_admin_skip_is_audited()
   let mut planned = Planned {
     undo_of: None,
     force_remove: None,
+    unpinned_image_blocker: false,
     baseline_scope: None,
     plan,
     base_instances: Default::default(),

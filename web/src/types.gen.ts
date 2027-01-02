@@ -1469,6 +1469,7 @@ export interface Dependent {
   disposition: DependentDisposition;
   field: string;
   kind: string;
+  note?: string | null;
 }
 
 export type DependentDisposition = "retained" | "detached" | "removed" | "stopping";
@@ -3439,6 +3440,10 @@ export interface Plan {
    */
   expires_at: string;
   /**
+   * 本次计划的影响范围汇总。
+   */
+  impact_scope?: PlanImpactScope | null;
+  /**
    * plan 时连通性结果和密钥的指纹：直连还是走隧道、渲染出的配置都取决于它们，
    * apply 时变了就拒绝执行。旧计划没有这个字段，不检查。
    */
@@ -3462,6 +3467,18 @@ export interface Plan {
   notes?: PlanNote[];
   plan_id: string;
   /**
+   * 计划空跑校验结果（会失败、可能失败、未检查）。旧计划没有。
+   */
+  preflight?: PreflightFinding[];
+  /**
+   * 本计划是否免受空跑校验一般性阻断（如撤销、自动回滚、紧急关门；未固定镜像版本仍阻断）。
+   */
+  preflight_exempt?: boolean;
+  /**
+   * 空跑校验是否达到总超时而提前返回已完成部分。
+   */
+  preflight_timed_out?: boolean;
+  /**
    * 本次计划是否必须带保险执行（高危保护操作）。
    */
   require_armed?: boolean;
@@ -3472,9 +3489,39 @@ export interface Plan {
    */
   suggest?: string[];
   /**
+   * 使用 `--target` 生成裁剪计划时选中的目标列表。
+   */
+  targets?: string[];
+  /**
    * 不阻止 apply 的提醒，例如某台服务器离线，查不到现状。
    */
   warnings?: string[];
+}
+
+/**
+ * 计划影响范围汇总，由计划条目、步骤及依赖关系推导并去重。
+ */
+export interface PlanImpactScope {
+  /**
+   * 会变更配置、网关规则、DNS、证书或上游可达性的域名。
+   */
+  affected_domains?: string[];
+  /**
+   * 会重建、迁移、停止、重启或删除的服务。
+   */
+  disrupted_services?: string[];
+  /**
+   * 依赖或关联到受影响服务的下游服务。
+   */
+  downstream_services?: string[];
+  /**
+   * 受限令牌范围外被隐藏的下游关联服务数量。
+   */
+  hidden_downstream_services?: number;
+  /**
+   * `--brief` 模式下的一行汇总。
+   */
+  summary?: string | null;
 }
 
 export interface PlanItem {
@@ -3484,6 +3531,10 @@ export interface PlanItem {
    */
   address: string;
   after: unknown;
+  /**
+   * 使用 `--target` 裁剪计划时，因被其他目标依赖而自动带入的原因。
+   */
+  auto_included_reason?: string | null;
   before: unknown;
   /**
    * 修改时具体改了哪些字段，由 `before`、`after` 算出。旧计划里没有。
@@ -3573,6 +3624,28 @@ export interface PortSpec {
    */
   udp?: boolean;
 }
+
+/**
+ * 计划空跑校验类别。
+ */
+export type PreflightCheck = "image" | "port" | "disk" | "mount" | "compose";
+
+/**
+ * 单条计划空跑校验结果。
+ */
+export interface PreflightFinding {
+  address: string;
+  check: PreflightCheck;
+  hint?: string | null;
+  level: PreflightLevel;
+  message: string;
+  server?: string | null;
+}
+
+/**
+ * 计划空跑校验结论分级。
+ */
+export type PreflightLevel = "will_fail" | "may_fail" | "unchecked";
 
 /**
  * 服务器之间互相访问用的地址：网关跨机器访问服务时连它，
@@ -4124,6 +4197,24 @@ export interface RouteHeadersSpec {
 }
 
 /**
+ * 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+ */
+export interface RouteInjectSpec {
+  /**
+   * 公开站点仅对已过门禁（持有有效 `wharf_gate`/`wharf_gate_rt`）的用户注入，脚本端点同步验签。
+   */
+  auth_only?: boolean;
+  /**
+   * 要注入的 JavaScript 代码，禁止包含密钥或应用账号占位符。
+   */
+  js: string;
+  /**
+   * 仅对匹配路径前缀的 HTML 生效；为空时全站生效。
+   */
+  paths?: string[];
+}
+
+/**
  * 路由流量场景预设。只支持 caddy 网关。
  */
 export type RouteProfile = "stream" | "long_conn" | "large_upload";
@@ -4228,6 +4319,10 @@ export interface RouteSpec {
    * 例如 `blog.example.com`。
    */
   hostname: string;
+  /**
+   * 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+   */
+  inject?: RouteInjectSpec | null;
   /**
    * 只在内网访问：DNS 指向入口所在机器的内网地址，证书用 DNS 验证签，入口只放行内网来源。只支持 caddy 网关。
    */
@@ -4895,6 +4990,10 @@ export interface ServiceSpec {
    * 资源上限，不填不限。
    */
   limits?: Limits | null;
+  /**
+   * 显式声明的服务关联（目标服务名 → 备注），仅用于提示，不改变启停顺序，修改不重建容器。
+   */
+  links?: Record<string, string>;
   log_alerts?: LogAlertSpec[];
   log_max?: LogMax | null;
   /**

@@ -705,6 +705,10 @@ pub(super) async fn list(
         .server
         .as_ref()
         .is_none_or(|wanted| wanted == *server)
+        && filters
+          .allowed_servers
+          .as_ref()
+          .is_none_or(|allowed| allowed.contains(*server))
     })
     .cloned()
     .collect();

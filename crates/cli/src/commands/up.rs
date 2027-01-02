@@ -1,7 +1,7 @@
 //! `wharf up`：读取当前/指定目录的 `wharf.toml`，打包源码，生成包含服务与路由的计划。
 
 #[path = "up_manifest.rs"]
-mod manifest;
+pub(crate) mod manifest;
 #[path = "up_preserved.rs"]
 mod preserved;
 #[path = "up_render.rs"]
@@ -20,9 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wharf_api_types::{
   ApiError, ErrorCode, normalize_host,
-  plan::{Plan, PlanRequest, Run},
+  plan::{Plan, PlanRequest, Run, RunStatus},
   spec::{AutoUpdatePolicy, BuildSource, Change, Source},
   symlink::check_relative_entry,
+  verify::VerifyReport,
   view::{RouteView, ServiceView},
 };
 
@@ -36,6 +37,7 @@ use crate::{
 
 #[cfg(test)]
 use manifest::UpRouteSpec;
+pub use manifest::UpVerifySpec;
 pub use manifest::WharfManifest;
 use manifest::{MANIFEST_FILE, load_manifest, manifest_path_in_dir};
 use preserved::{
@@ -65,7 +67,8 @@ pub struct UpArgs {
       "wait_lock",
       "verify_before_dns",
       "no_verify_before_dns",
-      "no_defaults"
+      "no_defaults",
+      "no_verify"
     ]
   )]
   pub init: bool,
@@ -75,6 +78,9 @@ pub struct UpArgs {
   /// 新建服务时跳过服务默认值（同 `wharf deploy` / `wharf plan -f`）。
   #[arg(long)]
   pub no_defaults: bool,
+  /// 与 `--apply` 一起用：部署成功后跳过自动执行发布验收。
+  #[arg(long, requires = "apply")]
+  pub no_verify: bool,
   #[command(flatten)]
   pub apply: ApplyFlags,
 }
@@ -102,12 +108,19 @@ pub struct UpPreview {
   pub up: UpContext,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct UpRun {
   pub plan: Plan,
   pub run: Run,
   pub up: UpContext,
+  #[serde(default)]
+  pub deploy_succeeded: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub verify_skipped: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub verify: Option<VerifyReport>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<ApiError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -153,6 +166,14 @@ pub(crate) async fn run(
     Some(name) => name.clone(),
     None => super::dir_name(&args.dir)?,
   };
+  let verify_req = (!args.no_verify)
+    .then(|| {
+      super::verify::build_up_verify_request(
+        &name,
+        manifest.verify.as_ref(),
+      )
+    })
+    .transpose()?;
 
   let existing = match c
     .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
@@ -243,14 +264,104 @@ pub(crate) async fn run(
 
   let ctx = serde_json::to_value(&prepared.context)
     .map_err(anyhow::Error::from)?;
-  super::apply_prepared_plan(
+  let Some((plan, run, armed)) = super::run_prepared_plan(
     c,
     plan,
     args.apply,
     j,
     Some(("up", ctx)),
   )
-  .await
+  .await?
+  else {
+    return Ok(());
+  };
+
+  if run.status != RunStatus::Succeeded {
+    let (out, code) = super::verify::build_up_outcome(
+      plan,
+      run,
+      prepared.context,
+      super::verify::UpVerifyOutcome::DeployFailed,
+    );
+    if j {
+      print::json(&out);
+    } else if !print::is_quiet() {
+      print::run_summary(&out.run);
+    }
+    return Err(CliError::Exit(code));
+  }
+
+  if !j && !print::is_quiet() {
+    print::run_summary(&run);
+    if armed {
+      crate::exec_guard::print_armed_banner_if_needed(c, &run.run_id)
+        .await;
+    }
+  }
+
+  let Some(verify_req) = verify_req else {
+    let (out, _) = super::verify::build_up_outcome(
+      plan,
+      run,
+      prepared.context,
+      super::verify::UpVerifyOutcome::Skipped,
+    );
+    if j {
+      print::json(&out);
+    } else if print::is_quiet() {
+      println!("{}", out.run.run_id);
+    }
+    return Ok(());
+  };
+
+  if !j && !print::is_quiet() {
+    println!("\n部署已成功，开始发布验收...");
+  }
+  let outcome =
+    match super::verify::execute_verify(c, &verify_req).await {
+      Ok(report) => super::verify::UpVerifyOutcome::Report(report),
+      Err(CliError::Api(err)) => {
+        super::verify::UpVerifyOutcome::Errored(err)
+      }
+      Err(CliError::Exit(_)) => {
+        super::verify::UpVerifyOutcome::Errored(ApiError::internal(
+          "发布验收异常退出",
+        ))
+      }
+    };
+  let (out, code) = super::verify::build_up_outcome(
+    plan,
+    run,
+    prepared.context,
+    outcome,
+  );
+  if j {
+    print::json(&out);
+  } else if print::is_quiet() {
+    if code == 0 {
+      println!("{}", out.run.run_id);
+    } else if let Some(err) = &out.error {
+      print::error(err, false);
+    }
+  } else {
+    if let Some(report) = &out.verify {
+      super::verify::print_report(report);
+    }
+    if code != 0
+      && let Some(err) = &out.error
+    {
+      if out.verify.is_none() {
+        print::error(err, false);
+      } else {
+        eprintln!("\n{}", err.message);
+      }
+    }
+  }
+  if code == 0 {
+    Ok(())
+  } else {
+    Err(CliError::Exit(code))
+  }
 }
 
 async fn run_init_from(
@@ -574,6 +685,15 @@ pub(crate) fn prepare_up(
 
   if let Some(volumes) = &manifest.volumes {
     spec.volumes = volumes.clone();
+  }
+
+  if let Some(links) = &manifest.links {
+    let mut normalized = links.clone();
+    wharf_api_types::spec::normalize_service_links(
+      name,
+      &mut normalized,
+    )?;
+    spec.links = normalized;
   }
 
   let owned_routes = service_route_map(name, all_routes);

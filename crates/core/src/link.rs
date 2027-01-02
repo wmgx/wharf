@@ -850,7 +850,7 @@ pub async fn probe(
   for (gateway, route, targets) in routes_by_gateway(world) {
     let gateway_server = gateway.server.as_str();
     if gateway.kind == GatewayKind::Caddy
-      && route.uses_gate()
+      && (route.uses_gate() || route.uses_inject_auth())
       && let Some(core) = &net.core_server
       && core != gateway_server
       && net
