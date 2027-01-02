@@ -48,7 +48,7 @@ async fn gcp_firewall_apply_403_keeps_forbidden_and_rollback_skips_precheck()
   };
   let snap = snapshot::load(&state.db).await.unwrap();
 
-  // 1. 写操作 403 且回滚也失败：必须保留原来的 Forbidden 报错，不得被“回滚失败”覆盖。
+  // 1. 写操作 403 且回滚也失败：仍是 Forbidden，并同时说明缺权限和回滚失败。
   {
     let mut g = store.lock().unwrap();
     g.force_write_403 = true;
@@ -68,7 +68,7 @@ async fn gcp_firewall_apply_403_keeps_forbidden_and_rollback_skips_precheck()
   .unwrap();
   assert_eq!(err.code, ErrorCode::Forbidden);
   assert!(err.message.contains("改防火墙"));
-  assert!(!err.message.contains("回滚失败"));
+  assert!(err.message.contains("回滚失败"));
 
   // 2. 回滚不预查点位：permissions 为空且云端未落盘时直接回滚成功；真实 DELETE 403 才报 Forbidden。
   {

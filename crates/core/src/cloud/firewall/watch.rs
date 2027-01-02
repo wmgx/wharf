@@ -550,6 +550,19 @@ pub(crate) async fn decide(
   Ok(Json(data))
 }
 
+// 撤回成功时也返回 Conflict。撤回失败的说明已含缺权限的原因，错误码和提示仍按缺权限给。
+fn with_undo_failure(
+  mut err: ApiError,
+  undo: Result<(), ApiError>,
+) -> ApiError {
+  if let Err(e) = undo
+    && e.code != ErrorCode::Conflict
+  {
+    err.message = e.message;
+  }
+  err
+}
+
 // 只保留改前从同一来源能建立的新连接。调用失败不等于 TCP 探测返回 false。
 fn lost(
   probes: &[Probe],
@@ -1096,7 +1109,7 @@ pub(in crate::cloud) async fn run(
             &u.server,
             CloudPoint::Firewall,
           );
-          let _ = rollback(
+          let undo = rollback(
             s,
             &mut r,
             &err.message,
@@ -1104,7 +1117,7 @@ pub(in crate::cloud) async fn run(
             Some(RollbackClient::Aliyun(client)),
           )
           .await;
-          return Err(err);
+          return Err(with_undo_failure(err, undo));
         }
         Err(e) => Stage::Revert(e.message),
         Ok(()) if cancel.is_cancelled() => {
@@ -1266,7 +1279,7 @@ async fn run_gcp(
         CloudPoint::Firewall,
       )
       .await;
-      let _ = rollback(
+      let undo = rollback(
         s,
         &mut r,
         &err.message,
@@ -1274,7 +1287,7 @@ async fn run_gcp(
         Some(RollbackClient::Google(client)),
       )
       .await;
-      return Err(err);
+      return Err(with_undo_failure(err, undo));
     }
     Err(gcp_exec::ApplyErr::Failed(e)) => {
       r.pending_op = None;
