@@ -335,6 +335,10 @@ async fn target_not_found_not_in_plan_and_scope_errors_return_hints()
     AgentOp::ProjectStatus { .. } => {
       Ok(json!([running_project("idle", &idle_hash)]))
     }
+    AgentOp::ResolveImages(_) => Ok(json!([{
+      "image": "fixture:1",
+      "digest": format!("sha256:{}", "a".repeat(64))
+    }])),
     other => panic!("意外的 agent 请求：{other:?}"),
   });
 
@@ -639,9 +643,9 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
     ),
   );
   world.services.insert(
-    "hidden_worker".into(),
+    "hidden-worker".into(),
     service_row(
-      "hidden_worker",
+      "hidden-worker",
       json!({
         "server": "s1",
         "source": { "image": "fixture:1" },
@@ -670,7 +674,7 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
   let snap = snapshot::load(&state.db).await.unwrap();
   let db_hash = service_hash(&snap, "db");
   let app_hash = service_hash(&snap, "app");
-  let worker_hash = service_hash(&snap, "hidden_worker");
+  let worker_hash = service_hash(&snap, "hidden-worker");
   let gw_render = snapshot::gateway_render(
     &snap.world,
     &snap.net(&snap.world),
@@ -684,7 +688,7 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
     AgentOp::ProjectStatus { .. } => Ok(json!([
       running_project("db", &db_hash),
       running_project("app", &app_hash),
-      running_project("hidden_worker", &worker_hash),
+      running_project("hidden-worker", &worker_hash),
       {
         "project": "wharf-gw-gw",
         "hash": gw_render.compose_hash,
@@ -754,7 +758,7 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
   let scope = plan.impact_scope.as_ref().expect("应包含影响范围");
   assert_eq!(scope.disrupted_services, vec!["app", "db"]);
   assert_eq!(scope.affected_domains, vec!["db.example.test"]);
-  assert_eq!(scope.downstream_services, vec!["app", "hidden_worker"]);
+  assert_eq!(scope.downstream_services, vec!["app", "hidden-worker"]);
   assert_eq!(scope.hidden_downstream_services, 0);
   assert!(scope.summary.is_none());
 
@@ -775,5 +779,5 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
   assert!(line.contains("app、db"));
   assert!(line.contains("db.example.test"));
   assert!(line.contains("另有 1 个不可见"));
-  assert!(!line.contains("hidden_worker"));
+  assert!(!line.contains("hidden-worker"));
 }

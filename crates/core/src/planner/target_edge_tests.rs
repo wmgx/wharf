@@ -179,7 +179,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
       version: 1,
     },
   );
-  let l4_snap = Snapshot {
+  let make_l4_snap = || Snapshot {
     world: l4_world.clone(),
     owned: vec![OwnedRecord {
       route_id: "l4:tcp.example.test".into(),
@@ -190,6 +190,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
     }],
     ..Default::default()
   };
+  let l4_snap = make_l4_snap();
   let app_hash = service_hash(&l4_snap, "app");
   let digest = format!("sha256:{}", "a".repeat(64));
   state.hub.mock_agent("s1", false, move |op| match op {
@@ -215,7 +216,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
       targets: vec!["gateway/gw".into()],
       ..Default::default()
     },
-    l4_snap.clone(),
+    make_l4_snap(),
     true,
     true,
   )
@@ -234,7 +235,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
       targets: vec!["gateway/gw".into()],
       ..Default::default()
     },
-    l4_snap.clone(),
+    make_l4_snap(),
     true,
     true,
   )
@@ -327,17 +328,17 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
     },
   );
   reach_world.services.insert(
-    "target_app".into(),
+    "target-app".into(),
     service_row(
-      "target_app",
+      "target-app",
       json!({ "server": "s1", "source": { "image": "fixture:1" } }),
       &[],
     ),
   );
   reach_world.services.insert(
-    "remote_app".into(),
+    "remote-app".into(),
     service_row(
-      "remote_app",
+      "remote-app",
       json!({
         "server": "s2", "source": { "image": "fixture:1" },
         "ports": [{ "name": "http", "container": 8080, "host": 20602 }]
@@ -351,7 +352,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
       id: "rt_remote".into(),
       spec: serde_json::from_value(json!({
         "hostname": "remote.example.test",
-        "service": "remote_app",
+        "service": "remote-app",
         "port": "http",
         "gateway": "gw",
         "dns": "manual"
@@ -363,7 +364,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
   seed_world(&state, &reach_world).await;
   let reach_snap = snapshot::load(&state.db).await.unwrap();
   assert!(reach_snap.reach.is_empty());
-  let remote_hash = service_hash(&reach_snap, "remote_app");
+  let remote_hash = service_hash(&reach_snap, "remote-app");
   let digest1 = format!("sha256:{}", "a".repeat(64));
   let digest2 = digest1.clone();
   // s1 不返回 wharf-gw-gw（模拟无关网关存在运行态漂移），且探测 s1->s2 直连失败（切换为反向隧道）；
@@ -380,7 +381,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
   });
   state.hub.mock_agent("s2", false, move |op| match op {
     AgentOp::ProjectStatus { .. } => {
-      Ok(json!([running_project("remote_app", &remote_hash)]))
+      Ok(json!([running_project("remote-app", &remote_hash)]))
     }
     AgentOp::Probe { targets } => {
       Ok(json!(vec![false; targets.len()]))
@@ -394,7 +395,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
   let reach_plan = planner::make_plan(
     &state,
     PlanRequest {
-      targets: vec!["service/target_app".into()],
+      targets: vec!["service/target-app".into()],
       ..Default::default()
     },
   )
@@ -406,7 +407,7 @@ async fn target_pruning_preserves_edge_egress_layer4_and_ignores_stale_reach()
       .plan
       .items
       .iter()
-      .all(|i| i.address == "service/target_app"),
+      .all(|i| i.address == "service/target-app"),
     "旧 reach 为空时无关网关和链路不应被带入：{:?}",
     reach_plan.plan.items
   );
