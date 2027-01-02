@@ -870,7 +870,9 @@ async fn pump(
         resize(dimensions)
       }
       _ = time::sleep_until(expires.unwrap_or(idle)), if expires.is_some() => {
-        write_prediction(input, model, None).await;
+        if model.expire(Instant::now()) {
+          write_prediction(input, model, None).await;
+        }
         continue;
       }
       _ = ping.tick(), if is_host => Message::Ping(Default::default()),
