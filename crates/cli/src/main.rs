@@ -1544,6 +1544,8 @@ pub enum ServiceCmd {
   },
   /// 查看或同步服务环境变量。
   Env(env_sync::ServiceEnvArgs),
+  /// 查看、新增或删除声明式服务关联（仅用于提示，不重建容器）。
+  Link(commands::service_link::ServiceLinkArgs),
   /// 从服务容器的网络探测一个目标。
   Probe(probe::ServiceProbeArgs),
   /// 查看服务的代码包来自哪台服务器的哪个目录。

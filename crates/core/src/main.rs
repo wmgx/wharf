@@ -176,6 +176,7 @@ mod service_debug;
 mod service_defaults;
 mod service_exec;
 mod service_inspect;
+mod service_links;
 mod service_monitor;
 mod service_render;
 mod sessions;

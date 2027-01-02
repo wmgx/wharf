@@ -372,9 +372,11 @@ fn compute_config_diff(
         _ => continue,
       }
     }
-    let from_state = reconstruct_at(&ctx, addr, &from)?;
-    let to_state = reconstruct_at(&ctx, addr, &to)?;
+    let mut from_state = reconstruct_at(&ctx, addr, &from)?;
+    let mut to_state = reconstruct_at(&ctx, addr, &to)?;
     if let Some(allowed) = &auth.services {
+      from_state.hide_links(allowed);
+      to_state.hide_links(allowed);
       let current_route = (kind == KIND_ROUTE)
         .then(|| world.routes.get(name).map(|r| &r.spec))
         .flatten();

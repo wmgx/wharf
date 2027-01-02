@@ -61,6 +61,9 @@ pub struct WharfManifest {
   /// 数据目录挂载（复用 `VolumeSpec`）；省略时已有服务保持线上现值。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub volumes: Option<Vec<VolumeSpec>>,
+  /// 显式声明的服务关联（目标服务名 → 备注），仅用于依赖视图与迁移/改名/删除提醒，不改变启停顺序；省略时已有服务保持线上现值。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub links: Option<BTreeMap<String, String>>,
   /// 域名及门禁配置（字段复用 `RouteSpec`）；删掉某个域名时不自动删除线上路由，只提示。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub routes: Option<Vec<UpRouteSpec>>,
@@ -565,6 +568,15 @@ fn validate_manifest_semantics(
         ));
       }
     }
+  }
+
+  if let Some(links) = &m.links
+    && let Err(e) = wharf_api_types::spec::validate_service_links(
+      m.name.as_deref().unwrap_or_default(),
+      links,
+    )
+  {
+    errors.push(format!("links：{}", e.message));
   }
 
   if let Some(routes) = &m.routes {

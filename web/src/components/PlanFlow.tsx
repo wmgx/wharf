@@ -839,6 +839,16 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                 </div>
                 <div className="text-xs text-muted-foreground">{it.reason}</div>
                 {(it.changes?.length ?? 0) > 0 && <Changes changes={it.changes!} />}
+                {!needs.includes(it.address) && ((it.dependents?.length ?? 0) > 0 || !!it.hidden_dependents) && (
+                  <ul className="mt-1 text-xs text-muted-foreground">
+                    {it.dependents?.map((dep) => (
+                      <li key={JSON.stringify([dep.address, dep.kind, dep.field])}>
+                        <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}{dep.note ? `（${dep.note}）` : ""}
+                      </li>
+                    ))}
+                    {!!it.hidden_dependents && <li>{it.hidden_dependents} 项不可见</li>}
+                  </ul>
+                )}
               </div>
               <div className="flex shrink-0 gap-1">
                 {(it.impacts ?? []).map((k) =>
@@ -873,7 +883,7 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                     <ul className="ml-6 mt-1 text-xs text-muted-foreground">
                       {affected.dependents?.map((dep) => (
                         <li key={JSON.stringify([dep.address, dep.kind, dep.field])}>
-                          <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}
+                          <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}{dep.note ? `（${dep.note}）` : ""}
                         </li>
                       ))}
                       {!!affected.hidden_dependents && <li>{affected.hidden_dependents} 项不可见</li>}

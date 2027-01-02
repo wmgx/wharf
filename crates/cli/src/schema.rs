@@ -273,6 +273,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "service_env_sync",
       schema_for!(crate::env_sync::SyncResponse),
     ),
+    (
+      "service_link",
+      schema_for!(crate::commands::service_link::ServiceLinkEntry),
+    ),
     ("config", schema_for!(view::ConfigItemView)),
     ("service_defaults", schema_for!(spec::ServiceDefaults)),
     ("ref_report", schema_for!(view::RefReport)),
@@ -524,6 +528,8 @@ fn command_output_schema(
         | "wharf service list"
         | "wharf service files"
         | "wharf service files ls"
+        | "wharf service link"
+        | "wharf service link list"
         | "wharf service history"
         | "wharf service sessions"
         | "wharf gateway list"

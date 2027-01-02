@@ -687,6 +687,15 @@ pub(crate) fn prepare_up(
     spec.volumes = volumes.clone();
   }
 
+  if let Some(links) = &manifest.links {
+    let mut normalized = links.clone();
+    wharf_api_types::spec::normalize_service_links(
+      name,
+      &mut normalized,
+    )?;
+    spec.links = normalized;
+  }
+
   let owned_routes = service_route_map(name, all_routes);
   let disposition = existing
     .map(|view| {

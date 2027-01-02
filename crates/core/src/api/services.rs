@@ -304,9 +304,18 @@ pub(crate) async fn deployments(
       run_id,
       compose: crate::log_redact::redact_text(&compose),
       images,
-      spec: spec
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .map(|spec| crate::service_monitor::heartbeat::redact(&spec)),
+      spec: spec.and_then(|s| serde_json::from_str(&s).ok()).map(
+        |spec| {
+          let mut spec =
+            crate::service_monitor::heartbeat::redact(&spec);
+          if let Some(allowed) = &auth.services {
+            crate::scope_filter::filter_service_spec_links(
+              allowed, &mut spec,
+            );
+          }
+          spec
+        },
+      ),
       hash,
       created_at: to_time(created),
       commit,

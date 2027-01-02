@@ -407,6 +407,56 @@ async fn diff_marks_missing_history_and_uses_deployment_fallback() {
 }
 
 #[tokio::test]
+async fn scoped_token_diff_hides_out_of_scope_links() {
+  let state = test_state();
+  seed_server(&state, "s1").await;
+  let admin = full_auth("admin");
+  for name in ["secret-svc", "app"] {
+    let mut spec =
+      stopped_service("s1", "fixture:1", BTreeMap::new());
+    if name == "app" {
+      spec.links.insert("secret-svc".into(), "内部备注".into());
+    }
+    apply_changes(
+      &state,
+      &admin,
+      vec![Change::UpsertService {
+        name: name.into(),
+        spec,
+        no_defaults: true,
+        adopt: None,
+        pins: None,
+        commit: None,
+        migrate: None,
+      }],
+      None,
+    )
+    .await;
+  }
+  let view = |auth| {
+    config_diff(
+      State(state.clone()),
+      auth,
+      Query(DiffQuery {
+        from: Some("1h".into()),
+        ..Default::default()
+      }),
+    )
+  };
+  let scoped = view(scoped_read_auth("scoped-tok", &["app"]))
+    .await
+    .unwrap()
+    .0;
+  assert_eq!(scoped.items.len(), 1);
+  let text = serde_json::to_string(&scoped.items).unwrap();
+  assert!(!text.contains("secret-svc"), "{text}");
+  assert!(!text.contains("内部备注"), "{text}");
+  let full = view(admin.clone()).await.unwrap().0;
+  let text = serde_json::to_string(&full.items).unwrap();
+  assert!(text.contains("links"), "{text}");
+}
+
+#[tokio::test]
 async fn scoped_token_isolates_diff_and_prevents_name_enumeration() {
   let state = test_state();
   seed_server(&state, "s1").await;

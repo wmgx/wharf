@@ -805,6 +805,10 @@ impl World {
           }
           normalize_runtime_options(&mut spec)?;
           normalize_display_metadata(&mut spec)?;
+          wharf_api_types::spec::normalize_service_links(
+            name,
+            &mut spec.links,
+          )?;
           if let Source::Compose {
             content: Some(content),
             ..
@@ -1931,6 +1935,14 @@ impl World {
     &self,
     current: &Self,
   ) -> Result<(), ApiError> {
+    self.validate_against_rename(current, None)
+  }
+
+  pub(crate) fn validate_against_rename(
+    &self,
+    current: &Self,
+    rename: Option<(&str, &str)>,
+  ) -> Result<(), ApiError> {
     crate::oidc::validate_names(self)?;
     crate::secret_policy::validate_world(self)?;
     for (name, server) in &self.servers {
@@ -2019,6 +2031,29 @@ impl World {
       }
     }
     crate::shared_volumes::validate_world(self)?;
+    for (name, row) in &self.services {
+      let previous_name = match rename {
+        Some((from, to)) if name == to => from,
+        _ => name.as_str(),
+      };
+      for target in row.spec.links.keys() {
+        if !self.services.contains_key(target) {
+          let preexisting = current
+            .services
+            .get(previous_name)
+            .is_some_and(|old| old.spec.links.contains_key(target));
+          if !preexisting {
+            return Err(
+              ApiError::invalid(format!(
+                "服务 {name} 声明关联的目标服务 {target} 不存在"
+              ))
+              .with_hint("确认目标服务名，或先部署目标服务")
+              .suggest("wharf service list"),
+            );
+          }
+        }
+      }
+    }
     crate::named_networks::validate_world(self)?;
     for (name, app) in &self.edge_apps {
       crate::edge::validate_app(self, name, &app.spec)?;
@@ -4233,6 +4268,7 @@ fn validate_service(
   crate::shared_volumes::validate_service(name, spec)?;
   crate::data::validate_extra_logs(name, spec)?;
   wharf_api_types::spec::validate_wait_for(spec)?;
+  wharf_api_types::spec::validate_service_links(name, &spec.links)?;
   if let Some(schedule) = &spec.restart_schedule {
     crate::tasks::restart_schedule::validate(schedule)?;
   }
@@ -5226,6 +5262,7 @@ mod tests {
       group: None,
       hidden: false,
       primary_domain: None,
+      links: Default::default(),
       server: server.into(),
       source: Source::Image("traefik/whoami".into()),
       ports: vec![PortSpec {

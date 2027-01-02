@@ -392,7 +392,7 @@ export function ServiceOverviewTab({
                     <span className="flex flex-wrap justify-end gap-x-2">
                       <span className="text-muted-foreground">用到</span>
                       {(svc.uses ?? []).map((u) => (
-                        <Link key={u} to={`/services/${encodeURIComponent(u)}`} className="hover:underline">
+                        <Link key={u} to={`/services/${encodeURIComponent(u)}`} title={svc.spec.links?.[u] || undefined} className="hover:underline">
                           {u}
                         </Link>
                       ))}

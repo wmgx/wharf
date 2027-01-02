@@ -502,6 +502,9 @@ pub struct ServiceSpec {
   /// 主域名：服务有多个域名时优先展示的域名。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub primary_domain: Option<String>,
+  /// 显式声明的服务关联（目标服务名 → 备注），仅用于提示，不改变启停顺序，修改不重建容器。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub links: BTreeMap<String, String>,
 }
 
 #[derive(
@@ -657,6 +660,62 @@ pub fn validate_wait_for(
       }
       _ => {}
     }
+  }
+  Ok(())
+}
+
+pub const MAX_SERVICE_LINKS: usize = 64;
+pub const MAX_SERVICE_LINK_NOTE_CHARS: usize = 200;
+
+pub fn normalize_service_link_note(
+  raw: &str,
+) -> Result<String, crate::ApiError> {
+  let trimmed = raw.trim();
+  if trimmed.chars().any(char::is_control) {
+    return Err(
+      crate::ApiError::invalid("服务关联备注不能包含换行或控制字符")
+        .with_hint("请使用单行简短备注（最多 200 字）"),
+    );
+  }
+  if trimmed.chars().count() > MAX_SERVICE_LINK_NOTE_CHARS {
+    return Err(crate::ApiError::invalid(format!(
+      "服务关联备注最多 {MAX_SERVICE_LINK_NOTE_CHARS} 个字符"
+    )));
+  }
+  Ok(trimmed.to_string())
+}
+
+pub fn validate_service_links(
+  service: &str,
+  links: &BTreeMap<String, String>,
+) -> Result<(), crate::ApiError> {
+  if links.len() > MAX_SERVICE_LINKS {
+    return Err(crate::ApiError::invalid(format!(
+      "每个服务最多声明 {MAX_SERVICE_LINKS} 条服务关联"
+    )));
+  }
+  for (target, note) in links {
+    crate::validate_name("服务", target)?;
+    if !service.is_empty() && target == service {
+      return Err(
+        crate::ApiError::invalid(format!(
+          "服务 {service} 不能关联自己"
+        ))
+        .with_hint("填写其他服务名"),
+      );
+    }
+    normalize_service_link_note(note)?;
+  }
+  Ok(())
+}
+
+pub fn normalize_service_links(
+  service: &str,
+  links: &mut BTreeMap<String, String>,
+) -> Result<(), crate::ApiError> {
+  validate_service_links(service, links)?;
+  for note in links.values_mut() {
+    *note = normalize_service_link_note(note)?;
   }
   Ok(())
 }
@@ -2824,5 +2883,38 @@ mod auto_update_policy_tests {
     assert!(serialized.get("auto_update_policy").is_none());
     assert!(serialized.get("auto_update_allow_stateful").is_none());
     assert!(serialized.get("auto_update_backup").is_none());
+    assert!(serialized.get("links").is_none());
+  }
+
+  #[test]
+  fn service_links_validation_allows_cycles_and_rejects_self_or_control_chars()
+   {
+    let mut a: ServiceSpec =
+      serde_json::from_value(serde_json::json!({
+        "server": "s1",
+        "source": { "image": "fixture:1" },
+        "links": { "b": "  面板 SQLite 上游  " }
+      }))
+      .unwrap();
+    let b: ServiceSpec = serde_json::from_value(serde_json::json!({
+      "server": "s1",
+      "source": { "image": "fixture:1" },
+      "links": { "a": "回调通知" }
+    }))
+    .unwrap();
+    normalize_service_links("a", &mut a.links).unwrap();
+    assert_eq!(a.links["b"], "面板 SQLite 上游");
+    // 声明式关联允许循环，不影响启动依赖环校验。
+    validate_service_dependencies([("a", &a), ("b", &b)]).unwrap();
+
+    // 拒绝自关联与换行控制字符。
+    let self_link =
+      BTreeMap::from([("a".to_string(), "self".to_string())]);
+    assert!(validate_service_links("a", &self_link).is_err());
+    let newline = BTreeMap::from([(
+      "b".to_string(),
+      "第一行\n第二行".to_string(),
+    )]);
+    assert!(validate_service_links("a", &newline).is_err());
   }
 }
