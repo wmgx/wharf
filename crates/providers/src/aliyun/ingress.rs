@@ -96,7 +96,10 @@ impl Session {
       }
       (Some(id), Some(fields)) => {
         query.insert("SecurityGroupRuleId".into(), id);
-        for (name, value) in fields {
+        // 修改接口收到 NicType 就报 InvalidOperation.ModifyNicType，值没变也一样。
+        for (name, value) in
+          fields.iter().filter(|(name, _)| **name != "NicType")
+        {
           query.insert((*name).into(), value);
         }
         "ModifySecurityGroupRule"
