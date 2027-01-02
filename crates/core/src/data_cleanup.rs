@@ -491,7 +491,12 @@ async fn delete_candidate(
   };
   let obsolete = item.kind == MigrateOldData
     && item.blocked_reason.as_deref().is_some_and(|r| {
-      matches!(r, "服务已同名重建" | "服务已回到该服务器")
+      matches!(
+        r,
+        "服务已同名重建"
+          | "服务已回到该服务器"
+          | "任务已回到该服务器"
+      )
     });
   if item.blocked && !obsolete && c.record.is_none() {
     return Ok(block(
@@ -503,12 +508,20 @@ async fn delete_candidate(
   {
     LockSpec::CoreMaintenance
   } else {
-    item
-      .service
-      .as_ref()
-      .map_or(LockSpec::CoreMaintenance, |service| {
-        LockSpec::Cleanup(service.clone())
-      })
+    item.service.as_ref().map_or(
+      LockSpec::CoreMaintenance,
+      |service| {
+        let key = if item.kind == OrphanTaskData {
+          format!(
+            "{}{service}",
+            wharf_api_types::agent::TASK_DATA_PREFIX
+          )
+        } else {
+          service.clone()
+        };
+        LockSpec::Cleanup(key)
+      },
+    )
   };
   let guard = state.locks.acquire(lock, "清理遗留数据")?;
   if matches!(
@@ -554,7 +567,7 @@ async fn delete_locked_candidate(
     return Ok(block("资源归属已发生变化".into()));
   }
   if item.kind == MigrateOldData
-    && let Some(reason) = obsolete_migration(&snap, item)
+    && let Some(reason) = obsolete_migration(&snap, &inv, item)
   {
     finish_record(state, c, None).await?;
     return Ok(block(reason.into()));
@@ -567,6 +580,15 @@ async fn delete_locked_candidate(
     return Ok(block(
       item.blocked_reason.clone().unwrap_or_default(),
     ));
+  }
+  if item.service.as_deref().is_some_and(|s| {
+    s.starts_with(wharf_api_types::agent::TASK_DATA_PREFIX)
+  }) {
+    if matches!(item.kind, MigrateOldData | MigrateTargetBackup) {
+      state.hub.require_task_data_sync(&item.server)?;
+    } else if matches!(item.kind, OrphanBackupRepo | RestoreBackup) {
+      state.hub.require_task_data_backup(&item.server)?;
+    }
   }
   let conn = state.hub.require_data_cleanup(&item.server)?;
   let response: CleanupDeleteResult = state

@@ -186,6 +186,8 @@ fn install(
       "wharf.db-wal",
       "wharf.db-shm",
       "wharf.db-journal",
+      db::CREDENTIALS_KEY_PREV_FILE,
+      db::CREDENTIALS_KEY_NEXT_FILE,
     ]) {
       let current = data.join(name);
       match fs::symlink_metadata(&current) {
@@ -353,6 +355,8 @@ pub(crate) fn restore(
     "wharf.db-wal",
     "wharf.db-shm",
     "wharf.db-journal",
+    db::CREDENTIALS_KEY_PREV_FILE,
+    db::CREDENTIALS_KEY_NEXT_FILE,
   ]) {
     match fs::symlink_metadata(data_dir.join(name)) {
       Ok(m) if m.is_file() => existing = true,

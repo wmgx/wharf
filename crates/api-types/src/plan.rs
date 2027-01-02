@@ -39,6 +39,38 @@ pub struct PlanRequest {
   pub note: Option<String>,
 }
 
+fn default_true() -> bool {
+  true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskMovePlan {
+  pub task: String,
+  pub to: String,
+  #[serde(default = "default_true")]
+  pub migrate_data: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bwlimit: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spec: Option<crate::view::TaskSpec>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRestorePlan {
+  pub task: String,
+  pub snapshot: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub from: Option<String>,
+  #[serde(default = "default_true")]
+  pub pre_snapshot: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(
   tag = "action",

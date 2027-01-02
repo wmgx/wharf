@@ -312,38 +312,20 @@ pub(super) async fn check(
 ) -> Option<String> {
   if cfg.get(BUILTIN_OFFLINE).is_none_or(Override::enabled)
     && let Some(subject) = subject
-    && (id == "task"
-      || (id == "backup" && subject == crate::core_backup::REPO))
-  {
-    let servers = if id == "task" {
-      crate::tasks::notification_server(state, subject)
-        .await
-        .into_iter()
-        .collect()
-    } else {
-      state
-        .db
-        .call(|c| {
-          Ok(
-            crate::core_node::load_persisted(c)?
-              .map(|(server, _)| server)
-              .into_iter()
-              .chain(db::setting(c, crate::core_backup::TO)?)
-              .collect::<Vec<_>>(),
-          )
-        })
-        .await
-        .unwrap_or_default()
-    };
-    if let Some(reason) = with(|m| {
+    && let Some(servers) =
+      crate::tasks::data_backup::offline_alert_servers(
+        state, id, subject,
+      )
+      .await
+    && let Some(reason) = with(|m| {
       servers.into_iter().find_map(|server| {
         m.firing
           .get(&("server_offline".to_string(), server))
           .map(|entry| entry.title.clone())
       })
-    }) {
-      return Some(reason);
-    }
+    })
+  {
+    return Some(reason);
   }
   let need_world = cached_world.is_none()
     && subject.is_some()

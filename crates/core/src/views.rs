@@ -1618,6 +1618,7 @@ mod tests {
             image: None,
             env: BTreeMap::new(),
             hook: Some("secret_hook_token_1234567890".into()),
+            backup: None,
           },
           timeout_secs: 600,
           enabled: true,

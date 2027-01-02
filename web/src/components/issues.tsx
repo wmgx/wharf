@@ -96,7 +96,11 @@ export function issueDestination({ code, subject }: Issue) {
       return { path: `/services/${name}`, label: "查看服务" };
     case "gateway": return { path: `/gateways/${name}`, label: "查看入口" };
     case "edge": return { path: `/edge/${name}`, label: "查看应用" };
-    case "task": return { path: `/tasks/${name}?tab=runs`, label: "查看运行记录" };
+    case "task":
+      if (["task_backup_failed", "task_backup_stale", "backup_spike"].includes(code)) {
+        return { path: `/tasks/${name}?tab=data&sub=backup`, label: "查看备份" };
+      }
+      return { path: `/tasks/${name}?tab=runs`, label: "查看运行记录" };
     case "domain": return { path: `/domains?q=${name}`, label: "查看域名" };
     case "route": return { path: `/domains/${name}`, label: "查看域名" };
     default: return code === "domain_expiring"

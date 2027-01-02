@@ -160,6 +160,12 @@ pub async fn load_plan_for(
             Step::Protected { .. } => {
               Some("高危运维受防失联保护，无法直接重试")
             }
+            Step::TaskMove { .. } => {
+              Some("任务换机失败后请重新生成计划再执行")
+            }
+            Step::TaskRestore { .. } => {
+              Some("任务恢复失败后请重新生成计划再执行")
+            }
             _ => None,
           })
           .or((!has_meta).then_some("这次执行没有保存重试信息"))

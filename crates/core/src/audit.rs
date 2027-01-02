@@ -348,6 +348,15 @@ pub fn should_record(method: &Method, path: &str) -> bool {
         ]
         .iter()
         .any(|&suffix| path.ends_with(suffix)))
+      || (path.starts_with("/api/tasks/")
+        && [
+          "/files/download",
+          "/files/tail",
+          "/files/grep",
+          "/backups/extract",
+        ]
+        .iter()
+        .any(|&suffix| path.ends_with(suffix)))
       || path.ends_with("/artifacts/download")
       || path.ends_with("/connect"))
 }
@@ -858,6 +867,9 @@ fn shell_log_redacts_commands_and_audit_records_sensitive_reads() {
     "/api/edge/w/script",
     "/api/servers/s1/host-units",
     "/api/servers/s1/host-units/app.service/logs",
+    "/api/tasks/nightly/files/download",
+    "/api/tasks/nightly/files/tail",
+    "/api/tasks/nightly/files/grep",
   ] {
     assert!(should_record(&Method::GET, path), "{path}");
   }

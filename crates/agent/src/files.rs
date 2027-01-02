@@ -27,6 +27,10 @@ use crate::{
 };
 
 mod extended;
+mod task;
+
+pub use task::handle_task;
+pub(crate) use task::open_task_data_root;
 
 const UPLOAD_SUFFIX: &str = ".wharf-upload";
 fn parse_rel(rel: &str) -> Result<Vec<CString>, ApiError> {

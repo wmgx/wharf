@@ -116,6 +116,7 @@ pub(crate) async fn check_space(
       AgentOp::DirSpace {
         service: service.into(),
         measure_data,
+        kind: wharf_api_types::agent::SyncKind::ServiceData,
       },
       Duration::from_secs(30),
       None,

@@ -49,6 +49,14 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
     n if n.starts_with(crate::backup::SECRET_PREFIX) => {
       ("备份", true, true)
     }
+    n if n
+      .starts_with(crate::tasks::data_backup::HTTP_HASH_PREFIX) =>
+    {
+      ("任务备份", true, false)
+    }
+    n if n.starts_with(crate::tasks::data_backup::SECRET_PREFIX) => {
+      ("任务备份", true, true)
+    }
     crate::render::TUNNEL_TOKEN_SECRET => ("隧道", true, true),
     n if n.starts_with(crate::acme_dns::SECRET_PREFIX)
       || n.starts_with(ACME_PREFIX) =>

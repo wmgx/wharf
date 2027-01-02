@@ -132,7 +132,7 @@ mod planning {
             params![service, hash, compose, images.to_string(), spec.to_string(), instance, commit],
           ).map_err(db::sql_err)?;
         }
-        c.execute("INSERT INTO tasks VALUES ('old-task',?1,0,0)", [TASK]).map_err(db::sql_err)?;
+        c.execute("INSERT INTO tasks (name, spec, created_at, updated_at) VALUES ('old-task',?1,0,0)", [TASK]).map_err(db::sql_err)?;
         c.execute("INSERT INTO plans VALUES ('p_old','pending',?1,?2,'[]',0,0)", [OLD_PLAN, OLD_STEPS]).map_err(db::sql_err)?;
         Ok(())
       }

@@ -21,6 +21,8 @@ use crate::{
   commands::out,
 };
 
+#[path = "task_backup.rs"]
+mod backup;
 #[path = "task_set.rs"]
 mod edit;
 #[path = "task_runtime.rs"]
@@ -61,12 +63,47 @@ pub enum TaskCmd {
     #[arg(long)]
     dry_run: bool,
   },
+  /// 修改定时任务配置（脚本任务换服务器会直接执行迁移，加 `--dry-run` 只看计划）。
   Set(edit::SetArgs),
   Cancel {
     run_id: i64,
   },
   /// 列出或下载任务运行产物。
   Artifacts(crate::task_artifacts::ArtifactArgs),
+  /// 列出或操作脚本任务 `/data` 持久目录里的文件。例：`wharf ops task files nightly subdir`。
+  #[command(args_conflicts_with_subcommands = true)]
+  Files {
+    #[command(subcommand)]
+    cmd: Option<crate::files::FilesCmd>,
+    name: Option<String>,
+    path: Option<String>,
+  },
+  /// 从脚本任务 `/data` 持久目录下载一个文件。例：`wharf ops task download nightly report.csv -o report.csv`。
+  Download {
+    name: String,
+    /// `/data` 下的相对路径。
+    path: String,
+    /// 存到哪里，不给时用文件名存在当前目录；`-` 输出到标准输出。
+    #[arg(short, long)]
+    output: Option<String>,
+    /// 本地目标文件已存在时强制覆盖。
+    #[arg(short, long)]
+    force: bool,
+  },
+  /// 上传一个本机文件到脚本任务 `/data` 持久目录，已有的会被覆盖（最大 100 MB）。需要 exec 权限。
+  /// 例：`wharf ops task upload nightly ./seed.json seed.json`。
+  Upload {
+    name: String,
+    /// 本机文件。
+    local: std::path::PathBuf,
+    /// `/data` 下的相对路径。
+    path: String,
+  },
+  /// 管理脚本任务 `/data` 的定时备份、快照浏览、提取、对比与留底。
+  #[command(subcommand)]
+  Backup(backup::TaskBackupCmd),
+  /// 从备份快照恢复脚本任务 `/data`（走计划与确认，默认先给当前数据留快照）。
+  Restore(backup::TaskRestoreArgs),
   /// 最近的运行记录，最新一条带完整输出。
   Logs {
     name: String,
@@ -265,6 +302,54 @@ pub async fn task(
     TaskCmd::Artifacts(args) => {
       crate::task_artifacts::run(c, args, j).await
     }
+    TaskCmd::Files { cmd: Some(cmd), .. } => {
+      crate::files::run_for(c, crate::files::FilesScope::Task, cmd, j)
+        .await
+    }
+    TaskCmd::Files { name, path, .. } => {
+      let name = name.ok_or_else(|| {
+        ApiError::invalid("请指定任务名")
+          .suggest("wharf ops task files --help")
+      })?;
+      crate::files::list_for(
+        c,
+        crate::files::FilesScope::Task,
+        &name,
+        path.as_deref().unwrap_or(""),
+        j,
+      )
+      .await
+    }
+    TaskCmd::Download {
+      name,
+      path,
+      output,
+      force,
+    } => {
+      crate::files::download_for(
+        c,
+        crate::files::FilesScope::Task,
+        &name,
+        &path,
+        output,
+        force,
+        j,
+      )
+      .await
+    }
+    TaskCmd::Upload { name, local, path } => {
+      crate::files::upload_for(
+        c,
+        crate::files::FilesScope::Task,
+        &name,
+        &local,
+        &path,
+        j,
+      )
+      .await
+    }
+    TaskCmd::Backup(cmd) => backup::run_backup(c, cmd, j).await,
+    TaskCmd::Restore(args) => backup::run_restore(c, args, j).await,
     TaskCmd::Run { name, env, no_wait } => {
       run(c, &name, &env, no_wait, j).await
     }
@@ -367,6 +452,7 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
       runtime,
       runtime_env,
       code,
+      backup,
       ..
     } = &t.spec.how
     {
@@ -376,6 +462,13 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
           .as_deref()
           .unwrap_or_else(|| runtime_name(*runtime))
       );
+      if let Some(backup) = backup {
+        println!("自动备份：备份到 {}", backup.to);
+        crate::print::backup_policy(
+          backup.retention.unwrap_or_default(),
+          &backup.exclude,
+        );
+      }
       if let Some(url) = &t.hook_url {
         println!("触发地址：{url}");
       }
@@ -497,26 +590,27 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
       std::fs::read_to_string(file)
         .map_err(|_| ApiError::invalid("读取脚本失败"))?
     };
-    let old = if a.no_hook || a.hook {
-      None
-    } else {
-      match c
-        .get::<TaskView>(&format!("/api/tasks/{}", seg(&a.name)))
-        .await
-      {
-        Ok(task) => match task.spec.how {
-          TaskKind::Script { hook, .. } => {
+    let (old_hook, old_backup) = match c
+      .get::<TaskView>(&format!("/api/tasks/{}", seg(&a.name)))
+      .await
+    {
+      Ok(task) => match task.spec.how {
+        TaskKind::Script { hook, backup, .. } => (
+          if a.no_hook || a.hook {
+            None
+          } else {
             hook.map(|_| String::new())
-          }
-          _ => None,
-        },
-        Err(CliError::Api(error))
-          if error.code == wharf_api_types::ErrorCode::NotFound =>
-        {
-          None
-        }
-        Err(error) => return Err(error),
+          },
+          backup,
+        ),
+        _ => (None, None),
+      },
+      Err(CliError::Api(error))
+        if error.code == wharf_api_types::ErrorCode::NotFound =>
+      {
+        (None, None)
       }
+      Err(error) => return Err(error),
     };
     let env = a
       .env
@@ -543,7 +637,12 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
           .unwrap_or_default(),
         image: a.script_image,
         env,
-        hook: if a.hook { Some(String::new()) } else { old },
+        hook: if a.hook {
+          Some(String::new())
+        } else {
+          old_hook
+        },
+        backup: old_backup,
       },
       need_server(a.server)?,
     )
@@ -913,4 +1012,78 @@ fn cli_parses_core_status_schedule_and_task_28_2_flags() {
   assert!(args.expect_regex);
   assert!(args.warn_if_empty);
   assert!(args.notify_on_change);
+}
+
+#[test]
+fn cli_parses_task_files_download_and_upload() {
+  let app = crate::command_paths::app();
+  let (cli, _) = crate::command_paths::parse(
+    &app,
+    &["wharf", "ops", "task", "files", "nightly", "sub"],
+  )
+  .unwrap();
+  assert!(matches!(
+    cli.command,
+    crate::Command::Task(TaskCmd::Files {
+      cmd: None,
+      name: Some(name),
+      path: Some(path),
+    }) if name == "nightly" && path == "sub"
+  ));
+
+  let (cli, _) = crate::command_paths::parse(
+    &app,
+    &[
+      "wharf", "ops", "task", "files", "rm", "nightly", "a.txt", "-r",
+    ],
+  )
+  .unwrap();
+  assert!(matches!(
+    cli.command,
+    crate::Command::Task(TaskCmd::Files {
+      cmd: Some(crate::files::FilesCmd::Rm {
+        name,
+        path,
+        recursive: true,
+      }),
+      ..
+    }) if name == "nightly" && path == "a.txt"
+  ));
+
+  let (cli, _) = crate::command_paths::parse(
+    &app,
+    &[
+      "wharf", "ops", "task", "download", "nightly", "a.txt", "-o",
+      "-",
+    ],
+  )
+  .unwrap();
+  assert!(matches!(
+    cli.command,
+    crate::Command::Task(TaskCmd::Download {
+      name,
+      path,
+      output: Some(output),
+      force: false,
+    }) if name == "nightly" && path == "a.txt" && output == "-"
+  ));
+
+  let (cli, _) = crate::command_paths::parse(
+    &app,
+    &[
+      "wharf",
+      "ops",
+      "task",
+      "upload",
+      "nightly",
+      "./local.txt",
+      "remote.txt",
+    ],
+  )
+  .unwrap();
+  assert!(matches!(
+    cli.command,
+    crate::Command::Task(TaskCmd::Upload { name, path, .. })
+      if name == "nightly" && path == "remote.txt"
+  ));
 }

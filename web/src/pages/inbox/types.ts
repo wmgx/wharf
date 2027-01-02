@@ -72,6 +72,8 @@ const ISSUE_FALLBACK_REASON: Record<string, string> = {
   unmanaged_container: "宿主机上发现未纳管容器",
   vendor_token_invalid: "外部厂商凭据校验失败",
   recovery_low: "可用登录恢复码不足",
+  task_backup_failed: "脚本任务 /data 备份失败",
+  task_backup_stale: "脚本任务 /data 超过 48 小时无成功备份",
 };
 
 /** 合并 /api/alerts 与 status.issues 为待处理列表项。 */

@@ -302,6 +302,14 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/core/snapshots/{id}",
       axum::routing::delete(crate::db_snapshot::delete_api),
     )
+    .route(
+      "/api/core/rekey",
+      get(crate::core_rekey::status).post(crate::core_rekey::rekey),
+    )
+    .route(
+      "/api/core/rekey/purge-prev",
+      post(crate::core_rekey::purge_prev),
+    )
     .route("/api/session", get(crate::login::show))
     .route("/api/setup", post(crate::login::setup))
     .route("/api/login", post(crate::login::login))
@@ -1133,6 +1141,60 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route(
       "/api/tasks/{name}/artifacts",
       get(crate::tasks::artifacts::list),
+    )
+    .route(
+      "/api/tasks/{name}/files",
+      get(crate::tasks::data_files::list)
+        .put(crate::tasks::data_files::upload)
+        .delete(crate::tasks::data_files::rm)
+        .layer(axum::extract::DefaultBodyLimit::max(
+          crate::files_api::MAX_UPLOAD,
+        )),
+    )
+    .route(
+      "/api/tasks/{name}/files/download",
+      get(crate::tasks::data_files::download),
+    )
+    .route(
+      "/api/tasks/{name}/files/tail",
+      get(crate::tasks::data_files::tail),
+    )
+    .route(
+      "/api/tasks/{name}/files/grep",
+      get(crate::tasks::data_files::grep),
+    )
+    .route(
+      "/api/tasks/{name}/files/mkdir",
+      post(crate::tasks::data_files::mkdir),
+    )
+    .route(
+      "/api/tasks/{name}/files/mv",
+      post(crate::tasks::data_files::mv),
+    )
+    .route(
+      "/api/tasks/{name}/backups",
+      get(crate::tasks::data_backup::list)
+        .post(crate::tasks::data_backup::run_now),
+    )
+    .route(
+      "/api/tasks/{name}/backups/ls",
+      get(crate::tasks::data_backup::ls),
+    )
+    .route(
+      "/api/tasks/{name}/backups/extract",
+      get(crate::tasks::data_backup::extract),
+    )
+    .route(
+      "/api/tasks/{name}/backups/diff",
+      get(crate::tasks::data_backup::diff),
+    )
+    .route(
+      "/api/tasks/{name}/backups/keep",
+      post(crate::tasks::data_backup::keep),
+    )
+    .route(
+      "/api/tasks/{name}/backups/unlock",
+      post(crate::tasks::data_backup::unlock),
     )
     .route(
       "/api/tasks/{name}/runs/{run_id}/artifacts/download",
