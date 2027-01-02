@@ -73,6 +73,13 @@ impl TargetAddr {
   }
 }
 
+/// 构造对比用 `before_net`：整体对齐为本次探测的 `net.reach`，避免历史 reach 缓存为空或过期制造假差异。
+pub(super) fn align_before_net(before_net: &Net, net: &Net) -> Net {
+  let mut aligned = before_net.clone();
+  aligned.reach.clone_from(&net.reach);
+  aligned
+}
+
 pub(crate) fn reject_service_action() -> ApiError {
   ApiError::invalid("service_action 不能与 --target 同时使用")
     .with_hint("批量服务操作已自带目标筛选；如需按对象裁剪请使用 wharf plan --target <类型>/<名称>")
@@ -351,8 +358,9 @@ impl TargetContext {
     nets: (&Net, &Net),
   ) -> BTreeSet<String> {
     let (before_net, net) = nets;
+    let before_net_cmp = align_before_net(before_net, net);
     let mut hosts =
-      affected_hosts(snap, current, before_net, desired, net);
+      affected_hosts(snap, current, &before_net_cmp, desired, net);
     for addr in self.closure.keys() {
       match addr.kind {
         TargetKind::Route => {
@@ -398,8 +406,12 @@ impl TargetContext {
     nets: (&Net, &Net),
   ) -> BTreeSet<String> {
     let (before_net, net) = nets;
+    let before_net_cmp = align_before_net(before_net, net);
     let mut ids = crate::dns_records::affected_ids(
-      current, before_net, desired, net,
+      current,
+      &before_net_cmp,
+      desired,
+      net,
     );
     for addr in self.closure.keys() {
       if addr.kind == TargetKind::Dns {

@@ -17,7 +17,10 @@ use crate::{
 
 use super::{
   Builder, Step,
-  target::{TargetAddr, TargetContext, TargetKind, parse_kind_name},
+  target::{
+    TargetAddr, TargetContext, TargetKind, align_before_net,
+    parse_kind_name,
+  },
   target_closure::{
     route_points_to, service_uses_self_ref, service_uses_var,
   },
@@ -45,11 +48,7 @@ impl TargetContext {
     nets: (&Net, &Net),
   ) {
     let (before_net, net) = nets;
-    // 固定连通性探测结果，避免无关服务因历史 reach 缓存为空而在 before/after 之间产生假差异。
-    let mut before_net_cmp = before_net.clone();
-    for (pair, &reachable) in &net.reach {
-      before_net_cmp.reach.insert(pair.clone(), reachable);
-    }
+    let before_net_cmp = align_before_net(before_net, net);
 
     let mut hash_cache = BTreeMap::<String, bool>::new();
     let mut render_changed = |svc: &str| -> bool {
@@ -658,19 +657,14 @@ fn step_resource_allowed(
     | Step::EdgeSyncCrons { app }
     | Step::EdgeRollback { app, .. }
     | Step::EdgeSplit { app, .. }
-    | Step::EdgeAttach { app, .. }
     | Step::EdgeAttachRoute { app, .. } => ctx
       .closure
       .contains_key(&TargetAddr::new(TargetKind::Edge, app)),
+    Step::EdgeAttach { hostname, app, .. } => {
+      edge_domain_allowed(ctx, runtime, app, hostname)
+    }
     Step::EdgeDetach { domain } => {
-      ctx
-        .closure
-        .contains_key(&TargetAddr::new(TargetKind::Edge, &domain.app))
-        || ctx.closure.contains_key(&TargetAddr::new(
-          TargetKind::Route,
-          &domain.hostname,
-        ))
-        || runtime.routes.contains(&domain.hostname)
+      edge_domain_allowed(ctx, runtime, &domain.app, &domain.hostname)
     }
     Step::EdgeDetachRoute { route } => ctx
       .closure
@@ -725,4 +719,19 @@ fn step_resource_allowed(
     | Step::Protected { .. }
     | Step::CoreBackup { .. } => false,
   }
+}
+
+fn edge_domain_allowed(
+  ctx: &TargetContext,
+  runtime: &RuntimeAllowed,
+  app: &str,
+  hostname: &str,
+) -> bool {
+  ctx
+    .closure
+    .contains_key(&TargetAddr::new(TargetKind::Edge, app))
+    || ctx
+      .closure
+      .contains_key(&TargetAddr::new(TargetKind::Route, hostname))
+    || runtime.routes.contains(hostname)
 }

@@ -2281,6 +2281,9 @@ fn plaintext_hop(
 }
 
 #[cfg(test)]
+#[path = "planner/target_edge_tests.rs"]
+mod target_edge_tests;
+#[cfg(test)]
 #[path = "planner/target_rework_tests.rs"]
 mod target_rework_tests;
 #[cfg(test)]

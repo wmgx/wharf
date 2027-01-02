@@ -21,7 +21,10 @@ use crate::{
 use super::{
   Builder,
   dns::affected_hosts,
-  target::{TargetAddr, TargetContext, TargetKind, parse_kind_name},
+  target::{
+    TargetAddr, TargetContext, TargetKind, align_before_net,
+    parse_kind_name,
+  },
   target_closure::route_points_to,
   target_guard::RuntimeAllowed,
 };
@@ -90,10 +93,14 @@ impl TargetContext {
     b: &mut Builder,
   ) -> Result<(), ApiError> {
     let (before_net, net) = nets;
+    let before_net_cmp = align_before_net(before_net, net);
     let dns_affected =
-      affected_hosts(snap, current, before_net, desired, net);
+      affected_hosts(snap, current, &before_net_cmp, desired, net);
     let dns_record_affected = crate::dns_records::affected_ids(
-      current, before_net, desired, net,
+      current,
+      &before_net_cmp,
+      desired,
+      net,
     );
 
     let mut changed_gateways = BTreeMap::<String, String>::new();
@@ -103,9 +110,10 @@ impl TargetContext {
       .chain(current.gateways.keys())
       .collect::<BTreeSet<_>>()
     {
-      let before = snapshot::gateway_render(current, before_net, gw)
-        .ok()
-        .map(|r| (r.compose_hash, r.config_hash));
+      let before =
+        snapshot::gateway_render(current, &before_net_cmp, gw)
+          .ok()
+          .map(|r| (r.compose_hash, r.config_hash));
       let after = snapshot::gateway_render(desired, net, gw)
         .ok()
         .map(|r| (r.compose_hash, r.config_hash));
@@ -117,7 +125,7 @@ impl TargetContext {
       }
     }
     let before_links: BTreeMap<LinkKey, String> =
-      crate::link::projects(current, before_net)
+      crate::link::projects(current, &before_net_cmp)
         .unwrap_or_default()
         .into_iter()
         .map(|p| ((p.server, p.project), p.hash))
@@ -128,15 +136,41 @@ impl TargetContext {
         .into_iter()
         .map(|p| ((p.server, p.project), (p.hash, p.gateway)))
         .collect();
-    let egress_servers: BTreeSet<String> = self
-      .service_names()
-      .into_iter()
-      .filter_map(|svc| desired.services.get(&svc))
-      .filter(|row| row.spec.use_egress)
-      .map(|row| row.spec.server.clone())
-      .collect();
+    let mut egress_servers = BTreeMap::<String, String>::new();
+    for srv in desired.servers.keys() {
+      if self
+        .closure
+        .contains_key(&TargetAddr::new(TargetKind::Server, srv))
+      {
+        continue;
+      }
+      if crate::egress::effective(srv, current, &before_net_cmp)
+        != crate::egress::effective(srv, desired, net)
+      {
+        egress_servers.insert(
+          srv.clone(),
+          egress_change_reason(self, current, desired, srv),
+        );
+      }
+    }
+    for svc in self.service_names() {
+      if let Some(row) = desired.services.get(&svc)
+        && row.spec.use_egress
+      {
+        egress_servers
+          .entry(row.spec.server.clone())
+          .or_insert_with(|| {
+            format!(
+              "因 {} 上的目标服务启用了出口代理而自动包含",
+              row.spec.server
+            )
+          });
+      }
+    }
     let kept_edge_domains =
       kept_edge_domain_map(snap, current, desired, &self.closure);
+    let kept_layer4_hosts =
+      kept_layer4_host_map(current, desired, &self.closure);
 
     let ctx = FinalizeContext {
       dns_affected: &dns_affected,
@@ -146,6 +180,7 @@ impl TargetContext {
       after_links: &after_links,
       egress_servers: &egress_servers,
       kept_edge_domains: &kept_edge_domains,
+      kept_layer4_hosts: &kept_layer4_hosts,
     };
     let mut keep_ids = BTreeSet::new();
     let mut reasons = BTreeMap::<u32, Option<String>>::new();
@@ -204,8 +239,9 @@ struct FinalizeContext<'a> {
   changed_gateways: &'a BTreeMap<String, String>,
   before_links: &'a BTreeMap<LinkKey, String>,
   after_links: &'a BTreeMap<LinkKey, (String, String)>,
-  egress_servers: &'a BTreeSet<String>,
+  egress_servers: &'a BTreeMap<String, String>,
   kept_edge_domains: &'a BTreeMap<String, String>,
+  kept_layer4_hosts: &'a BTreeMap<String, String>,
 }
 
 fn classify_item(
@@ -255,6 +291,13 @@ fn classify_item(
         Some(KeepItem::Auto(format!(
           "因 edge/{edge_app} 绑定此域名而自动包含"
         )))
+      } else if item.layer == Layer::Dns
+        && let Some(gw) = f.kept_layer4_hosts.get(rest)
+      {
+        runtime.routes.insert(rest.to_string());
+        Some(KeepItem::Auto(format!(
+          "因 gateway/{gw} 的四层 TLS 转发使用此域名而自动包含"
+        )))
       } else if matches!(item.layer, Layer::Dns | Layer::Edge)
         && f.dns_affected.contains(rest)
       {
@@ -302,11 +345,9 @@ fn classify_item(
       let addr = TargetAddr::new(TargetKind::Server, rest);
       if ctx.closure.contains_key(&addr) {
         Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
-      } else if f.egress_servers.contains(rest) {
+      } else if let Some(reason) = f.egress_servers.get(rest) {
         runtime.egress_servers.insert(rest.to_string());
-        Some(KeepItem::Auto(format!(
-          "因 {rest} 上的目标服务启用了出口代理而自动包含"
-        )))
+        Some(KeepItem::Auto(reason.clone()))
       } else {
         None
       }
@@ -410,6 +451,67 @@ fn gateway_sync_reason(
   }
 }
 
+fn egress_change_reason(
+  ctx: &TargetContext,
+  current: &World,
+  desired: &World,
+  server: &str,
+) -> String {
+  let mut triggers = BTreeSet::new();
+  for world in [current, desired] {
+    let Some(row) = world.servers.get(server) else {
+      continue;
+    };
+    for exit in crate::egress::via_candidates(&row.settings) {
+      if let Some(proxy) = exit.strip_prefix("proxy:") {
+        let addr = TargetAddr::new(TargetKind::EgressProxy, proxy);
+        if ctx.closure.contains_key(&addr)
+          && current.egress_proxies.get(proxy)
+            != desired.egress_proxies.get(proxy)
+        {
+          triggers.insert(addr.address());
+        }
+      } else if wharf_api_types::egress::upstream_url(exit).is_none()
+      {
+        let addr = TargetAddr::new(TargetKind::Server, exit);
+        if ctx.closure.contains_key(&addr)
+          && current.servers.get(exit) != desired.servers.get(exit)
+        {
+          triggers.insert(addr.address());
+        }
+      }
+    }
+  }
+  if triggers.is_empty() {
+    format!("出口配置引用了 {}", ctx.explicit[0].address())
+  } else {
+    let list: Vec<&str> =
+      triggers.iter().map(String::as_str).collect();
+    format!("出口配置引用了 {}", list.join("、"))
+  }
+}
+
+fn kept_layer4_host_map(
+  current: &World,
+  desired: &World,
+  closure: &BTreeMap<TargetAddr, Vec<String>>,
+) -> BTreeMap<String, String> {
+  let mut out = BTreeMap::new();
+  for addr in closure.keys() {
+    if addr.kind != TargetKind::Gateway {
+      continue;
+    }
+    for world in [current, desired] {
+      for (host, gw) in world.layer4_tls_hosts() {
+        if gw == addr.name.as_str() {
+          out.insert(host.to_string(), addr.name.clone());
+        }
+      }
+    }
+  }
+  out
+}
+
 fn kept_edge_domain_map(
   snap: &Snapshot,
   current: &World,
@@ -484,8 +586,20 @@ pub(super) fn item_matches_target(
             .any(|d| d.app == target.name && d.hostname == host)
         })
     }
-    TargetKind::Gateway
-    | TargetKind::Bookmark
+    TargetKind::Gateway => {
+      item.address == target.address()
+        || (item.layer == Layer::Dns
+          && item.address.strip_prefix("route/").is_some_and(
+            |host| {
+              [current, desired].into_iter().any(|w| {
+                w.layer4_tls_hosts().any(|(h, gw)| {
+                  gw == target.name.as_str() && h == host
+                })
+              })
+            },
+          ))
+    }
+    TargetKind::Bookmark
     | TargetKind::ActionSet
     | TargetKind::EgressProxy
     | TargetKind::Var
