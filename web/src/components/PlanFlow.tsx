@@ -29,7 +29,7 @@ import {
 import { PLAN_ACTION_META, PLAN_LAYER_LABELS, formatPlanAddress } from "@/lib/planDisplay";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, ProtectionPlan, Run, ServiceAction, StepStatus, UndoStatusView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, ProtectionPlan, Run, ServiceAction, StepStatus, TaskMovePlan, TaskRestorePlan, UndoStatusView } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
 
@@ -72,6 +72,8 @@ function nextStepsForPlan(plan: Plan | null): { label: string; to: string }[] {
       add("查看网关", `/gateways/${encodeURIComponent(name)}`);
     } else if (kind === "edge") {
       add("查看边缘应用", `/edge/${encodeURIComponent(name)}`);
+    } else if (kind === "task") {
+      add("查看任务", `/tasks/${encodeURIComponent(name)}`);
     }
   }
   return out.slice(0, 3);
@@ -89,6 +91,8 @@ export function PlanFlow({
   protection,
   cloud,
   serviceAction,
+  taskMove,
+  taskRestore,
   runId,
   allowArmed = true,
   onStarted,
@@ -104,6 +108,8 @@ export function PlanFlow({
   protection?: ProtectionPlan["protection"];
   cloud?: CloudPlanAction;
   serviceAction?: ServiceAction;
+  taskMove?: TaskMovePlan;
+  taskRestore?: TaskRestorePlan;
   runId?: string;
   /** 仅明确支持超时自动回滚的可逆操作或保护计划才允许带保险执行 */
   allowArmed?: boolean;
@@ -143,6 +149,8 @@ export function PlanFlow({
   const buildPlanBody = useCallback(
     (note?: string): PlanReqBody => {
       if (forceRemove) return { force_remove: forceRemove, note };
+      if (taskMove) return note ? { ...taskMove, note } : taskMove;
+      if (taskRestore) return note ? { ...taskRestore, note } : taskRestore;
       const base: PlanReqBody = cloud
         ? { cloud }
         : protection
@@ -152,7 +160,7 @@ export function PlanFlow({
             : { changes: changes ?? [] };
       return note ? { ...base, note } : base;
     },
-    [changes, cloud, forceRemove, protection, serviceAction],
+    [changes, cloud, forceRemove, protection, serviceAction, taskMove, taskRestore],
   );
 
   const applyRunSnapshot = useCallback((next: Run) => {
@@ -450,7 +458,13 @@ export function PlanFlow({
           正在读取执行记录…
         </p>
       )}
-      {run?.status === "running" && (cloud?.action === "firewall" || run.steps.some((s) => s.title.endsWith("入站规则"))) &&
+      {run && (run.status === "running" ||
+        ((run.status === "failed" || run.status === "cancelled") &&
+          run.steps.some((s) => {
+            const d = s.error?.details;
+            return typeof d === "object" && d !== null && "unconfirmed" in d && d.unconfirmed === true;
+          }))) &&
+        (cloud?.action === "firewall" || run.steps.some((s) => s.title.endsWith("入站规则"))) &&
         <FirewallWatch runId={run.run_id} />}
       {run && <RunView run={run} />}
       {(stage === "running" || stage === "done") && armed && ((run?.run_id && armed.run_id === run.run_id) || (plan?.plan_id && armed.plan_id === plan.plan_id)) && (

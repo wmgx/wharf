@@ -227,3 +227,48 @@ esac
   assert!(tmp.path().join("removed").exists());
   assert!(!path.exists());
 }
+
+#[test]
+fn migrate_old_and_target_backup_support_long_task_names() {
+  let tmp = tempfile::tempdir().unwrap();
+  let srv = tmp.path().canonicalize().unwrap();
+  let task = "t".repeat(40);
+  let owner = format!("{TASK_DATA_PREFIX}{task}");
+  let backup = srv.join(format!(
+    ".wharf-migrate/{owner}-before-20261101-120000-123456"
+  ));
+  let old_dir = srv.join(&owner);
+  std::fs::create_dir_all(&backup).unwrap();
+  std::fs::create_dir_all(&old_dir).unwrap();
+  let ctx = Ctx::detached();
+  let list =
+    directory_entries(&srv, &srv.join("projects"), &ctx).unwrap();
+  let found = list
+    .iter()
+    .find(|item| item.kind == MigrateTargetBackup)
+    .expect("应扫描出长任务名的迁移目标留底");
+  assert_eq!(found.service.as_deref(), Some(owner.as_str()));
+
+  let target_req = CleanupDeleteRequest {
+    kind: MigrateTargetBackup,
+    target: found.target.clone(),
+    service: Some(owner.clone()),
+    is_core: false,
+    extra_project: None,
+  };
+  let (_, _, lock) =
+    directory_target(&target_req, &srv, &srv.join("projects"))
+      .unwrap();
+  assert_eq!(lock, owner);
+
+  let old_req = CleanupDeleteRequest {
+    kind: MigrateOldData,
+    target: old_dir.display().to_string(),
+    service: Some(owner.clone()),
+    is_core: false,
+    extra_project: None,
+  };
+  let (_, _, old_lock) =
+    directory_target(&old_req, &srv, &srv.join("projects")).unwrap();
+  assert_eq!(old_lock, owner);
+}

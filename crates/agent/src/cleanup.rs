@@ -30,7 +30,9 @@ const ARCHIVE: &str = ".wharf-backup-archive";
 const CORE: &str = "wharf-core";
 
 mod runtime;
+mod target;
 use runtime::{containers, docker_entries, label, runtime};
+use target::directory_target;
 
 fn valid(name: &str) -> bool {
   validate_name("服务", name).is_ok()
@@ -75,14 +77,28 @@ fn backup_root(core: bool) -> &'static str {
   if core { CORE_BACKUP_ROOT } else { BACKUP_ROOT }
 }
 
+fn valid_service_or_task(name: &str) -> bool {
+  name
+    .strip_prefix(TASK_DATA_PREFIX)
+    .map_or_else(|| valid(name) && !reserved(name), valid)
+}
+
 fn stamped<'a>(
   name: &'a str,
   marker: &str,
 ) -> Option<(&'a str, i64)> {
   let (name, stamp) = name.rsplit_once(marker)?;
-  let stamp =
-    NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
-  valid(name).then_some((name, stamp.and_utc().timestamp_millis()))
+  let stamp = NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S")
+    .or_else(|_| {
+      NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S-%f")
+    })
+    .ok()?;
+  let ok = if marker == "-before-" {
+    valid_service_or_task(name)
+  } else {
+    valid(name)
+  };
+  ok.then_some((name, stamp.and_utc().timestamp_millis()))
 }
 
 fn restore<'a>(
@@ -90,13 +106,17 @@ fn restore<'a>(
   owner: Option<&'a str>,
 ) -> Option<(&'a str, i64)> {
   let (prefix, time) = crate::restic::restore_dir_stamp(name)?;
-  let service = match owner {
-    Some(service) if prefix == ".wharf-restore-before" => service,
-    None => prefix.strip_suffix("-before")?,
+  let (service, ok) = match owner {
+    Some(service) if prefix == ".wharf-restore-before" => {
+      (service, valid(service))
+    }
+    None => {
+      let service = prefix.strip_suffix("-before")?;
+      (service, valid_service_or_task(service))
+    }
     _ => return None,
   };
-  valid(service)
-    .then_some((service, time.and_utc().timestamp_millis()))
+  ok.then_some((service, time.and_utc().timestamp_millis()))
 }
 
 fn dir_entries(
@@ -200,7 +220,7 @@ fn directory_entries(
   let backups = srv.join("wharf-backup");
   for info in dir_entries(&backups)? {
     let path = backups.join(&info.name);
-    if valid(&info.name)
+    if valid_service_or_task(&info.name)
       && info.name != CORE
       && !DirFd::open_absolute(&path)
         .map_err(|e| dirfd::dir_error(&path, e))?
@@ -411,11 +431,11 @@ pub async fn scan(
       item.created_at = item.created_at.or(stat.modified_at);
       item.blocked_by = stat.blocked_by;
     }
-    for service in req.migrate_services.into_iter().filter(|name| {
-      valid(name)
-        && !reserved(name)
-        && !name.starts_with(TASK_DATA_PREFIX)
-    }) {
+    for service in req
+      .migrate_services
+      .into_iter()
+      .filter(|name| valid_service_or_task(name))
+    {
       let path = Path::new(SRV).join(service);
       path_stats.insert(path.display().to_string(), stats(&path)?);
     }
@@ -455,97 +475,6 @@ fn docker_bytes(text: &str) -> Option<u64> {
 
 fn repo_path(service: &str, core: bool) -> PathBuf {
   Path::new(backup_root(core)).join(service)
-}
-
-fn directory_target(
-  req: &CleanupDeleteRequest,
-  srv: &Path,
-  projects: &Path,
-) -> Result<(PathBuf, PathBuf, String), ApiError> {
-  let bad = || ApiError::invalid("清理目标不在允许的目录内");
-  let path = Path::new(&req.target);
-  let service = req.service.as_deref().filter(|name| valid(name));
-  let key = service.unwrap_or_default();
-  let name =
-    path.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
-  let (base, rel, lock) = match req.kind {
-    MigrateOldData | OrphanServiceData
-      if service.is_some()
-        && !reserved(key)
-        && !key.starts_with(TASK_DATA_PREFIX)
-        && path == srv.join(key) =>
-    {
-      (srv.into(), PathBuf::from(key), key.to_string())
-    }
-    OrphanTaskData
-      if service.is_some()
-        && path == srv.join(format!("{TASK_DATA_PREFIX}{key}")) =>
-    {
-      (srv.into(), name.into(), name.to_string())
-    }
-    MigrateTargetBackup
-      if path == srv.join(MIGRATE).join(name)
-        && stamped(name, "-before-")
-          .is_some_and(|(owner, _)| Some(owner) == service) =>
-    {
-      (srv.into(), Path::new(MIGRATE).join(name), key.to_string())
-    }
-    RestoreBackup
-      if path == srv.join(RESTORE).join(name)
-        && restore(name, None)
-          .is_some_and(|(owner, _)| Some(owner) == service) =>
-    {
-      (srv.into(), Path::new(RESTORE).join(name), key.to_string())
-    }
-    RestoreBackup
-      if service.is_some()
-        && path == srv.join(key).join(name)
-        && restore(name, service).is_some() =>
-    {
-      (srv.join(key), name.into(), key.to_string())
-    }
-    BackupMoveRetired | OrphanBackupRepo
-      if service.is_some()
-        && req.is_core == (key == CORE)
-        && path == repo_path(key, req.is_core) =>
-    {
-      (
-        PathBuf::from(backup_root(req.is_core)),
-        key.into(),
-        key.to_string(),
-      )
-    }
-    BackupMoveArchive
-      if service.is_some()
-        && req.is_core == (key == CORE)
-        && path
-          == Path::new(backup_root(req.is_core))
-            .join(ARCHIVE)
-            .join(name)
-        && stamped(name, "-replaced-")
-          .is_some_and(|(owner, _)| owner == key) =>
-    {
-      (
-        PathBuf::from(backup_root(req.is_core)),
-        Path::new(ARCHIVE).join(name),
-        key.to_string(),
-      )
-    }
-    OrphanCaddy
-      if service.is_some()
-        && path == srv.join(format!("wharf-gw-{key}"))
-        && req.extra_project.as_deref() == Some(name) =>
-    {
-      (srv.into(), name.into(), name.to_string())
-    }
-    OrphanFrpc if frpc_project(&req.target) => (
-      projects.into(),
-      req.target.as_str().into(),
-      req.target.clone(),
-    ),
-    _ => return Err(bad()),
-  };
-  Ok((base, rel, lock))
 }
 
 fn removed(freed_bytes: u64) -> CleanupDeleteResult {

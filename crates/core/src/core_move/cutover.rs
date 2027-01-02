@@ -57,6 +57,7 @@ pub(super) fn proof(
   s: &AppState,
   id: &str,
 ) -> Result<OneTimeSecret, ApiError> {
+  crate::core_rekey::reject_if_pending_rekey(&s.data_dir)?;
   let secret =
     std::fs::read(s.data_dir.join(db::CREDENTIALS_KEY_FILE))
       .map_err(|_| ApiError::internal("无法读取搬迁围栏主密钥"))?;
@@ -493,7 +494,10 @@ async fn render_gateways(
       None
     };
     if key.is_none()
-      && after.sites.iter().any(|site| site.gate.is_some())
+      && after.sites.iter().any(|site| {
+        site.gate.is_some()
+          || site.inject.as_ref().is_some_and(|i| i.auth_only)
+      })
     {
       // 真实密钥在冻结事务里初始化。
       key = Some(if preflight {
@@ -571,6 +575,7 @@ pub(super) async fn cutover_inner(
 ) -> Result<CoreMoveStatus, ApiError> {
   let _operation =
     s.core_move.operation.try_lock().map_err(|_| busy())?;
+  reject_if_rekey_blocked(s)?;
   if s.core_move.takeover {
     return Ok(checked_fence(s, req).await?.status);
   }
@@ -762,6 +767,7 @@ pub(super) async fn commit_inner(
 ) -> ApiResult<CoreMoveStatus> {
   let _operation =
     s.core_move.operation.try_lock().map_err(|_| busy())?;
+  reject_if_rekey_blocked(s)?;
   let mut p = checked_fence(s, &req.fence).await?;
   if matches!(p.status.phase.as_str(), "committed" | "done") {
     return Ok(Json(p.status));
@@ -992,6 +998,7 @@ pub async fn finish(
   auth.require(Perm::Confirm)?;
   let _operation =
     s.core_move.operation.try_lock().map_err(|_| busy())?;
+  reject_if_rekey_blocked(&s)?;
   let mut p = checked_fence(&s, &req.fence).await?;
   if p.status.phase == "done" {
     return Ok(Json(p.status));

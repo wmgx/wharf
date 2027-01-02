@@ -175,6 +175,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         "core move" => json!(["admin", "host", "confirm"]),
         "data push" => json!(["exec"]),
         "server rm" => json!(["admin"]),
+        "route inject" => json!(["admin", "apply"]),
         "service env sync" => json!(["plan", "apply"]),
         _ => json!(["apply"]),
       };
@@ -208,7 +209,32 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         });
         if command == "task set" {
           entry["returns_without_value"] = json!("task");
+          entry["flag_variants"] = json!({
+            "--server": {
+              "returns": "plan_run",
+              "when": "脚本任务换服务器会直接执行迁移，加 --dry-run 只看计划（跳过迁移 /data 需 --no-migrate-data --confirm task/<name>）",
+              "otherwise": "task_put"
+            },
+            "--dry-run": {
+              "effect": "plan",
+              "returns": "plan",
+              "when": "脚本任务换服务器时只看计划不执行",
+              "otherwise": "task_put"
+            }
+          });
         }
+      }
+      "task restore" => {
+        entry["flag_variants"] = json!({
+          "--dry-run": {
+            "effect": "plan",
+            "returns": "plan",
+            "when": "只预览恢复计划，不执行"
+          },
+          "--skip-snapshot": {
+            "perms": ["plan", "apply", "exec", "confirm", "admin"]
+          }
+        });
       }
       "core move" => {
         entry["flag_variants"] = json!({
@@ -216,6 +242,12 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--resume": {"perms":["admin","host","confirm"],"returns":"core_move_status"},
           "--rollback": {"perms":["admin","host","confirm"],"returns":"core_move_status"},
           "--status": {"effect":"read","perms":["admin","host"],"returns":"core_move_status"}
+        });
+      }
+      "core rekey" => {
+        entry["flag_variants"] = json!({
+          "--status": {"effect":"read","perms":["read"],"returns":"core_rekey_status"},
+          "--purge-prev": {"effect":"direct","perms":["admin","confirm"],"returns":"core_rekey_purge"}
         });
       }
       "service repair" => {
@@ -470,6 +502,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "route cors"
       | "route well-known"
       | "route bearer"
+      | "route inject"
       | "route add"
       | "alert set"
       | "alert options"
@@ -502,11 +535,13 @@ fn effect(
     "ssh" | "ssh proxy" => return ("direct", &["exec", "host"]),
     "ssh setup" => return ("direct", &["read"]),
     "x" => return ("direct", &["use"]),
-    "service actions" => return ("plan", &["plan", "admin"]),
+    "service actions" | "route inject" => {
+      return ("plan", &["plan", "admin"]);
+    }
     "backup maintenance" => return ("read", &["read"]),
     "backup check" => return ("direct", &["read", "plan"]),
     "backup migrate" => return ("direct", &["admin"]),
-    "backup cleanup-legacy" => {
+    "backup cleanup-legacy" | "core rekey" => {
       return ("direct", &["admin", "confirm"]);
     }
     "task runtime set" | "task runtime build" => {
@@ -646,12 +681,41 @@ fn effect(
   }
   if matches!(
     command,
-    "service files rm" | "service files mv" | "service files mkdir"
+    "service files rm"
+      | "service files mv"
+      | "service files mkdir"
+      | "task files rm"
+      | "task files mv"
+      | "task files mkdir"
+      | "task upload"
   ) {
     return ("direct", &["exec"]);
   }
-  if matches!(command, "service files tail" | "service files grep") {
+  if matches!(
+    command,
+    "service files tail"
+      | "service files grep"
+      | "task files tail"
+      | "task files grep"
+      | "task download"
+      | "task backup list"
+      | "task backup ls"
+      | "task backup extract"
+      | "task backup diff"
+  ) {
     return ("read", &["read"]);
+  }
+  if matches!(command, "task backup enable" | "task backup disable") {
+    return ("direct", &["apply", "exec"]);
+  }
+  if matches!(
+    command,
+    "task backup run" | "task backup keep" | "task backup unlock"
+  ) {
+    return ("direct", &["apply"]);
+  }
+  if command == "task restore" {
+    return ("direct", &["plan", "apply", "exec", "confirm"]);
   }
   if command == "gateway rotate-link" {
     return ("direct", &["apply"]);
@@ -721,6 +785,7 @@ fn effect(
       | "alert digest"
       | "route cert"
       | "route dns-check"
+      | "route explain"
       | "dns discover"
       | "edge quota"
       | "gateway config"
@@ -756,11 +821,13 @@ fn effect(
       | "tree"
       | "search"
       | "lint"
+      | "waste"
       | "config"
       | "config get"
       | "secret refs"
       | "secret unused"
       | "task artifacts"
+      | "task files"
       | "backup diff"
       | "backup extract"
       | "recipe export"
@@ -768,6 +835,8 @@ fn effect(
       | "pubsvc usage"
       | "run armed"
       | "run queue"
+      | "diff"
+      | "service file diff"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -819,7 +888,7 @@ fn effect(
 fn returns(command: &str) -> Option<&'static str> {
   Some(match command {
     "x" => "action_list",
-    "service actions" => "plan",
+    "service actions" | "route inject" => "plan",
     "export" => "fleet",
     "data pull" => "data-pull-summary",
     "data push" => "data-push-plan",
@@ -833,6 +902,12 @@ fn returns(command: &str) -> Option<&'static str> {
     "service files rm" => "file_rm",
     "service files mv" => "file_mv",
     "service files mkdir" => "file_mkdir",
+    "task files" | "task files ls" => "file_entry",
+    "task files tail" => "file_tail",
+    "task files grep" => "file_grep",
+    "task files rm" => "file_rm",
+    "task files mv" => "file_mv",
+    "task files mkdir" => "file_mkdir",
     "service sessions" => "service_session",
     "session list" => "shell_session_list",
     "wait server" | "wait dns" | "wait cert" => "wait",
@@ -860,6 +935,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "recipe deploy" => "plan",
     "up" => "up_preview",
     "plan" | "plan show" | "undo" | "forget" => "plan",
+    "diff" => "config_diff",
+    "service file diff" => "service_file_diff",
     command if command.starts_with("protect ") => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -906,8 +983,19 @@ fn returns(command: &str) -> Option<&'static str> {
     "events" => "events",
     "events webhook list" | "events webhook set" => "event_webhook",
     "task ls" | "task show" => "task",
-    "task add" | "task set" => "task_put",
+    "task add"
+    | "task set"
+    | "task backup enable"
+    | "task backup disable" => "task_put",
     "task run" | "task logs" => "task_run",
+    "task backup list" => "backup",
+    "task backup ls" => "backup_ls",
+    "task backup extract" => "backup_extract",
+    "task backup diff" => "backup_diff",
+    "task backup keep" => "backup_keep",
+    "task backup unlock" => "backup_unlock",
+    "task backup run" => "run",
+    "task restore" => "plan_run",
     "backup move" => "run",
     "exec" => "host_exec",
     "service exec" => "service_exec",
@@ -950,6 +1038,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "tree" => "tree",
     "search" => "search",
     "lint" => "lint",
+    "waste" => "waste",
     "defaults" | "config" | "config list" | "config get"
     | "config set" | "config unset" => "config",
     "secret import" => "secret_import",
@@ -972,10 +1061,12 @@ fn returns(command: &str) -> Option<&'static str> {
     "cert list" => "cert_board",
     "gateway origin-cert" => "origin_cert",
     "route dns-check" => "dns_check",
+    "route explain" => "route_explain",
     "external list" => "external",
     "audit" => "audit",
     "core snapshot list" => "core_snapshots",
     "core key" => "core_key",
+    "core rekey" => "core_rekey_result",
     "core status" => "core_status",
     "sso oidc" => "oidc",
     "sso oidc add" | "sso oidc edit" => "oidc_client",
@@ -985,6 +1076,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "sso oidc revoke" => "oidc_revoke",
     "sso refresh" => "sso_refresh",
     "sso rotate-keys" => "sso_rotate_keys",
+    "sso user passkey list" => "passkeys",
+    "sso user passkey rm" => "passkey_delete",
     "service timeline" => "timeline",
     "capacity" => "capacity",
     "uptime" => "uptime",
@@ -1042,6 +1135,11 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           | ["events", "webhook", ..]
           | ["recipe", ..]
           | ["egress", "log"]
+          | [
+            "task",
+            "files" | "download" | "upload" | "backup" | "restore",
+            ..
+          ]
       ) && me["services"]
         .as_array()
         .is_some_and(|scope| !scope.is_empty())
@@ -1597,6 +1695,9 @@ mod view_meta_tests {
     for (name, perm, schema) in [
       ("wharf service files tail", "read", "file_tail"),
       ("wharf service files rm", "exec", "file_rm"),
+      ("wharf ops task files", "read", "file_entry"),
+      ("wharf ops task files tail", "read", "file_tail"),
+      ("wharf ops task files rm", "exec", "file_rm"),
       ("wharf wait cert", "read", "wait"),
       ("wharf ops core status", "read", "core_status"),
       ("wharf inspect schedule", "read", "schedule"),
@@ -1612,6 +1713,7 @@ mod view_meta_tests {
       ("wharf ops notify target test", "admin", "notify_test"),
       ("wharf route ban enable", "admin", "ip_ban_created"),
       ("wharf route allow-me enable", "admin", "allow_me_result"),
+      ("wharf route explain", "read", "route_explain"),
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),
@@ -1622,12 +1724,19 @@ mod view_meta_tests {
       ("wharf network sso oidc rotate", "admin", "oidc_rotate"),
       ("wharf network sso oidc revoke", "admin", "oidc_revoke"),
       ("wharf network sso refresh", "admin", "sso_refresh"),
+      ("wharf network sso user passkey list", "read", "passkeys"),
+      (
+        "wharf network sso user passkey rm",
+        "admin",
+        "passkey_delete",
+      ),
       ("wharf undo", "plan", "plan"),
       ("wharf run armed", "read", "armed_apply"),
       ("wharf run confirm", "apply", "armed_apply"),
       ("wharf run rollback", "apply", "armed_apply"),
       ("wharf run queue", "read", "lock_queue"),
       ("wharf ops core rollback", "admin", "core_rollback_result"),
+      ("wharf ops core rekey", "admin", "core_rekey_result"),
     ] {
       let entry = commands
         .iter()
@@ -1638,6 +1747,7 @@ mod view_meta_tests {
     }
     for (name, perm, schema) in [
       ("wharf inspect capacity", "read", "capacity"),
+      ("wharf waste", "read", "waste"),
       ("wharf server disk", "read", "server_disk"),
       ("wharf inspect uptime", "read", "uptime"),
       ("wharf inspect events", "read", "events"),
@@ -1695,6 +1805,8 @@ mod view_meta_tests {
       ("wharf service env live", "read", "service_env_live"),
       ("wharf service debug", "exec", "service_debug"),
       ("wharf service set", "plan", "plan"),
+      ("wharf diff", "read", "config_diff"),
+      ("wharf service file diff", "read", "service_file_diff"),
     ] {
       let entry = commands
         .iter()
@@ -1781,5 +1893,43 @@ mod view_meta_tests {
     // 无计划参数的命令分组不输出顶层 apply_args。
     let brief = super::commands(&["brief".into()]);
     assert!(brief.get("apply_args").is_none());
+  }
+
+  #[test]
+  fn task_files_commands_enforce_perms_and_hide_for_scoped_tokens() {
+    let all = super::commands(&["ops".into(), "task".into()]);
+    let cmds = all["commands"].as_array().unwrap();
+    let find = |name: &str| {
+      cmds
+        .iter()
+        .find(|entry| entry["command"] == name)
+        .unwrap_or_else(|| panic!("缺少命令 {name}"))
+    };
+    assert_eq!(
+      find("wharf ops task download")["perms"],
+      serde_json::json!(["read"])
+    );
+    assert_eq!(
+      find("wharf ops task upload")["perms"],
+      serde_json::json!(["exec"])
+    );
+
+    let scoped = super::usable(
+      &["ops".into(), "task".into()],
+      &serde_json::json!({"perms": ["read", "exec", "apply"], "services": ["blog"]}),
+    );
+    let scoped_cmds = scoped["commands"].as_array().unwrap();
+    for hidden in [
+      "wharf ops task files",
+      "wharf ops task files ls",
+      "wharf ops task files rm",
+      "wharf ops task download",
+      "wharf ops task upload",
+    ] {
+      assert!(
+        !scoped_cmds.iter().any(|c| c["command"] == hidden),
+        "受限令牌不应看到 {hidden}"
+      );
+    }
   }
 }

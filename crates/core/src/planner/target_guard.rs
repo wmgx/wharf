@@ -718,7 +718,10 @@ fn step_resource_allowed(
         .closure
         .contains_key(&TargetAddr::new(TargetKind::Server, s))
     }),
-    Step::Cloud { .. }
+    Step::TaskMove { .. }
+    | Step::TaskBackup { .. }
+    | Step::TaskRestore { .. }
+    | Step::Cloud { .. }
     | Step::Protected { .. }
     | Step::CoreBackup { .. } => false,
   }

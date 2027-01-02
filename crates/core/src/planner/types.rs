@@ -379,6 +379,42 @@ pub enum Step {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     purge_data: bool,
   },
+  /// 脚本任务换执行机迁移 `/data` 并切换服务器。
+  TaskMove {
+    task: String,
+    from: String,
+    to: String,
+    migrate_data: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bwlimit_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_bwlimit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spec: Option<wharf_api_types::view::TaskSpec>,
+    expected_version: u64,
+    #[serde(default)]
+    expected_created_at: i64,
+  },
+  /// 脚本任务 `/data` 定时或手动备份。
+  TaskBackup {
+    task: String,
+    #[serde(default)]
+    options: wharf_api_types::backup::BackupRunRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scheduled: bool,
+  },
+  /// 脚本任务 `/data` 从快照安全恢复（走 plan/apply）。
+  TaskRestore {
+    task: String,
+    server: String,
+    target: String,
+    snapshot: String,
+    #[serde(default)]
+    pre_snapshot: bool,
+    expected_version: u64,
+    #[serde(default)]
+    expected_created_at: i64,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,7 +447,9 @@ impl Step {
         }
       }
       Self::CloneData { .. } | Self::RenameService { .. } => 1,
-      Self::VolumeSync { .. } | Self::AdoptData { .. } => 2,
+      Self::VolumeSync { .. }
+      | Self::AdoptData { .. }
+      | Self::TaskMove { .. } => 2,
       Self::ServiceUp { .. }
       | Self::ServiceLimitsUpdate { .. }
       | Self::EdgeDeploy { .. }
@@ -444,6 +482,8 @@ impl Step {
       Self::Backup { .. }
       | Self::BackupMove { .. }
       | Self::Restore { .. }
+      | Self::TaskBackup { .. }
+      | Self::TaskRestore { .. }
       | Self::Rebuild { .. }
       | Self::AgentUpgrade { .. }
       | Self::AgentUpgrades { .. }

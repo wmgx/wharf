@@ -72,7 +72,9 @@ pub(crate) struct CoreMove {
   waiting_agents_at: std::sync::OnceLock<Instant>,
   listen: Option<SocketAddr>,
   writes: Arc<tokio::sync::RwLock<()>>,
-  draining: AtomicBool,
+  draining: Arc<AtomicBool>,
+  pause_reason: Arc<Mutex<Option<&'static str>>>,
+  writes_locked_until_restart: Arc<AtomicBool>,
   next_write: AtomicU64,
   active_writes: Arc<Mutex<std::collections::BTreeMap<u64, String>>>,
   operation: Arc<tokio::sync::Mutex<()>>,
@@ -151,9 +153,109 @@ impl Drop for Drain<'_> {
   }
 }
 
+struct OwnedDrain(Arc<AtomicBool>);
+
+impl Drop for OwnedDrain {
+  fn drop(&mut self) {
+    self.0.store(false, Ordering::Release);
+  }
+}
+
+struct OwnedPauseReasonGuard {
+  pause_reason: Arc<Mutex<Option<&'static str>>>,
+  writes_locked_until_restart: Arc<AtomicBool>,
+}
+
+impl Drop for OwnedPauseReasonGuard {
+  fn drop(&mut self) {
+    if !self.writes_locked_until_restart.load(Ordering::Acquire) {
+      *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+        None;
+    }
+  }
+}
+
+pub(crate) struct WritePause {
+  _writes: tokio::sync::OwnedRwLockWriteGuard<()>,
+  _drain: OwnedDrain,
+  _reason: OwnedPauseReasonGuard,
+}
+
 impl CoreMove {
   pub fn frozen(&self) -> bool {
     self.frozen.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn is_takeover(&self) -> bool {
+    self.takeover
+  }
+
+  pub(crate) fn writes_locked_until_restart(&self) -> bool {
+    self.writes_locked_until_restart.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn lock_writes_until_restart(
+    &self,
+    reason: &'static str,
+  ) {
+    *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+      Some(reason);
+    self
+      .writes_locked_until_restart
+      .store(true, Ordering::Release);
+  }
+
+  pub(crate) fn busy_error(&self) -> ApiError {
+    if self.writes_locked_until_restart() {
+      let msg = self
+        .pause_reason
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(
+          "主密钥轮换落盘异常，写入已冻结，请检查磁盘并重启控制面",
+        );
+      return ApiError::new(ErrorCode::Busy, msg);
+    }
+    if let Some(reason) =
+      *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner())
+    {
+      return ApiError::new(
+        ErrorCode::Busy,
+        format!("{reason}，请稍后重试"),
+      );
+    }
+    busy()
+  }
+
+  pub(crate) fn try_lock_operation(
+    &self,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    self.operation.clone().try_lock_owned().ok()
+  }
+
+  pub(crate) async fn pause_writes(
+    &self,
+    reason: &'static str,
+  ) -> Result<WritePause, ApiError> {
+    if self.writes_locked_until_restart() {
+      return Err(self.busy_error());
+    }
+    *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+      Some(reason);
+    let reason_guard = OwnedPauseReasonGuard {
+      pause_reason: self.pause_reason.clone(),
+      writes_locked_until_restart: self
+        .writes_locked_until_restart
+        .clone(),
+    };
+    self.draining.store(true, Ordering::Release);
+    let drain = OwnedDrain(self.draining.clone());
+    let writes = self.drain_writes().await?;
+    Ok(WritePause {
+      _writes: writes,
+      _drain: drain,
+      _reason: reason_guard,
+    })
   }
 
   #[cfg(test)]
@@ -183,7 +285,10 @@ impl CoreMove {
     label: impl FnOnce() -> String,
   ) -> Option<ActiveWrite> {
     let guard = self.writes.clone().try_read_owned().ok()?;
-    if self.frozen() || self.draining.load(Ordering::Acquire) {
+    if self.frozen()
+      || self.draining.load(Ordering::Acquire)
+      || self.writes_locked_until_restart.load(Ordering::Acquire)
+    {
       return None;
     }
     let id = self.next_write.fetch_add(1, Ordering::Relaxed);
@@ -356,6 +461,17 @@ pub(crate) fn busy() -> ApiError {
     .suggest("wharf ops core unfreeze-move")
 }
 
+/// 轮换写冻结态或盘上残留 `secrets.key.next` 时拒绝会产生远端副作用的搬迁推进操作
+///（不用于 `unfreeze` / `rollback` 恢复路径）。
+pub(super) fn reject_if_rekey_blocked(
+  s: &AppState,
+) -> Result<(), ApiError> {
+  if s.core_move.writes_locked_until_restart() {
+    return Err(s.core_move.busy_error());
+  }
+  crate::core_rekey::reject_if_pending_rekey(&s.data_dir)
+}
+
 #[derive(Clone)]
 pub(crate) struct WriteAdmitted {
   _write: Arc<ActiveWrite>,
@@ -391,16 +507,23 @@ pub async fn freeze_guard(
         | "/api/core/move/finish"
         | "/api/core/move/rollback"
     );
+  let rekey_operation = req.method() == Method::POST
+    && matches!(
+      path,
+      "/api/core/rekey" | "/api/core/rekey/purge-prev"
+    );
   let audit_file = path.starts_with("/api/services/")
     && path.ends_with("/logs")
     && axum::extract::Query::<crate::api::LogsQuery>::try_from_uri(
       req.uri(),
     )
     .is_ok_and(|query| query.file.is_some());
-  let read = matches!(
+  let read = (matches!(
     *req.method(),
     Method::GET | Method::HEAD | Method::OPTIONS
-  ) && !path.starts_with("/hook/")
+  ) || (*req.method() == Method::POST
+    && path == "/api/routes/explain"))
+    && !path.starts_with("/hook/")
     && !path.starts_with("/ping/")
     && !matches!(
       path,
@@ -418,7 +541,7 @@ pub async fn freeze_guard(
   if move_operation {
     req.extensions_mut().insert(SkipAuthActivity);
   }
-  if move_operation || (read && !audit_file) {
+  if move_operation || rekey_operation || (read && !audit_file) {
     return next.run(req).await;
   }
   let write = s.core_move.enter_write(|| {
@@ -432,7 +555,7 @@ pub async fn freeze_guard(
     return if read {
       next.run(req).await
     } else {
-      AppError(busy()).into_response()
+      AppError(s.core_move.busy_error()).into_response()
     };
   };
   let admitted = WriteAdmitted {
@@ -620,6 +743,7 @@ pub async fn freeze(
     );
   }
   let operation = s.core_move.operation.clone().lock_owned().await;
+  reject_if_rekey_blocked(&s)?;
   if s.core_move.frozen() || s.core_move.takeover {
     return Err(busy().into());
   }
@@ -723,8 +847,11 @@ pub async fn freeze(
     normal_recreated: false,
   };
   cutover::validate_gateways(&s, &snap, &pending).await?;
-  let needs_gate =
-    snap.world.routes.values().any(|row| row.spec.uses_gate());
+  let needs_gate = snap
+    .world
+    .routes
+    .values()
+    .any(|row| row.spec.uses_gate() || row.spec.uses_inject_auth());
   let status = pending.status.clone();
   let request_source = crate::login::source(peer.ip(), &headers);
   let detail = format!(
@@ -924,6 +1051,7 @@ pub async fn export_bundle(
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
+  reject_if_rekey_blocked(&s)?;
   let mut pending = source_fence(&s, &req.fence).await?;
   if let Some(bundle) =
     bundle(&s).filter(|b| b.move_id == pending.status.move_id)
@@ -1144,6 +1272,7 @@ pub async fn stage(
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
+  reject_if_rekey_blocked(&s)?;
   let mut pending = source_fence(&s, &req.fence).await?;
   if let Some(container) = staged_container(&s, &pending).await? {
     if pending.status.phase == "cutting_over" {

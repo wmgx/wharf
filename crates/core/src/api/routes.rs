@@ -162,13 +162,57 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/sso/users/{username}/totp",
       axum::routing::delete(crate::sso_users::totp_disable),
     )
+    .route(
+      "/api/sso/users/{username}/passkeys",
+      get(crate::passkey::sso_user_admin_list),
+    )
+    .route(
+      "/api/sso/users/{username}/passkeys/{id}",
+      axum::routing::delete(crate::passkey::sso_user_admin_delete),
+    )
     .route("/gate/login", get(crate::gate::login))
     .route(
       "/gate/auth",
       get(crate::sso_users::auth_get)
         .post(crate::sso_users::auth_post),
     )
+    .route(
+      "/gate/auth/passkey/begin",
+      post(crate::passkey::gate_login_begin),
+    )
+    .route(
+      "/gate/auth/passkey/finish",
+      post(crate::passkey::gate_login_finish),
+    )
     .route("/gate/auth/logout", post(crate::sso_users::auth_logout))
+    .route(
+      "/gate/passkeys",
+      get(crate::passkey::self_service::page_get),
+    )
+    .route(
+      "/gate/passkeys/webauthn.js",
+      get(crate::passkey::self_service::script_get),
+    )
+    .route(
+      "/gate/passkeys/list",
+      get(crate::passkey::self_service::user_list),
+    )
+    .route(
+      "/gate/passkeys/register/begin",
+      post(crate::passkey::self_service::user_register_begin),
+    )
+    .route(
+      "/gate/passkeys/register/finish",
+      post(crate::passkey::self_service::user_register_finish),
+    )
+    .route(
+      "/gate/passkeys/{id}",
+      put(crate::passkey::self_service::user_rename),
+    )
+    .route(
+      "/gate/passkeys/{id}/delete",
+      post(crate::passkey::self_service::user_delete),
+    )
     .route(
       "/gate/step-up",
       get(crate::gate::step_up::get).post(crate::gate::step_up::post),
@@ -258,6 +302,14 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/core/snapshots/{id}",
       axum::routing::delete(crate::db_snapshot::delete_api),
     )
+    .route(
+      "/api/core/rekey",
+      get(crate::core_rekey::status).post(crate::core_rekey::rekey),
+    )
+    .route(
+      "/api/core/rekey/purge-prev",
+      post(crate::core_rekey::purge_prev),
+    )
     .route("/api/session", get(crate::login::show))
     .route("/api/setup", post(crate::login::setup))
     .route("/api/login", post(crate::login::login))
@@ -276,6 +328,28 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/totp/enable", post(crate::totp::enable))
     .route("/api/totp/disable", post(crate::totp::disable))
     .route("/api/totp/recovery", post(crate::totp::recovery))
+    .route("/api/passkeys", get(crate::passkey::admin_list))
+    .route(
+      "/api/passkeys/register/begin",
+      post(crate::passkey::admin_register_begin),
+    )
+    .route(
+      "/api/passkeys/register/finish",
+      post(crate::passkey::admin_register_finish),
+    )
+    .route("/api/passkeys/{id}", put(crate::passkey::admin_rename))
+    .route(
+      "/api/passkeys/{id}/delete",
+      post(crate::passkey::admin_delete),
+    )
+    .route(
+      "/api/passkey/login/begin",
+      post(crate::passkey::admin_login_begin),
+    )
+    .route(
+      "/api/passkey/login/finish",
+      post(crate::passkey::admin_login_finish),
+    )
     .route(
       "/agent/uploads/{sha256}",
       get(crate::uploads::download)
@@ -709,6 +783,10 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::host_dir::origin),
     )
     .route(
+      "/api/services/{name}/config-files/diff",
+      get(crate::config_diff::service_file_diff),
+    )
+    .route(
       "/api/services/{name}/files",
       get(crate::files_api::list)
         .put(crate::files_api::upload)
@@ -836,6 +914,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::logs_stream::gateway),
     )
     .route("/api/routes", get(list_routes))
+    .route("/api/routes/explain", post(crate::route_explain::post))
     .route("/api/shares", get(crate::share::list))
     .route(
       "/api/ip-acl/bans",
@@ -1065,6 +1144,60 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::tasks::artifacts::list),
     )
     .route(
+      "/api/tasks/{name}/files",
+      get(crate::tasks::data_files::list)
+        .put(crate::tasks::data_files::upload)
+        .delete(crate::tasks::data_files::rm)
+        .layer(axum::extract::DefaultBodyLimit::max(
+          crate::files_api::MAX_UPLOAD,
+        )),
+    )
+    .route(
+      "/api/tasks/{name}/files/download",
+      get(crate::tasks::data_files::download),
+    )
+    .route(
+      "/api/tasks/{name}/files/tail",
+      get(crate::tasks::data_files::tail),
+    )
+    .route(
+      "/api/tasks/{name}/files/grep",
+      get(crate::tasks::data_files::grep),
+    )
+    .route(
+      "/api/tasks/{name}/files/mkdir",
+      post(crate::tasks::data_files::mkdir),
+    )
+    .route(
+      "/api/tasks/{name}/files/mv",
+      post(crate::tasks::data_files::mv),
+    )
+    .route(
+      "/api/tasks/{name}/backups",
+      get(crate::tasks::data_backup::list)
+        .post(crate::tasks::data_backup::run_now),
+    )
+    .route(
+      "/api/tasks/{name}/backups/ls",
+      get(crate::tasks::data_backup::ls),
+    )
+    .route(
+      "/api/tasks/{name}/backups/extract",
+      get(crate::tasks::data_backup::extract),
+    )
+    .route(
+      "/api/tasks/{name}/backups/diff",
+      get(crate::tasks::data_backup::diff),
+    )
+    .route(
+      "/api/tasks/{name}/backups/keep",
+      post(crate::tasks::data_backup::keep),
+    )
+    .route(
+      "/api/tasks/{name}/backups/unlock",
+      post(crate::tasks::data_backup::unlock),
+    )
+    .route(
       "/api/tasks/{name}/runs/{run_id}/artifacts/download",
       get(crate::tasks::artifacts::download),
     )
@@ -1115,6 +1248,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::undo::status).post(crate::undo::create_plan),
     )
     .route("/api/undo/list", get(crate::undo::list))
+    .route("/api/diff", get(crate::config_diff::config_diff))
     .route("/api/locks", get(crate::locks::show))
     .route("/api/runs", get(list_runs))
     .route("/api/runs/{id}", get(show_run))
@@ -1135,6 +1269,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/refs", get(crate::catalog::refs))
     .route("/api/tree", get(crate::catalog::tree))
     .route("/api/lint", get(crate::lint_report::report))
+    .route("/api/waste", get(crate::waste::show))
     .route("/api/search", get(crate::catalog::search))
     .route("/api/config", get(crate::config_api::list))
     .route(

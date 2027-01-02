@@ -32,7 +32,9 @@ use crate::world::{ServerRow, World, gateway_project};
 
 mod frp;
 mod gate;
-mod route_rules;
+pub(crate) mod inject;
+pub(crate) mod route_rules;
+pub use inject::SiteInject;
 pub(crate) use route_rules::path_specificity_key;
 
 pub use frp::{
@@ -60,6 +62,13 @@ pub(crate) fn caddy_image_supports_bearer(
   image: Option<&str>,
 ) -> bool {
   caddy_image_at_least(image, (2, 11, 9, 13))
+}
+
+/// 检查网关镜像是否包含 `wharf_inject` 网页脚本注入插件。
+pub(crate) fn caddy_image_supports_inject(
+  image: Option<&str>,
+) -> bool {
+  caddy_image_at_least(image, (2, 11, 9, 14))
 }
 
 fn caddy_image_at_least(
@@ -2325,6 +2334,7 @@ pub struct Site {
   pub core_route: bool,
   pub gate: Option<Gate>,
   pub bearer: Option<BearerGate>,
+  pub inject: Option<SiteInject>,
   pub hostname: String,
   pub upstream: String,
   /// 登录保护的账号，没开是 `None`。
@@ -2710,6 +2720,14 @@ pub fn caddyfile_with_layer4(
     !s.disabled
       && !s.offline
       && s.redirect.is_none()
+      && s.inject.is_some()
+  }) {
+    out.push_str("\torder wharf_inject before handle\n");
+  }
+  if sites.iter().any(|s| {
+    !s.disabled
+      && !s.offline
+      && s.redirect.is_none()
       && s.max_in_flight.is_some()
   }) {
     out.push_str("\torder wharf_inflight before reverse_proxy\n");
@@ -2980,6 +2998,15 @@ pub fn caddyfile_with_layer4(
         "\tbasic_auth {{\n\t\t{} {}\n\t}}\n",
         a.user, a.hash
       ));
+    }
+    if let Some(inject) = &site.inject {
+      inject::render_inject(
+        &mut out,
+        inject,
+        gate_public,
+        fill.gate_prev_public,
+        fill.gate_revocation_key,
+      );
     }
     route_rules::render_paths_and_upstreams(
       &mut out,
@@ -5308,6 +5335,7 @@ mod tests {
       "mask_5xx",
       "well_known",
       "cors",
+      "inject",
       "offline",
       "offline_page",
     ];

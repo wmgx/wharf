@@ -17,6 +17,7 @@ pub mod cloud;
 pub mod compose;
 pub mod core_urls;
 pub mod data_sync;
+pub mod diff;
 pub mod egress;
 pub mod error;
 pub mod exec_guard;
@@ -32,6 +33,7 @@ pub mod recipe;
 pub mod references;
 pub mod report;
 pub mod resources;
+pub mod route_explain;
 pub mod seal;
 pub mod secret_detect;
 pub mod service_actions;
@@ -46,6 +48,7 @@ pub mod trusted_proxies;
 pub mod tunnel;
 pub mod verify;
 pub mod view;
+pub mod waste;
 pub mod web_schema;
 
 pub use error::{ApiError, ErrorCode};
@@ -137,6 +140,15 @@ pub fn validate_name(kind: &str, name: &str) -> Result<(), ApiError> {
   }
 }
 
+/// 校验备份仓库目录名：普通服务名（≤48 字符）或 `wharf-task-<任务名>`（任务名 ≤48 字符）。
+pub fn validate_backup_repo_name(name: &str) -> Result<(), ApiError> {
+  if let Some(task) = name.strip_prefix(agent::TASK_DATA_PREFIX) {
+    validate_name("任务", task)
+  } else {
+    validate_name("备份仓库", name)
+  }
+}
+
 /// 校验传给 Compose 的服务名。
 pub fn validate_container_name(name: &str) -> Result<(), ApiError> {
   let mut bytes = name.bytes();
@@ -165,5 +177,22 @@ mod tests {
     for bad in ["", "-a", "a-", "A", "a_b", "a.b", &"a".repeat(49)] {
       assert!(validate_name("服务", bad).is_err(), "{bad}");
     }
+    let long_task = "a".repeat(40);
+    assert!(
+      validate_backup_repo_name(&format!(
+        "{}{long_task}",
+        agent::TASK_DATA_PREFIX
+      ))
+      .is_ok()
+    );
+    assert!(validate_backup_repo_name("wharf-task-").is_err());
+    assert!(
+      validate_backup_repo_name(&format!(
+        "{}{}",
+        agent::TASK_DATA_PREFIX,
+        "a".repeat(49)
+      ))
+      .is_err()
+    );
   }
 }

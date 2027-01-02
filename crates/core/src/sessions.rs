@@ -58,6 +58,7 @@ pub async fn revoke(
     );
   }
   let id = id.to_ascii_lowercase();
+  let id_prefix = id.clone();
   let hash = current(&headers);
   s.db
     .call(move |c| {
@@ -89,6 +90,7 @@ pub async fn revoke(
       tx.commit().map_err(sql_err)
     })
     .await?;
+  crate::passkey::clear_session_challenges_by_prefix(&id_prefix);
   crate::audit::login_event(
     &s,
     "session_revoke",
@@ -107,6 +109,7 @@ pub async fn revoke_others(
 ) -> Result<Json<Value>, AppError> {
   login::require_human(&auth)?;
   let hash = current(&headers);
+  let keep = hash.clone();
   let removed = s
     .db
     .call(move |c| {
@@ -122,6 +125,7 @@ pub async fn revoke_others(
       Ok(removed)
     })
     .await?;
+  crate::passkey::clear_other_session_challenges(&keep);
   crate::audit::login_event(
     &s,
     "session_revoke_others",

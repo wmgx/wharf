@@ -291,6 +291,9 @@ pub(crate) fn compute(
       | Step::ProjectRecover { .. }
       | Step::CoreBackup { .. }
       | Step::Prune { .. }
+      | Step::TaskMove { .. }
+      | Step::TaskBackup { .. }
+      | Step::TaskRestore { .. }
       | Step::PubSvcRevoke { .. } => {}
     }
   }

@@ -119,7 +119,11 @@ fn network(v: &Value) -> Option<IpNet> {
     .or_else(|| raw.parse::<IpAddr>().ok().map(IpNet::from))
 }
 
-fn parse_rules(body: &Value, v6: bool) -> Option<Vec<Rule>> {
+fn parse_rules(
+  body: &Value,
+  v6: bool,
+  keep_partial_deny: bool,
+) -> Option<Vec<Rule>> {
   let mut rules = vec![];
   for r in body["firewalls"].as_array()? {
     if r.get("disabled").map_or(Some(false), Value::as_bool)? {
@@ -185,7 +189,9 @@ fn parse_rules(body: &Value, v6: bool) -> Option<Vec<Rule>> {
         .collect::<Option<Vec<_>>>()?;
       if proto.is_empty()
         || sources.is_empty()
-        || (deny && (!full || !destinations.is_empty()))
+        || (deny
+          && ((!keep_partial_deny && !full)
+            || !destinations.is_empty()))
       {
         continue;
       }
@@ -370,7 +376,20 @@ impl Firewall {
     Some(false)
   }
 
-  fn parse(nics: Vec<InterfaceFirewall>) -> Self {
+  pub(crate) fn parse(nics: Vec<InterfaceFirewall>) -> Self {
+    Self::parse_with(nics, false)
+  }
+
+  pub(crate) fn parse_for_change(
+    nics: Vec<InterfaceFirewall>,
+  ) -> Self {
+    Self::parse_with(nics, true)
+  }
+
+  fn parse_with(
+    nics: Vec<InterfaceFirewall>,
+    keep_partial_deny: bool,
+  ) -> Self {
     let mut result = Self::default();
     for nic in nics {
       let body = &nic.effective;
@@ -390,8 +409,11 @@ impl Firewall {
       });
       for (v6, present) in [(false, nic.ipv4), (true, nic.ipv6)] {
         if present {
-          let rules =
-            if valid { parse_rules(body, v6) } else { None };
+          let rules = if valid {
+            parse_rules(body, v6, keep_partial_deny)
+          } else {
+            None
+          };
           if rules.is_none() {
             result.error = Some(INVALID);
           }
@@ -484,6 +506,37 @@ pub(crate) fn linked_instance(
     }
     _ => None,
   }
+}
+
+pub(crate) fn linked_gcp_instance(
+  snap: &Snapshot,
+  server: &str,
+) -> Option<(GcpIdentity, String)> {
+  if !snap.world.servers.contains_key(server) {
+    return None;
+  }
+  let agent = snap.agent(server)?;
+  agent.public_key.as_ref()?;
+  let id = agent.report.as_ref()?.gcp.as_ref()?;
+  if id.id.is_empty()
+    || id.id.len() > 20
+    || !id.id.bytes().all(|b| b.is_ascii_digit())
+    || !wharf_providers::gcp::valid_name(&id.project)
+    || !wharf_providers::gcp::valid_name(&id.zone)
+  {
+    return None;
+  }
+  let account = snap.gcp_accounts.get(&id.project)?;
+  if snap.agents.iter().any(|other| {
+    other.server != server
+      && other.public_key.is_some()
+      && snap.world.servers.contains_key(&other.server)
+      && other.report.as_ref().and_then(|r| r.gcp.as_ref())
+        == Some(id)
+  }) {
+    return None;
+  }
+  Some((id.clone(), account.clone()))
 }
 
 pub fn configured(snap: &Snapshot, server: &str) -> bool {

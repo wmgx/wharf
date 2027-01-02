@@ -149,7 +149,9 @@ pub(super) fn handle(
   }
 }
 
-fn check_cancel(cancel: &CancellationToken) -> Result<(), ApiError> {
+pub(super) fn check_cancel(
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
   if cancel.is_cancelled() {
     Err(ApiError::new(ErrorCode::Cancelled, "已取消"))
   } else {
@@ -157,7 +159,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), ApiError> {
   }
 }
 
-fn relative(path: &str) -> Result<Vec<CString>, ApiError> {
+pub(super) fn relative(path: &str) -> Result<Vec<CString>, ApiError> {
   let parts = parse_rel(path)?;
   if parts
     .iter()
@@ -168,7 +170,7 @@ fn relative(path: &str) -> Result<Vec<CString>, ApiError> {
   Ok(parts)
 }
 
-fn nonempty(
+pub(super) fn nonempty(
   parts: &[CString],
 ) -> Result<(&CString, &[CString]), ApiError> {
   parts
@@ -176,7 +178,7 @@ fn nonempty(
     .ok_or_else(|| ApiError::invalid("不能操作服务根目录"))
 }
 
-fn resolve(
+pub(super) fn resolve(
   root: DirFd,
   path: &str,
   write: bool,
@@ -214,7 +216,7 @@ fn open_regular(
   Ok((f, meta.len()))
 }
 
-fn tail(
+pub(super) fn tail(
   parent: &DirFd,
   name: &CStr,
   path: &str,
@@ -457,7 +459,7 @@ impl Grep<'_> {
   }
 }
 
-fn grep(
+pub(super) fn grep(
   root: DirFd,
   path: &str,
   pattern: &str,
@@ -505,7 +507,7 @@ fn grep(
   Ok(scan.result)
 }
 
-fn mkdir(
+pub(super) fn mkdir(
   root: DirFd,
   path: &str,
   parents: bool,
@@ -551,7 +553,7 @@ fn mkdir(
   Ok(created)
 }
 
-fn mv(
+pub(super) fn mv(
   root: DirFd,
   from: &str,
   to: &str,
@@ -613,7 +615,7 @@ fn mv(
   })
 }
 
-fn rm(
+pub(super) fn rm(
   parent: &DirFd,
   name: &CStr,
   path: &str,

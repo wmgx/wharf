@@ -149,7 +149,7 @@ async fn deleting_write_task_during_list_keeps_other_tasks_visible() {
       INSERT INTO resources(kind,name,spec,version,created_at,updated_at) VALUES
         ('service','app','{"server":"s1","source":{"image":"demo"},"actions":{"set":"demo"}}',1,0,0),
         ('action_set','demo','{"actions":{"sync":{"effect":"write","request":"POST /sync"}}}',1,0,0);
-      INSERT INTO tasks VALUES
+      INSERT INTO tasks (name, spec, created_at, updated_at) VALUES
         ('a','{"kind":"action","server":"s1","schedule":"","service":"app","action":"sync","timeout_secs":30,"_action_admin":true}',0,0),
         ('b','{"kind":"host","server":"s1","schedule":"","command":"true"}',0,0);
     "#).map_err(sql_err)?;

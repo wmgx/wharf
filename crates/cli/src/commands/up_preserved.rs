@@ -407,6 +407,7 @@ fn collect_preserved_route(
     well_known,
     cors,
     oidc_bearer,
+    inject,
     offline,
     offline_page,
     tls_cert,
@@ -490,6 +491,7 @@ fn collect_preserved_route(
   push_if(!well_known.is_empty(), "well_known");
   push_if(cors.is_some(), "cors");
   push_if(oidc_bearer.is_some(), "oidc_bearer");
+  push_if(inject.is_some(), "inject");
   push_if(*offline, "offline");
   push_if(offline_page.is_some(), "offline_page");
   push_if(tls_cert.is_some(), "tls_cert");

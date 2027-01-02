@@ -45,15 +45,20 @@ use crate::{
   fleet, print,
 };
 
+pub(crate) mod diff;
 pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
+pub(crate) mod passkeys;
 pub(crate) mod plan_target;
 pub(crate) mod route_advanced;
+pub(crate) mod route_explain;
+pub(crate) mod route_inject;
 pub(crate) mod route_rules;
 pub(crate) mod service_link;
 pub(crate) mod up;
 pub(crate) mod verify;
+pub(crate) mod waste;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -186,7 +191,14 @@ pub async fn run(cli: Cli) -> CliResult<()> {
     command => {
       let pinned = matches!(&command, Command::Core(cmd) if !matches!(
         cmd,
-        crate::CoreCmd::Status | crate::CoreCmd::Key | crate::CoreCmd::Addresses | crate::CoreCmd::Logs(_)
+        crate::CoreCmd::Status
+          | crate::CoreCmd::Key
+          | crate::CoreCmd::Addresses
+          | crate::CoreCmd::Logs(_)
+          | crate::CoreCmd::Rekey(crate::core_rekey::RekeyArgs {
+            status: true,
+            ..
+          })
       ));
       let c = if pinned {
         // 操作控制面实例时须区分持有同一公钥的源端与目标端。
@@ -679,6 +691,7 @@ async fn dispatch_command(
     }
     Command::Tree(args) => crate::catalog::tree(c, args, j).await,
     Command::Lint(args) => crate::lint_cmd::run(c, args, j).await,
+    Command::Waste(args) => waste::run(c, args, j).await,
     Command::Search(args) => crate::catalog::search(c, args, j).await,
     Command::Defaults(args) => {
       crate::defaults::run(c, *args, j).await
@@ -797,6 +810,9 @@ async fn dispatch_command(
     }) => {
       rotate_core_key(c, window_hours, force, commit, rollback, j)
         .await
+    }
+    Command::Core(crate::CoreCmd::Rekey(args)) => {
+      crate::core_rekey::run(c, args, j).await
     }
     Command::Core(crate::CoreCmd::Addresses) => {
       let view: wharf_api_types::view::CoreAddresses =
@@ -1456,6 +1472,7 @@ async fn dispatch_command(
       .await
     }
     Command::Undo(args) => crate::exec_guard::undo(c, args, j).await,
+    Command::Diff(args) => diff::run_diff(c, args, j).await,
     Command::Run(cmd) => run_cmd(c, cmd, j).await,
     Command::Import(args) => crate::bundle::import(c, args, j).await,
     Command::Export {
@@ -1806,7 +1823,7 @@ async fn finish_prepared_plan(
   let req = ApplyRequest {
     plan_id: plan.plan_id.clone(),
     confirm: flags.confirm,
-    skip_snapshot: false,
+    skip_snapshot: flags.skip_snapshot,
     verify_before_dns,
     confirm_within_secs,
     wait_lock_secs,
@@ -5714,7 +5731,11 @@ async fn service(
       )
       .await
     }
+    ServiceCmd::File { cmd: Some(cmd), .. } => {
+      diff::run_service_file_diff(c, cmd, j).await
+    }
     ServiceCmd::File {
+      cmd: None,
       name,
       container,
       path,
@@ -5724,6 +5745,10 @@ async fn service(
       metadata,
       apply,
     } => {
+      let name = name.ok_or_else(|| {
+        ApiError::invalid("请指定服务名")
+          .suggest("wharf service file --help")
+      })?;
       let mut spec = c
         .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
         .await?
@@ -6932,6 +6957,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     RouteCmd::Logs(args) => {
       crate::access_logs::route(c, args, j).await
     }
+    RouteCmd::Explain(args) => {
+      route_explain::run_explain(c, args, j).await
+    }
     RouteCmd::DnsCheck { hostname } => {
       crate::external::dns(
         c,
@@ -7691,6 +7719,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     }
     RouteCmd::Bearer(args) => {
       route_advanced::run_bearer(c, *args, j).await
+    }
+    RouteCmd::Inject(args) => {
+      route_inject::run_inject(c, *args, j).await
     }
     RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {

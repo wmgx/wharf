@@ -59,7 +59,7 @@ struct RetiredRepo {
 pub(super) struct Inventory {
   pub(super) policy: DataCleanupPolicy,
   pub(super) records: BTreeMap<(String, CleanupKind, String), Record>,
-  tasks: BTreeSet<String>,
+  tasks: BTreeMap<String, String>,
   moving_backups: BTreeSet<String>,
   core_backup: Option<String>,
 }
@@ -142,7 +142,10 @@ pub(super) fn inventory(
   Ok(Inventory {
     policy: cleanup_policy(c)?,
     records,
-    tasks: string_set(c, "SELECT name FROM tasks")?,
+    tasks: crate::tasks::load_rows(c)?
+      .into_iter()
+      .map(|(name, spec, _)| (name, spec.server))
+      .collect(),
     moving_backups: string_set(
       c,
       "SELECT target_key FROM pending_steps WHERE kind = 'backup_move'",
@@ -302,11 +305,25 @@ pub(super) fn active_resource(
         )
         .is_some()
     }
-    OrphanTaskData => inv.tasks.contains(service),
+    OrphanTaskData => {
+      let prefixed = format!(
+        "{}{service}",
+        wharf_api_types::agent::TASK_DATA_PREFIX
+      );
+      inv.tasks.get(service).is_some_and(|s| s == server)
+        || inv.records.contains_key(&(
+          server.into(),
+          MigrateOldData,
+          prefixed,
+        ))
+    }
     OrphanBackupRepo => {
       known_service(snap, service)
         || registered(BackupMoveRetired)
         || inv.moving_backups.contains(service)
+        || service
+          .strip_prefix(wharf_api_types::agent::TASK_DATA_PREFIX)
+          .is_some_and(|task| inv.tasks.contains_key(task))
     }
     OrphanContainer if item.ephemeral => false,
     OrphanContainer | OrphanVolume | OrphanNetwork | OrphanImage => {
@@ -321,7 +338,9 @@ pub(super) fn active_resource(
               && link_active(service))
         || service
           .strip_prefix(wharf_api_types::agent::TASK_DATA_PREFIX)
-          .is_some_and(|task| inv.tasks.contains(task))
+          .is_some_and(|task| {
+            inv.tasks.get(task).is_some_and(|s| s == server)
+          })
         || compose_resource_declared(snap, server, item)
     }
     OrphanCaddy => gateway_active(service),
@@ -344,9 +363,19 @@ pub(super) fn desired_links(
 
 pub(super) fn obsolete_migration(
   snap: &Snapshot,
+  inv: &Inventory,
   item: &DataCleanupItem,
 ) -> Option<&'static str> {
   let service = item.service.as_deref()?;
+  if let Some(task) =
+    service.strip_prefix(wharf_api_types::agent::TASK_DATA_PREFIX)
+  {
+    return inv
+      .tasks
+      .get(task)
+      .is_some_and(|s| s == &item.server)
+      .then_some("任务已回到该服务器");
+  }
   let row = snap.world.services.get(service);
   if row.is_some_and(|r| {
     Some(r.instance_id.as_str()) != item.instance_id.as_deref()
@@ -422,7 +451,7 @@ pub(super) fn cleanup_block(
     }
   }
   if item.kind == MigrateOldData
-    && let Some(reason) = obsolete_migration(snap, item)
+    && let Some(reason) = obsolete_migration(snap, inv, item)
   {
     return Some(reason.into());
   }
@@ -676,6 +705,10 @@ pub(super) async fn list(
         .server
         .as_ref()
         .is_none_or(|wanted| wanted == *server)
+        && filters
+          .allowed_servers
+          .as_ref()
+          .is_none_or(|allowed| allowed.contains(*server))
     })
     .cloned()
     .collect();

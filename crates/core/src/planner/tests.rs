@@ -132,7 +132,7 @@ mod planning {
             params![service, hash, compose, images.to_string(), spec.to_string(), instance, commit],
           ).map_err(db::sql_err)?;
         }
-        c.execute("INSERT INTO tasks VALUES ('old-task',?1,0,0)", [TASK]).map_err(db::sql_err)?;
+        c.execute("INSERT INTO tasks (name, spec, created_at, updated_at) VALUES ('old-task',?1,0,0)", [TASK]).map_err(db::sql_err)?;
         c.execute("INSERT INTO plans VALUES ('p_old','pending',?1,?2,'[]',0,0)", [OLD_PLAN, OLD_STEPS]).map_err(db::sql_err)?;
         Ok(())
       }
@@ -5066,6 +5066,91 @@ mod planning {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert!(err.message.contains("git-b"));
+  }
+
+  #[test]
+  fn inject_version_gate_and_zero_plan_drift() {
+    let host = "a.example.com";
+    let mut current = world();
+    current
+      .gateways
+      .insert("edge".into(), gateway_fixture("caddy", "s1"));
+    current.routes.insert(host.into(), route_fixture());
+    let snap = Snapshot {
+      world: current.clone(),
+      ..Default::default()
+    };
+    let net = snap.net(&current);
+    let before =
+      snapshot::gateway_render(&current, &net, "edge").unwrap();
+    let running: ProjectState = serde_json::from_value(json!({
+      "project": "wharf-gw-edge",
+      "hash": before.compose_hash,
+      "config_hash": before.config_hash,
+      "containers": [{"service":"caddy","name":"edge-1","state":"running"}]
+    }))
+    .unwrap();
+    let status = StatusMap::from([(
+      "s1".into(),
+      Some(BTreeMap::from([(running.project.clone(), running)])),
+    )]);
+
+    // 未开启 inject 时升级后计划零变化。
+    let mut b_zero = Builder::default();
+    gateway_items(
+      &mut b_zero,
+      &snap,
+      (&current, &net),
+      (&current, &net),
+      &status,
+      &crate::hub::Hub::default(),
+    )
+    .unwrap();
+    assert!(b_zero.items.is_empty());
+
+    // 在旧默认镜像和 2.11.9-13 上配置 inject，计划阶段直接报清楚的错误。
+    let mut desired = current.clone();
+    desired.routes.get_mut(host).unwrap().spec.inject =
+      Some(wharf_api_types::spec::RouteInjectSpec {
+        js: "console.log('ok');".into(),
+        paths: vec!["/login".into()],
+        auth_only: false,
+      });
+    for old_img in
+      [None, Some("ghcr.io/wmgx/wharf-caddy:2.11.9-13".to_string())]
+    {
+      desired.gateways.get_mut("edge").unwrap().spec.image = old_img;
+      let mut b_err = Builder::default();
+      let err = gateway_items(
+        &mut b_err,
+        &snap,
+        (&current, &net),
+        (&desired, &net),
+        &status,
+        &crate::hub::Hub::default(),
+      )
+      .unwrap_err();
+      assert_eq!(err.code, ErrorCode::InvalidInput);
+      assert!(err.message.contains("2.11.9-14"));
+      assert!(err.suggest.iter().any(|s| {
+        s.contains("wharf gateway update edge --tag 2.11.9-14")
+      }));
+    }
+
+    // 升级到 2.11.9-14 后计划正常通过。
+    desired.gateways.get_mut("edge").unwrap().spec.image =
+      Some("ghcr.io/wmgx/wharf-caddy:2.11.9-14".into());
+    let mut b_ok = Builder::default();
+    gateway_items(
+      &mut b_ok,
+      &snap,
+      (&current, &net),
+      (&desired, &net),
+      &status,
+      &crate::hub::Hub::default(),
+    )
+    .unwrap();
+    assert!(b_ok.items.iter().any(|i| i.address == "gateway/edge"));
   }
 }
 

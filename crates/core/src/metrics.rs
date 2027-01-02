@@ -334,6 +334,7 @@ pub async fn step_done(
   took: Duration,
   ok: bool,
 ) {
+  let repo;
   let (kind, subject) = match step {
     Step::ServiceLimitsUpdate { job, .. } => {
       ("deploy", job.project.as_str())
@@ -341,6 +342,10 @@ pub async fn step_done(
     Step::ServiceUp { service, .. }
     | Step::Rebuild { service, .. } => ("deploy", service.as_str()),
     Step::Backup { service, .. } => ("backup", service.as_str()),
+    Step::TaskBackup { task, .. } => {
+      repo = crate::tasks::data_backup::repo_name(task);
+      ("backup", repo.as_str())
+    }
     Step::CoreBackup { .. } => ("backup", crate::core_backup::REPO),
     _ => return,
   };

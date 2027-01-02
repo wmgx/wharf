@@ -1664,6 +1664,7 @@ impl World {
       || route.mask_5xx
       || !route.well_known.is_empty()
       || route.cors.is_some()
+      || route.inject.is_some()
       || route.offline
       || route.offline_page.is_some()
     {
@@ -1709,6 +1710,16 @@ impl World {
   ) -> Result<(), ApiError> {
     let bad =
       |m: String| Err(ApiError::invalid(format!("路由 {host}：{m}")));
+    if route.inject.is_some()
+      && self.route_gateways(route).iter().any(|name| {
+        self
+          .gateways
+          .get(*name)
+          .is_some_and(|g| g.spec.kind != GatewayKind::Caddy)
+      })
+    {
+      return bad("网页脚本注入只支持 caddy 网关".into());
+    }
     if route.has_caddy_route_rules()
       && self.route_gateways(route).iter().any(|name| {
         self
@@ -1907,6 +1918,9 @@ impl World {
     }
     if let Some(cors) = &route.cors {
       validate_route_cors(host, cors)?;
+    }
+    if let Some(inject) = &route.inject {
+      crate::caddy_validate::validate_route_inject(host, inject)?;
     }
     Ok(())
   }

@@ -5,6 +5,8 @@ mod command;
 pub(crate) mod connect;
 mod create;
 pub(crate) mod firewall;
+#[cfg(test)]
+pub(super) mod gcp_test_support;
 mod ip;
 pub(crate) mod power;
 
@@ -110,6 +112,107 @@ async fn account_row(
 fn manage_error(server: &str) -> ApiError {
   ApiError::new(ErrorCode::Forbidden, "阿里云账号缺少“管理”权限")
     .with_hint(format!("在账号中升级权限，或运行 wharf ops account connect aliyun --server {server} --level manage --wait"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum InstanceId {
+  Aliyun(wharf_api_types::cloud::AliyunIdentity),
+  Google(GcpIdentity),
+}
+
+impl InstanceId {
+  pub(super) fn project_or_account(&self) -> &str {
+    match self {
+      Self::Aliyun(id) => &id.account_id,
+      Self::Google(id) => &id.project,
+    }
+  }
+
+  pub(super) fn console_name(&self) -> &'static str {
+    match self {
+      Self::Aliyun(_) => "阿里云控制台",
+      Self::Google(_) => "Google Cloud 控制台",
+    }
+  }
+
+  pub(super) fn same_scope(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Aliyun(a), Self::Aliyun(b)) => {
+        a.account_id == b.account_id && a.region == b.region
+      }
+      (Self::Google(a), Self::Google(b)) => a.project == b.project,
+      _ => false,
+    }
+  }
+}
+
+pub(super) enum MachineClient {
+  Aliyun {
+    client: wharf_providers::aliyun::Session,
+    id: wharf_api_types::cloud::AliyunIdentity,
+    account: String,
+    revision: i64,
+  },
+  Google {
+    client: Session,
+    id: GcpIdentity,
+    account: String,
+    revision: i64,
+  },
+}
+
+pub(super) async fn open_machine(
+  state: &AppState,
+  snap: &Snapshot,
+  server: &str,
+) -> Result<MachineClient, ApiError> {
+  if let Some((id, name)) =
+    crate::cloud_firewall::linked_instance(snap, server)
+  {
+    let row = account_row(state, &name).await?;
+    if row.kind != "aliyun"
+      || aliyun::account(&row.token)?.0 != id.account_id
+    {
+      return Err(stale());
+    }
+    let subject = aliyun::subject(state, &id.account_id).await?;
+    let client = wharf_providers::aliyun::open(
+      &id.account_id,
+      &id.region,
+      &subject,
+    )
+    .await
+    .map_err(provider)?;
+    return Ok(MachineClient::Aliyun {
+      client,
+      id,
+      account: name,
+      revision: row.updated_at,
+    });
+  }
+  if let Some((id, name)) =
+    crate::cloud_firewall::linked_gcp_instance(snap, server)
+  {
+    let row = account_row(state, &name).await?;
+    if row.kind != "gcp"
+      || gcp::project(&row.token).as_deref()
+        != Some(id.project.as_str())
+    {
+      return Err(stale());
+    }
+    let client = connect::open(state, gcp_token(&row)?).await?;
+    return Ok(MachineClient::Google {
+      client,
+      id,
+      account: name,
+      revision: row.updated_at,
+    });
+  }
+  Err(
+    ApiError::invalid("找不到唯一关联的云实例")
+      .with_hint("请先核对服务器与云账号的关联"),
+  )
 }
 
 async fn machine(
@@ -301,6 +404,40 @@ impl Operation {
       Change::RotateIp(r) => Some(&r.server),
     }
   }
+
+  /// 换绑公网 IP 计划中涉及的保留地址（IP 与云端静态地址名），供盘点排除。
+  pub(crate) fn retained_addresses(
+    &self,
+  ) -> (Vec<String>, Vec<String>) {
+    let Change::RotateIp(r) = &self.change else {
+      return (Vec::new(), Vec::new());
+    };
+    let mut ips = Vec::new();
+    let mut names = Vec::new();
+    if !r.old.ip.is_empty() {
+      ips.push(r.old.ip.clone());
+    }
+    if !r.old.name.is_empty() {
+      names.push(r.old.name.clone());
+    }
+    names.push(format!(
+      "wharf-keep-{}",
+      &request_id(&self.seed, "keep")[..18]
+    ));
+    names.push(format!(
+      "wharf-reserve-{}",
+      &request_id(&self.seed, "reserve")[..18]
+    ));
+    if let Some(new) = &r.new {
+      if !new.ip.is_empty() {
+        ips.push(new.ip.clone());
+      }
+      if !new.name.is_empty() {
+        names.push(new.name.clone());
+      }
+    }
+    (ips, names)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -348,7 +485,7 @@ pub(crate) async fn plan(
       )
       .await
       .map_err(|_| {
-        ApiError::new(ErrorCode::Timeout, "读取安全组超时")
+        ApiError::new(ErrorCode::Timeout, "读取防火墙超时")
           .with_hint("稍后重新预览")
       })?;
     }
