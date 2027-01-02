@@ -279,6 +279,117 @@ mod planning {
   }
 
   #[tokio::test]
+  async fn clone_strips_dangling_and_out_of_scope_links() {
+    use wharf_api_types::{agent::AgentOp, plan::ServiceAction};
+
+    let state = crate::rules::tests::test_state();
+    let mut world = world();
+    let mut extra = world.services["app"].clone();
+    extra.spec.ports.clear();
+    extra.host_ports.clear();
+    let mut peer = extra.clone();
+    peer.instance_id = "svc_peer".into();
+    world.services.insert("peer".into(), peer);
+    let mut secret = extra;
+    secret.instance_id = "svc_secret".into();
+    world.services.insert("secret".into(), secret);
+
+    let row = world.services.get_mut("app").unwrap();
+    row.spec.stopped = true;
+    row.spec.links.insert("peer".into(), "范围内部".into());
+    row.spec.links.insert("secret".into(), "范围外".into());
+    row.spec.links.insert("ghost".into(), "目标已删".into());
+
+    state.hub.mock_safe_migrate_agent("s1", |op, _| {
+      Some(Ok(match op {
+        AgentOp::ProjectStatus { .. } => {
+          json!([{"project":"app","hash":"fixture","containers":[]}])
+        }
+        AgentOp::ProjectMounts { .. } => json!({}),
+        AgentOp::BindMountUsers(_) => json!([]),
+        AgentOp::ServiceCopy(
+          wharf_api_types::agent::ServiceCopy::Check { .. },
+        ) => json!({"committed":false}),
+        _ => panic!("克隆预览不应执行写操作"),
+      }))
+    });
+    state.hub.enable_mock_service_copy("s1");
+
+    let scoped = BTreeSet::from([
+      "app".into(),
+      "copy-scoped".into(),
+      "peer".into(),
+    ]);
+    let scoped_plan = make_service_action_plan(
+      &state,
+      PlanRequest {
+        service_action: Some(ServiceAction::Clone {
+          source: "app".into(),
+          target: "copy-scoped".into(),
+          server: None,
+          copy_data: false,
+        }),
+        ..Default::default()
+      },
+      Snapshot {
+        world: world.clone(),
+        ..Default::default()
+      },
+      Some(&scoped),
+      false,
+    )
+    .await
+    .unwrap();
+    let scoped_cfg = scoped_plan
+      .plan
+      .items
+      .iter()
+      .find(|item| {
+        item.address == "service/copy-scoped"
+          && item.layer == Layer::Config
+      })
+      .unwrap();
+    assert_eq!(
+      scoped_cfg.after.as_ref().unwrap()["links"],
+      json!({"peer": "范围内部"})
+    );
+
+    let admin_plan = make_service_action_plan(
+      &state,
+      PlanRequest {
+        service_action: Some(ServiceAction::Clone {
+          source: "app".into(),
+          target: "copy-admin".into(),
+          server: None,
+          copy_data: false,
+        }),
+        ..Default::default()
+      },
+      Snapshot {
+        world,
+        ..Default::default()
+      },
+      None,
+      true,
+    )
+    .await
+    .unwrap();
+    let admin_cfg = admin_plan
+      .plan
+      .items
+      .iter()
+      .find(|item| {
+        item.address == "service/copy-admin"
+          && item.layer == Layer::Config
+      })
+      .unwrap();
+    assert_eq!(
+      admin_cfg.after.as_ref().unwrap()["links"],
+      json!({"peer": "范围内部", "secret": "范围外"})
+    );
+  }
+
+  #[tokio::test]
   async fn copy_apply_rechecks_capability_before_plan_and_run_writes()
   {
     use wharf_api_types::{

@@ -514,6 +514,9 @@ fn collect_refs(
       &snap.public_service_bindings,
       name,
     ) {
+      if dep.kind == "service_link" && !visible(scope, name) {
+        continue;
+      }
       if scope.is_none_or(|allowed| {
         dependent_visible(world, allowed, &dep.address)
       }) && let Some((dep_kind, resource)) =

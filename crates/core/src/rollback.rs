@@ -81,11 +81,17 @@ pub async fn target(
     q.allow_unpinned,
     &mut warnings,
   )?;
+  let mut spec = crate::service_monitor::heartbeat::redact(&spec);
+  if let Some(allowed) = &auth.services {
+    crate::scope_filter::filter_service_spec_links(
+      allowed, &mut spec,
+    );
+  }
   Ok(Json(RollbackTarget {
     service: name,
     deployment_id: id,
     deployed_at: to_time(created),
-    spec: crate::service_monitor::heartbeat::redact(&spec),
+    spec,
     pins,
     commit,
     warnings,

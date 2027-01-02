@@ -1921,6 +1921,14 @@ impl World {
     &self,
     current: &Self,
   ) -> Result<(), ApiError> {
+    self.validate_against_rename(current, None)
+  }
+
+  pub(crate) fn validate_against_rename(
+    &self,
+    current: &Self,
+    rename: Option<(&str, &str)>,
+  ) -> Result<(), ApiError> {
     crate::oidc::validate_names(self)?;
     crate::secret_policy::validate_world(self)?;
     for (name, server) in &self.servers {
@@ -2010,11 +2018,15 @@ impl World {
     }
     crate::shared_volumes::validate_world(self)?;
     for (name, row) in &self.services {
+      let previous_name = match rename {
+        Some((from, to)) if name == to => from,
+        _ => name.as_str(),
+      };
       for target in row.spec.links.keys() {
         if !self.services.contains_key(target) {
           let preexisting = current
             .services
-            .get(name)
+            .get(previous_name)
             .is_some_and(|old| old.spec.links.contains_key(target));
           if !preexisting {
             return Err(

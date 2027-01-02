@@ -277,9 +277,21 @@ fn candidate(
     *content = crate::data::rewrite_clone_mounts(content, from, to)?;
   }
   desired.services.insert(to.into(), row);
-  for row in desired.services.values_mut() {
+  for (svc_name, row) in &mut desired.services {
+    if svc_name == to {
+      row.spec.links.remove(to);
+    }
     if let Some(remark) = row.spec.links.remove(from) {
-      row.spec.links.entry(to.into()).or_insert(remark);
+      match row.spec.links.entry(to.into()) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+          entry.insert(remark);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+          if entry.get().is_empty() && !remark.is_empty() {
+            *entry.get_mut() = remark;
+          }
+        }
+      }
     }
     for value in row
       .spec
@@ -314,7 +326,7 @@ fn candidate(
       services.insert(to.into());
     }
   }
-  desired.validate_against(&snap.world)?;
+  desired.validate_against_rename(&snap.world, Some((from, to)))?;
   crate::missing_refs::check_plan(&desired, snap)?;
   crate::secret_policy::validate_restrictions(
     &desired,
@@ -1198,7 +1210,7 @@ async fn rename_rewrites_declared_links_and_reports_downstream_impacts()
   );
   b.step(
     vec![id],
-    "将 old 改名为 new".into(),
+    "将 old 改名为 new",
     Step::RenameService { job: Box::new(job) },
   );
   let planned =
@@ -1229,4 +1241,106 @@ async fn rename_rewrites_declared_links_and_reports_downstream_impacts()
   )
   .await
   .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rename_allows_dangling_links_and_fills_empty_remark_on_merge()
+ {
+  let state = crate::rules::tests::test_state();
+  let digest = format!("sha256:{}", "a".repeat(64));
+  state
+    .db
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO resources VALUES ('server','s1','{}','{}',1,0,0)",
+        [],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "INSERT INTO resources VALUES ('service','old',?1,?2,1,0,0)",
+        [
+          json!({
+            "server": "s1",
+            "source": { "image": "alpine" },
+            "stopped": true,
+            "links": {
+              "ghost": "悬空上游备注",
+              "new": "同名悬空关联"
+            }
+          })
+          .to_string(),
+          json!({"instance_id":"svc_old","pins":{"alpine":&digest}})
+            .to_string(),
+        ],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "INSERT INTO resources VALUES ('service','panel',?1,?2,1,0,0)",
+        [
+          json!({
+            "server": "s1",
+            "source": { "image": "alpine" },
+            "links": {
+              "old": "原非空备注",
+              "new": ""
+            }
+          })
+          .to_string(),
+          json!({"instance_id":"svc_panel","pins":{"alpine":&digest}})
+            .to_string(),
+        ],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "INSERT INTO resources VALUES ('service','keep',?1,?2,1,0,0)",
+        [
+          json!({
+            "server": "s1",
+            "source": { "image": "alpine" },
+            "links": {
+              "old": "将被忽略",
+              "new": "已有非空备注"
+            }
+          })
+          .to_string(),
+          json!({"instance_id":"svc_keep","pins":{"alpine":&digest}})
+            .to_string(),
+        ],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let snap = snapshot::load(&state.db).await.unwrap();
+  let desired = candidate(&snap, "old", "new").unwrap();
+  assert_eq!(
+    desired.services["new"]
+      .spec
+      .links
+      .get("ghost")
+      .map(String::as_str),
+    Some("悬空上游备注")
+  );
+  assert!(!desired.services["new"].spec.links.contains_key("new"));
+  assert_eq!(
+    desired.services["panel"]
+      .spec
+      .links
+      .get("new")
+      .map(String::as_str),
+    Some("原非空备注")
+  );
+  assert!(!desired.services["panel"].spec.links.contains_key("old"));
+  assert_eq!(
+    desired.services["keep"]
+      .spec
+      .links
+      .get("new")
+      .map(String::as_str),
+    Some("已有非空备注")
+  );
+  assert!(!desired.services["keep"].spec.links.contains_key("old"));
 }

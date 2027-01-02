@@ -334,7 +334,7 @@ async fn changing_links_has_zero_rebuild_and_legacy_data_plan_zero_diff()
   let noop = crate::planner::make_plan_inner(
     &state,
     PlanRequest::default(),
-    before.clone(),
+    crate::snapshot::load(&state.db).await.unwrap(),
     false,
     true,
   )
@@ -408,7 +408,7 @@ async fn changing_links_has_zero_rebuild_and_legacy_data_plan_zero_diff()
   let after_noop = crate::planner::make_plan_inner(
     &state,
     PlanRequest::default(),
-    after.clone(),
+    crate::snapshot::load(&state.db).await.unwrap(),
     false,
     true,
   )
@@ -525,7 +525,7 @@ async fn move_and_rm_warn_all_three_sources_deduped_without_leaking_lines()
       }],
       ..Default::default()
     },
-    snap.clone(),
+    crate::snapshot::load(&state.db).await.unwrap(),
     false,
     true,
   )
@@ -615,7 +615,12 @@ async fn move_and_rm_warn_all_three_sources_deduped_without_leaking_lines()
     &BTreeSet::new(),
   );
   project_warnings(&mut projected, Some(&scope));
-  let proj_text = serde_json::to_string(&projected).unwrap();
+  // 计划里含范围外变更项时，接口会整份拒绝；这里只验证提醒和依赖列表的裁剪。
+  let dependents: Vec<_> =
+    projected.items.iter().map(|i| &i.dependents).collect();
+  let proj_text =
+    serde_json::to_string(&(&projected.warnings, dependents))
+      .unwrap();
   assert!(!proj_text.contains("panel"));
   assert!(!proj_text.contains("legacy"));
   assert!(!proj_text.contains("管理面板 SQLite"));

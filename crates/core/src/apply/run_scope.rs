@@ -128,6 +128,10 @@ pub async fn load_plan_for(
       Some(allowed),
       &routes,
     );
+    crate::service_links::project_plan_links(
+      &mut plan,
+      Some(allowed),
+    );
     crate::brief::project_plan_notes(
       &mut plan,
       Some(allowed),
