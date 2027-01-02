@@ -414,6 +414,7 @@ async fn make_batch_plan(
     &b.steps,
     &b.items,
     &resolved_observations,
+    false,
     crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await;

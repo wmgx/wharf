@@ -26,11 +26,15 @@ pub(super) struct ImageTarget {
   pub explicit_platform: Option<String>,
 }
 
+pub(super) type ProjectPortSet = BTreeSet<(String, String, u16)>;
+
 pub(super) struct PortTarget {
   pub address: String,
   pub label: String,
   pub ports: Vec<ExpectedBind>,
   pub allow_projects: BTreeSet<String>,
+  /// 本计划内某项目明确放弃的 `(project, proto, port)`（如服务改端口或迁移）。
+  pub allow_project_ports: ProjectPortSet,
   pub allow_containers: BTreeSet<String>,
   /// 已在同机以 host 网络运行或将在本计划中释放的端口集合（无容器标签时不误报冲突）。
   pub ignore_unlabeled: BTreeSet<(String, u16)>,
@@ -82,13 +86,13 @@ pub(super) fn pinned_ref(image: &str, digest: &str) -> String {
   format!("{name}@{digest}")
 }
 
-pub(super) fn service_port_target(
+/// 提取服务声明的宿主机绑定列表，并返回是否使用 `network_mode: host`。
+pub(super) fn service_expected_binds(
   name: &str,
   row: &ServiceRow,
-  desired: &World,
+  world: &World,
   net: &Net,
-  status: &BTreeMap<String, Option<BTreeMap<String, ProjectState>>>,
-) -> Option<PortTarget> {
+) -> (Vec<ExpectedBind>, bool) {
   let mut ports = Vec::new();
   let mut host_net = false;
   match &row.spec.source {
@@ -114,7 +118,7 @@ pub(super) fn service_port_target(
       }
     }
     Source::Compose { content, .. } => {
-      let yaml = snapshot::service_template(desired, net, name)
+      let yaml = snapshot::service_template(world, net, name)
         .ok()
         .or_else(|| content.clone())
         .unwrap_or_default();
@@ -127,6 +131,18 @@ pub(super) fn service_port_target(
       }
     }
   }
+  (ports, host_net)
+}
+
+pub(super) fn service_port_target(
+  name: &str,
+  row: &ServiceRow,
+  desired: &World,
+  net: &Net,
+  status: &BTreeMap<String, Option<BTreeMap<String, ProjectState>>>,
+) -> Option<PortTarget> {
+  let (ports, host_net) =
+    service_expected_binds(name, row, desired, net);
   if ports.is_empty() {
     return None;
   }
@@ -153,6 +169,7 @@ pub(super) fn service_port_target(
     label: format!("服务 {name}"),
     ports,
     allow_projects,
+    allow_project_ports: BTreeSet::new(),
     allow_containers,
     ignore_unlabeled,
   })
@@ -223,6 +240,7 @@ pub(super) fn gateway_port_target(
     label: format!("网关 {name}"),
     ports,
     allow_projects: BTreeSet::from([project]),
+    allow_project_ports: BTreeSet::new(),
     allow_containers: BTreeSet::new(),
     ignore_unlabeled,
   })

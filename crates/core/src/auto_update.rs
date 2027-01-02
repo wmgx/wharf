@@ -1759,7 +1759,7 @@ mod tests {
     use serde_json::json;
     use std::sync::{
       Arc,
-      atomic::{AtomicUsize, Ordering},
+      atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use wharf_api_types::{
       agent::{AgentOp, Disk, Listen, PlanPreflightResult},
@@ -1772,8 +1772,11 @@ mod tests {
     let spec = json!({
       "server": "s1",
       "source": { "image": "fixture:1.0.0" },
+      "volumes": [{ "name": "data", "target": "/data" }],
+      "backup": { "to": "s2" },
       "ports": [{ "name": "http", "container": 80, "host": 20089 }],
       "auto_update": true,
+      "auto_update_allow_stateful": true,
       "auto_update_backup": true,
     });
     let meta = json!({
@@ -1783,23 +1786,54 @@ mod tests {
     });
     state
       .db
+      .call(move |c| {
+        use crate::db::{Write, apply_write};
+        for srv in ["s1", "s2"] {
+          apply_write(
+            c,
+            &Write::Upsert {
+              kind: "server".into(),
+              name: srv.into(),
+              spec: json!({}),
+              meta: json!({}),
+            },
+          )?;
+        }
+        apply_write(
+          c,
+          &Write::Upsert {
+            kind: "service".into(),
+            name: "app".into(),
+            spec,
+            meta,
+          },
+        )
+      })
+      .await
+      .unwrap();
+
+    let snap = snapshot::load(&state.db).await.unwrap();
+    let (compose, live_hash) = snapshot::service_resolved(
+      &snap.world,
+      &snap.net(&snap.world),
+      "app",
+      &snap.render_values(&snap.world, "app"),
+    )
+    .unwrap();
+    let images = json!([{
+      "image": "fixture:1.0.0",
+      "id": &d1,
+      "digest": format!("fixture@{d1}"),
+    }])
+    .to_string();
+    state
+      .db
       .call({
-        let spec = spec.clone();
-        let meta = meta.clone();
+        let hash = live_hash.clone();
         move |c| {
           c.execute(
-            "INSERT INTO resources VALUES ('server','s1','{}','{}',1,0,0)",
-            [],
-          )
-          .map_err(db::sql_err)?;
-          c.execute(
-            "INSERT INTO resources VALUES ('service','app',?1,?2,1,0,0)",
-            rusqlite::params![spec.to_string(), meta.to_string()],
-          )
-          .map_err(db::sql_err)?;
-          c.execute(
-            "INSERT INTO deployments (service,server,run_id,hash,compose,images,created_at,instance_id) VALUES ('app','s1','r0','h0','','[]',1,'svc_app')",
-            [],
+            "INSERT INTO deployments (service,server,run_id,hash,compose,images,created_at,instance_id) VALUES ('app','s1','r0',?1,?2,?3,1,'svc_app')",
+            rusqlite::params![hash, compose, images],
           )
           .map_err(db::sql_err)?;
           Ok(())
@@ -1811,11 +1845,13 @@ mod tests {
     let snap = snapshot::load(&state.db).await.unwrap();
     let preflight_calls = Arc::new(AtomicUsize::new(0));
     let pf_clone = preflight_calls.clone();
+    let port_blocked = Arc::new(AtomicBool::new(true));
+    let blocked_mock = port_blocked.clone();
     let d2_mock = d2.clone();
     state.hub.mock_agent("s1", false, move |op| match op {
       AgentOp::ProjectStatus { .. } => Ok(json!([{
         "project": "app",
-        "hash": "old-hash",
+        "hash": live_hash,
         "containers": [{"service": "app", "name": "app-1", "state": "running"}]
       }])),
       AgentOp::ResolveImages(req) => Ok(json!(
@@ -1833,17 +1869,22 @@ mod tests {
       )),
       AgentOp::PlanPreflight(_) => {
         pf_clone.fetch_add(1, Ordering::Relaxed);
+        let listens = if blocked_mock.load(Ordering::Relaxed) {
+          vec![Listen {
+            proto: "tcp".into(),
+            addr: "0.0.0.0".into(),
+            port: 20089,
+            process: "other".into(),
+            container: None,
+            project: None,
+            unit: None,
+          }]
+        } else {
+          vec![]
+        };
         Ok(
           serde_json::to_value(PlanPreflightResult {
-            listens: Some(vec![Listen {
-              proto: "tcp".into(),
-              addr: "0.0.0.0".into(),
-              port: 20089,
-              process: "other".into(),
-              container: None,
-              project: None,
-              unit: None,
-            }]),
+            listens: Some(listens),
             ports_error: None,
             disk: Some(Disk {
               total: 40 << 30,
@@ -1857,7 +1898,7 @@ mod tests {
         )
       }
       AgentOp::ProjectUp(_) => {
-        panic!("空跑校验阻断时不得启动部署")
+        panic!("空跑校验阻断或更新前备份失败时不得启动部署")
       }
       other => panic!("意外的 agent 请求：{other:?}"),
     });
@@ -1889,7 +1930,7 @@ mod tests {
     )
     .await
     .unwrap();
-    assert_eq!(res.status, "skipped");
+    assert_eq!(res.status, "skipped", "reason={:?}", res.reason);
     assert!(
       res
         .reason
@@ -1912,5 +1953,42 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(runs_count, 0, "阻断时不得启动更新前备份或部署任务");
+
+    // 确认未留下“该版本失败过”或“待重试”记录，修好端口占用后同一版本可再次推进。
+    let (failed_rec, pending_rec) = state
+      .db
+      .call(|c| {
+        Ok((
+          db::setting(c, "autoupdate.failed.app")?,
+          db::setting(c, "autoupdate.pending.app")?,
+        ))
+      })
+      .await
+      .unwrap();
+    assert_eq!(failed_rec, None, "空跑阻断跳过不得留下版本失败记录");
+    assert_eq!(pending_rec, None, "空跑阻断跳过不得留下待重试记录");
+
+    port_blocked.store(false, Ordering::Relaxed);
+    let retry = process_service(
+      &state,
+      &snap.world.services["app"],
+      "app",
+      &check,
+      false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      preflight_calls.load(Ordering::Relaxed),
+      2,
+      "解除端口冲突后同一版本应重新走空跑校验而非被失败黑名单跳过：{retry:?}"
+    );
+    assert!(
+      retry
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("更新前备份失败：")),
+      "解除阻断后应正常推进到更新前备份阶段：{retry:?}"
+    );
   }
 }

@@ -1505,6 +1505,8 @@ async fn make_plan_scoped(
     }
   }
   if run_preflight {
+    // 豁免计划（自动回滚、撤销、紧急关门）跳过空跑的远端镜像检查，仅保留本地提示。
+    let exempt = preflight_exempt || req.undo_of.is_some();
     let preflight = crate::plan_preflight::run(
       state,
       &snap,
@@ -1515,14 +1517,14 @@ async fn make_plan_scoped(
       &b.steps,
       &b.items,
       &resolved_observations,
+      exempt,
       preflight_timeout,
     )
     .await;
     b.preflight = preflight.findings;
     b.preflight_timed_out = preflight.timed_out;
     b.unpinned_image_blocker = unpinned_image_blocker;
-    b.preflight_exempt = (preflight_exempt || req.undo_of.is_some())
-      && !unpinned_image_blocker;
+    b.preflight_exempt = exempt && !unpinned_image_blocker;
     mark("空跑校验");
   }
   tracing::info!(

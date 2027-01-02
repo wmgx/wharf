@@ -129,7 +129,14 @@ pub(super) async fn wait_run(
   })
   .await
   .unwrap();
-  crate::apply::load_run(state, run_id).await.unwrap().status
+  let run = crate::apply::load_run(state, run_id).await.unwrap();
+  if run.status != RunStatus::Succeeded {
+    println!(
+      "run {run_id} 未成功（status={:?}），steps={:#?}",
+      run.status, run.steps
+    );
+  }
+  run.status
 }
 
 /// 验收 1：镜像标签不存在（HTTP 404）-> 会失败，阻止执行。
@@ -411,8 +418,12 @@ async fn legacy_agent_marks_unchecked_without_calling_plan_preflight()
         .collect::<Vec<_>>()
     )),
     AgentOp::ProjectUp(_) => Ok(json!({
-      "containers": [{"service": "app", "name": "app-1", "state": "running"}],
-      "images": []
+      "containers": [{"service": "web", "name": "app-web-1", "state": "running"}],
+      "images": [{
+        "image": "nginx:1",
+        "id": "sha256:legacy_img",
+        "digest": format!("nginx@{digest}"),
+      }]
     })),
     AgentOp::PlanPreflight(_) => {
       panic!("旧 agent 不得收到 PlanPreflight 请求")

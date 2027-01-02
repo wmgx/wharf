@@ -315,40 +315,41 @@ async fn compose_with_env_file_marks_unchecked_without_blocking() {
   );
 }
 
-/// 4. 同计划先停旧服务再由新服务占用同一端口不拦；`::` 对 IPv4 降为 `may_fail`。
+/// 4. 合法端口交接（同计划删除旧服务，或旧服务改用别的端口）不拦；`::` 对 IPv4 降为 `may_fail`。
 #[tokio::test]
-async fn same_plan_stop_then_start_same_port_not_blocked() {
+async fn same_plan_port_handoff_not_blocked() {
   let state = crate::rules::tests::test_state();
   seed_server(&state, "s1").await;
   let digest = format!("sha256:{}", "b".repeat(64));
-  let old_spec = image_service("s1", "nginx:1", Some(20088));
+  let old_spec: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": {
+      "compose": {
+        "content": "services:\n  web:\n    image: nginx:1\n    ports:\n      - '127.0.0.1:20088:80'\n"
+      }
+    }
+  }))
+  .unwrap();
   let old_meta = json!({
     "instance_id": "svc_old",
-    "host_ports": { "http": 20088 },
     "pins": { "nginx:1": &digest },
   });
   state
     .db
-    .call({
-      let old_spec = old_spec.clone();
-      let old_meta = old_meta.clone();
-      move |c| {
-        c.execute(
-          "INSERT INTO resources VALUES ('service','old-web',?1,?2,1,0,0)",
-          rusqlite::params![
-            serde_json::to_string(&old_spec).unwrap(),
-            old_meta.to_string(),
-          ],
-        )
-        .map_err(db::sql_err)?;
-        Ok(())
-      }
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO resources VALUES ('service','old-web',?1,?2,1,0,0)",
+        rusqlite::params![
+          serde_json::to_string(&old_spec).unwrap(),
+          old_meta.to_string(),
+        ],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
     })
     .await
     .unwrap();
 
-  let mut stopped_old = old_spec;
-  stopped_old.stopped = true;
   let new_spec = image_service("s1", "nginx:1", Some(20088));
 
   state.hub.mock_agent("s1", false, {
@@ -357,7 +358,7 @@ async fn same_plan_stop_then_start_same_port_not_blocked() {
       AgentOp::ProjectStatus { .. } => Ok(json!([{
         "project": "old-web",
         "hash": "old-hash",
-        "containers": [{"service": "old-web", "name": "old-web-1", "state": "running"}]
+        "containers": [{"service": "web", "name": "old-web-1", "state": "running"}]
       }])),
       AgentOp::ResolveImages(req) => Ok(json!(
         req
@@ -398,13 +399,59 @@ async fn same_plan_stop_then_start_same_port_not_blocked() {
   });
   state.hub.enable_mock_plan_preflight("s1");
 
-  let planned = planner::make_plan(
+  // 场景 A：同一计划删除旧服务并由新服务接管 20088 端口。
+  let remove_handoff = planner::make_plan(
+    &state,
+    PlanRequest {
+      changes: vec![
+        Change::RemoveService {
+          name: "old-web".into(),
+          purge_data: false,
+          routes: None,
+          purge_public_data: false,
+        },
+        Change::UpsertService {
+          name: "new-web".into(),
+          spec: new_spec.clone(),
+          adopt: None,
+          pins: None,
+          commit: None,
+          migrate: None,
+          no_defaults: true,
+        },
+      ],
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+
+  assert!(!remove_handoff.plan.has_preflight_blockers());
+  assert!(
+    !remove_handoff
+      .plan
+      .preflight
+      .iter()
+      .any(|f| f.check == PreflightCheck::Port)
+  );
+
+  // 场景 B：同一计划把旧服务改用 20099 端口，同时新服务接管 20088 端口。
+  let moved_old: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": {
+      "compose": {
+        "content": "services:\n  web:\n    image: nginx:1\n    ports:\n      - '127.0.0.1:20099:80'\n"
+      }
+    }
+  }))
+  .unwrap();
+  let rebind_handoff = planner::make_plan(
     &state,
     PlanRequest {
       changes: vec![
         Change::UpsertService {
           name: "old-web".into(),
-          spec: stopped_old,
+          spec: moved_old,
           adopt: None,
           pins: None,
           commit: None,
@@ -427,9 +474,9 @@ async fn same_plan_stop_then_start_same_port_not_blocked() {
   .await
   .unwrap();
 
-  assert!(!planned.plan.has_preflight_blockers());
+  assert!(!rebind_handoff.plan.has_preflight_blockers());
   assert!(
-    !planned
+    !rebind_handoff
       .plan
       .preflight
       .iter()
@@ -448,6 +495,7 @@ async fn same_plan_stop_then_start_same_port_not_blocked() {
         port: 20088,
       }],
       allow_projects: BTreeSet::from(["web".into()]),
+      allow_project_ports: BTreeSet::new(),
       allow_containers: BTreeSet::new(),
       ignore_unlabeled: BTreeSet::new(),
     }],

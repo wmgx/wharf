@@ -9,8 +9,8 @@ use wharf_api_types::{
   ErrorCode,
   agent::{AgentOp, Disk, Listen, PlanPreflightResult},
   plan::{
-    ApplyRequest, PreflightCheck, PreflightFinding, PreflightLevel,
-    RunStatus,
+    ApplyRequest, PlanRequest, PreflightCheck, PreflightFinding,
+    PreflightLevel, RunStatus,
   },
   protection::{Protection, ProtectionPlan},
   spec::Change,
@@ -153,6 +153,44 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
     RunStatus::Succeeded
   );
 
+  // 撤销计划（undo_of）同样跳过空跑远端镜像检查（不触发 ResolveImages），仅保留本地提示且不阻断。
+  let undo_snap = snapshot::load(&rb_state.db).await.unwrap();
+  let mut undo_spec = image_service("s1", "nginx:1", Some(20086));
+  undo_spec.env.insert("VER".into(), "broken".into());
+  let undo_plan = planner::make_plan_inner(
+    &rb_state,
+    PlanRequest {
+      changes: vec![Change::UpsertService {
+        name: "app".into(),
+        spec: undo_spec,
+        adopt: None,
+        pins: Some(BTreeMap::from([(
+          "nginx:1".into(),
+          digest.clone(),
+        )])),
+        commit: None,
+        migrate: None,
+        no_defaults: true,
+      }],
+      undo_of: Some("r_undo".into()),
+      ..Default::default()
+    },
+    undo_snap,
+    true,
+    true,
+  )
+  .await
+  .unwrap();
+  assert!(undo_plan.plan.preflight_exempt);
+  assert!(!undo_plan.plan.has_preflight_blockers());
+  assert!(
+    undo_plan
+      .plan
+      .preflight
+      .iter()
+      .any(|f| f.level == PreflightLevel::WillFail)
+  );
+
   // 若含第 1 条未固定版本阻断，即便带 undo_of 也绝不放行
   let mut unpinned = rollback.clone();
   unpinned.plan.plan_id = crate::world::new_id("p");
@@ -226,6 +264,7 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
           "INSERT INTO resources VALUES ('route','core.example.test',?1,'{}',1,0,0)",
           [json!({
             "hostname": "core.example.test",
+            "dns": "manual",
             "gateway": "gw",
             "upstream": core_upstream
           })
@@ -236,6 +275,7 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
           "INSERT INTO resources VALUES ('route','pub.example.test',?1,'{}',1,0,0)",
           [json!({
             "hostname": "pub.example.test",
+            "dns": "manual",
             "gateway": "gw",
             "service": "app",
             "port": "http"

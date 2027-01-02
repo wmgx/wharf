@@ -46,11 +46,11 @@ pub(crate) use eval::is_definitive_image_not_found;
 use eval::{classify_image_observation, redact_port_message};
 use runner::{ServerPlan, collect_probe_tasks, execute_probe_tasks};
 use targets::{
-  ImageTarget, caddy_expected_ports, collect_service_mounts,
-  compose_image_platforms, compose_skip_reason, dedup_mounts,
-  gateway_port_target, pinned_ref, server_arch,
-  server_target_platform, service_host_net_ports,
-  service_port_target,
+  ImageTarget, ProjectPortSet, caddy_expected_ports,
+  collect_service_mounts, compose_image_platforms,
+  compose_skip_reason, dedup_mounts, gateway_port_target, pinned_ref,
+  server_arch, server_target_platform, service_expected_binds,
+  service_host_net_ports, service_port_target,
 };
 
 /// 计划空跑校验默认总超时（从空跑校验开始独立计时）。
@@ -101,6 +101,7 @@ pub(crate) async fn run(
   steps: &[StepPlan],
   items: &[PlanItem],
   observations: &[ObservedImage],
+  skip_remote_images: bool,
   timeout: Duration,
 ) -> PreflightOutcome {
   let mut pull_cache: BTreeMap<String, Option<PullPolicy>> =
@@ -154,6 +155,8 @@ pub(crate) async fn run(
   let mut gateway_syncs = BTreeSet::new();
   let mut released_projects: BTreeMap<String, BTreeSet<String>> =
     BTreeMap::new();
+  let mut released_project_ports: BTreeMap<String, ProjectPortSet> =
+    BTreeMap::new();
   let mut released_containers: BTreeMap<String, BTreeSet<String>> =
     BTreeMap::new();
   let mut released_unlabeled: BTreeMap<
@@ -191,49 +194,56 @@ pub(crate) async fn run(
             .or_default()
             .extend(images.local.keys().cloned());
         }
-        if let Some(row) = desired.services.get(service)
-          && !row.spec.stopped
-        {
-          plan_for(&mut server_plans, &row.spec.server).check_disk =
-            true;
+        if let Some(row) = desired.services.get(service) {
+          if !row.spec.stopped {
+            plan_for(&mut server_plans, &row.spec.server)
+              .check_disk = true;
+          }
+          if let Some(old) = current.services.get(service) {
+            let (old_binds, old_host_net) = service_expected_binds(
+              service,
+              old,
+              current,
+              &current_net,
+            );
+            let new_ports: BTreeSet<(String, u16)> =
+              if row.spec.server == old.spec.server {
+                service_expected_binds(service, row, desired, net)
+                  .0
+                  .into_iter()
+                  .map(|b| (b.proto, b.port))
+                  .collect()
+              } else {
+                BTreeSet::new()
+              };
+            for bind in old_binds {
+              let key = (bind.proto, bind.port);
+              if !new_ports.contains(&key) {
+                released_project_ports
+                  .entry(old.spec.server.clone())
+                  .or_default()
+                  .insert((service.clone(), key.0.clone(), key.1));
+                if let Some(proj) =
+                  old.import.as_ref().and_then(|i| i.project.as_ref())
+                {
+                  released_project_ports
+                    .entry(old.spec.server.clone())
+                    .or_default()
+                    .insert((proj.clone(), key.0.clone(), key.1));
+                }
+                if old_host_net {
+                  released_unlabeled
+                    .entry(old.spec.server.clone())
+                    .or_default()
+                    .insert(key);
+                }
+              }
+            }
+          }
         }
       }
       Step::ServiceStart { service, .. } => {
         service_starts.insert(service.clone());
-      }
-      Step::ServiceStop { service } => {
-        if let Some(row) = current
-          .services
-          .get(service)
-          .or_else(|| desired.services.get(service))
-        {
-          let server = &row.spec.server;
-          released_projects
-            .entry(server.clone())
-            .or_default()
-            .insert(service.clone());
-          if let Some(import) = &row.import {
-            if let Some(proj) = &import.project {
-              released_projects
-                .entry(server.clone())
-                .or_default()
-                .insert(proj.clone());
-            }
-            released_containers
-              .entry(server.clone())
-              .or_default()
-              .extend(import.containers.iter().cloned());
-          }
-          released_unlabeled
-            .entry(server.clone())
-            .or_default()
-            .extend(service_host_net_ports(
-              service,
-              row,
-              current,
-              &current_net,
-            ));
-        }
       }
       Step::ServiceDown {
         server, service, ..
@@ -333,6 +343,14 @@ pub(crate) async fn run(
             for bind in caddy_expected_ports(&prev.spec) {
               let key = (bind.proto, bind.port);
               if !new_ports.contains(&key) {
+                released_project_ports
+                  .entry(prev.spec.server.clone())
+                  .or_default()
+                  .insert((
+                    gateway_project(gateway),
+                    key.0.clone(),
+                    key.1,
+                  ));
                 released_unlabeled
                   .entry(prev.spec.server.clone())
                   .or_default()
@@ -428,7 +446,7 @@ pub(crate) async fn run(
           ) {
             outcome.findings.push(finding);
           }
-        } else if image_changed {
+        } else if image_changed && !skip_remote_images {
           let reference = row.pins.get(&img).map_or_else(
             || img.clone(),
             |digest| pinned_ref(&img, digest),
@@ -521,11 +539,13 @@ pub(crate) async fn run(
     let address = format!("gateway/{gateway}");
     let label = format!("网关 {gateway}");
     let old = current.gateways.get(gateway);
-    if old.is_none_or(|prev| {
-      prev.spec.image != gw.spec.image
-        || prev.spec.kind != gw.spec.kind
-        || prev.spec.server != gw.spec.server
-    }) {
+    if !skip_remote_images
+      && old.is_none_or(|prev| {
+        prev.spec.image != gw.spec.image
+          || prev.spec.kind != gw.spec.kind
+          || prev.spec.server != gw.spec.server
+      })
+    {
       let image = crate::render::gateway_image(&gw.spec);
       plan_for(&mut server_plans, server).extra_images.push(
         ImageTarget {
@@ -544,14 +564,20 @@ pub(crate) async fn run(
     }
   }
 
-  // 把同一计划内会释放的项目/容器/端口并入同机端口豁免列表，防止先停后启误报。
+  // 把同一计划内会释放的项目/容器/端口并入同机端口豁免列表，防止同计划删除/改端口/迁走/改名交接误报。
   for (server, plan) in &mut server_plans {
     let rel_proj = released_projects.get(server);
+    let rel_proj_ports = released_project_ports.get(server);
     let rel_cont = released_containers.get(server);
     let rel_unlab = released_unlabeled.get(server);
     for target in &mut plan.ports {
       if let Some(projs) = rel_proj {
         target.allow_projects.extend(projs.iter().cloned());
+      }
+      if let Some(proj_ports) = rel_proj_ports {
+        target
+          .allow_project_ports
+          .extend(proj_ports.iter().cloned());
       }
       if let Some(conts) = rel_cont {
         target.allow_containers.extend(conts.iter().cloned());

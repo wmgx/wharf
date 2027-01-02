@@ -434,14 +434,17 @@ pub(super) fn evaluate_ports(
         if conflict == AddrConflict::None {
           continue;
         }
-        if listen
-          .project
+        if listen.project.as_deref().is_some_and(|p| {
+          target.allow_projects.contains(p)
+            || target.allow_project_ports.contains(&(
+              p.to_string(),
+              want.proto.clone(),
+              want.port,
+            ))
+        }) || listen
+          .container
           .as_deref()
-          .is_some_and(|p| target.allow_projects.contains(p))
-          || listen
-            .container
-            .as_deref()
-            .is_some_and(|c| target.allow_containers.contains(c))
+          .is_some_and(|c| target.allow_containers.contains(c))
         {
           continue;
         }
