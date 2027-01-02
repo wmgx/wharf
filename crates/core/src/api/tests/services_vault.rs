@@ -563,7 +563,7 @@ async fn scoped_token_hides_and_preserves_out_of_scope_service_links()
     State(state.clone()),
     scoped(),
     Query(
-      serde_json::from_value(json!({"target": "service:secret"}))
+      serde_json::from_value(json!({"target": "service/secret"}))
         .unwrap(),
     ),
   )
@@ -668,7 +668,7 @@ async fn scoped_token_hides_and_preserves_out_of_scope_service_links()
       plan_id: edit_plan.plan_id,
       confirm: vec![],
       verify_before_dns: None,
-      skip_snapshot: true,
+      skip_snapshot: false,
       confirm_within_secs: None,
       wait_lock_secs: None,
     },
