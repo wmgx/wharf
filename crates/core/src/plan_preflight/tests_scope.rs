@@ -98,6 +98,8 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
       "containers": [{"service": "app", "name": "app-1", "state": "running"}],
       "images": []
     })),
+    // 部署成功后的后台新版本检查会带 tags；计划侧的远端镜像检查仍不允许。
+    AgentOp::ResolveImages(req) if req.tags => Ok(json!([])),
     other => panic!("意外的 agent 请求：{other:?}"),
   });
   rb_state.hub.enable_mock_plan_preflight("s1");
