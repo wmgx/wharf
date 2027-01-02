@@ -4,7 +4,7 @@ mod picker;
 use std::{
   collections::HashMap,
   fs,
-  io::{self, IsTerminal, Write},
+  io::{self, IsTerminal},
   os::fd::{AsRawFd, OwnedFd},
   time::{Duration, SystemTime},
 };
@@ -716,6 +716,35 @@ async fn read_input(
   Ok(n)
 }
 
+// 标准输入和输出通常是同一个终端，非阻塞标志也共用。输出写满时要等终端可写。
+async fn write_output(
+  input: &AsyncFd<Terminal>,
+  out: std::os::fd::RawFd,
+  mut bytes: &[u8],
+) -> CliResult<()> {
+  while !bytes.is_empty() {
+    let result = input
+      .async_io(tokio::io::Interest::WRITABLE, |_| {
+        let len = unsafe {
+          libc::write(out, bytes.as_ptr().cast(), bytes.len())
+        };
+        if len < 0 {
+          Err(std::io::Error::last_os_error())
+        } else {
+          Ok(len as usize)
+        }
+      })
+      .await;
+    match result {
+      Ok(0) => return Err(disconnected()),
+      Ok(n) => bytes = &bytes[n..],
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+      Err(e) => return Err(anyhow::Error::from(e).into()),
+    }
+  }
+  Ok(())
+}
+
 fn resize() -> Message {
   let (cols, rows) = size();
   Message::text(
@@ -804,8 +833,7 @@ async fn pump(
                 h.delay = Duration::from_secs(1);
               }
             }
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(&bytes).and_then(|()| stdout.flush()).map_err(anyhow::Error::from)?;
+            write_output(input, libc::STDOUT_FILENO, &bytes).await?;
           }
           Some(Ok(Message::Text(line))) => {
             if let Some(code) = exit_status(&line) {
@@ -937,8 +965,46 @@ fn resolves_exact_names_before_suggesting_a_correction() {
 }
 
 #[tokio::test]
+async fn large_output_waits_for_a_slow_terminal() {
+  use std::{io::Read, os::fd::FromRawFd, ptr::null_mut};
+  let (mut master, mut slave) = (-1, -1);
+  unsafe {
+    assert_eq!(
+      libc::openpty(
+        &mut master,
+        &mut slave,
+        null_mut(),
+        null_mut(),
+        null_mut()
+      ),
+      0
+    );
+  }
+  let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+  let terminal =
+    Terminal::open(unsafe { OwnedFd::from_raw_fd(slave) }).unwrap();
+  let input = unsafe { AsyncFd::register(terminal) }.unwrap();
+  let data: Vec<u8> = (0..256 * 1024).map(|i| i as u8).collect();
+  let mut got = vec![0; data.len()];
+  let reader = std::thread::spawn(move || {
+    // 先让终端缓冲区写满。
+    std::thread::sleep(Duration::from_millis(100));
+    master.read_exact(&mut got).unwrap();
+    got
+  });
+  time::timeout(
+    Duration::from_secs(10),
+    write_output(&input, input.as_raw_fd(), &data),
+  )
+  .await
+  .unwrap()
+  .unwrap();
+  assert!(reader.join().unwrap() == data);
+}
+
+#[tokio::test]
 async fn reconnect_discards_typing_and_sends_size_before_input() {
-  use std::{os::fd::FromRawFd, ptr::null_mut};
+  use std::{io::Write, os::fd::FromRawFd, ptr::null_mut};
   let (mut master, mut slave) = (-1, -1);
   // 仅使用测试自己的伪终端和回环 WebSocket。
   unsafe {
