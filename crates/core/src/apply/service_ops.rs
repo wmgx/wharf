@@ -190,3 +190,36 @@ pub(super) async fn service_down(
   }
   Ok(())
 }
+
+pub(super) async fn down(
+  ctx: StepContext<'_>,
+  step: &Step,
+  progress: ProgressFn,
+) -> Result<(), ApiError> {
+  let StepContext {
+    state,
+    snap,
+    cancel,
+    ..
+  } = ctx;
+  let Step::ServiceDown {
+    server,
+    service,
+    purge_data,
+    instance_id,
+    has_relative_mounts,
+  } = step
+  else {
+    unreachable!()
+  };
+  service_down(
+    state,
+    snap,
+    (server, service),
+    (*purge_data, instance_id.as_deref(), *has_relative_mounts),
+    progress,
+    cancel,
+  )
+  .await?;
+  Ok(())
+}

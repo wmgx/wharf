@@ -249,3 +249,178 @@ pub(super) fn check_step_instance(
   }
   Ok(())
 }
+
+pub(super) async fn check_deployments(
+  state: &AppState,
+  stored: &StoredPlan,
+  perms: &BTreeSet<Perm>,
+  auth: Option<&crate::auth::Auth>,
+  system_actor: &str,
+) -> Result<HashMap<String, u64>, ApiError> {
+  let plan = &stored.body.plan;
+  let mut deploy_connections = HashMap::new();
+  let network_services: BTreeSet<_> = stored
+    .steps
+    .iter()
+    .filter_map(|step| match &step.step {
+      Step::ServiceUp { service, .. }
+      | Step::Rebuild { service, .. } => Some(service.as_str()),
+      _ => None,
+    })
+    .collect();
+  if !network_services.is_empty() {
+    let current = state
+      .db
+      .call(|c| crate::world::World::from_rows(db::all_resources(c)?))
+      .await?;
+    let cancel = CancellationToken::new();
+    for service in network_services {
+      let previous =
+        current.services.get(service).map(|row| &row.spec);
+      let next = stored
+        .writes
+        .iter()
+        .find_map(|w| match w {
+          Write::Upsert {
+            kind, name, spec, ..
+          } if kind == crate::world::KIND_SERVICE
+            && name == service =>
+          {
+            Some(spec)
+          }
+          _ => None,
+        })
+        .map(|spec| {
+          serde_json::from_value::<ServiceSpec>(spec.clone())
+            .map_err(json_err)
+        })
+        .transpose()?;
+      if let Some(spec) = &next
+        && crate::project_files::exec_changed(previous, spec)
+      {
+        crate::auth::require_perm(perms, Perm::Exec)?;
+      }
+      let Some(spec) = next.as_ref().or(previous) else {
+        continue;
+      };
+      let server = &spec.server;
+      let mut connections = Vec::new();
+      if spec.use_egress || previous.is_some_and(|old| old.use_egress)
+      {
+        connections.push(state.hub.workload_egress_conn_id(server)?);
+      }
+      if crate::project_files::needs_agent(spec)
+        || previous.is_some_and(crate::project_files::needs_agent)
+      {
+        connections.push(state.hub.project_files_conn_id(server)?);
+      }
+      if has_external_volumes(spec)
+        || previous.is_some_and(has_external_volumes)
+      {
+        connections.push(state.hub.host_bind_conn_id(server)?);
+      }
+      if spec.compose_env
+        || previous.is_some_and(|old| old.compose_env)
+      {
+        connections.push(state.hub.compose_env_conn_id(server)?);
+      }
+      if !spec.networks.is_empty()
+        || previous.is_some_and(|old| !old.networks.is_empty())
+      {
+        connections.push(
+          crate::named_networks::preflight(&state.hub, spec, &cancel)
+            .await?,
+        );
+      }
+      if let Some((&conn, rest)) = connections.split_first() {
+        if rest.iter().any(|&id| id != conn) {
+          return Err(deploy_agent_reconnected(server));
+        }
+        deploy_connections.insert(service.to_string(), conn);
+      }
+    }
+  }
+  let human = auth.is_some_and(|auth| auth.human)
+    || (auth.is_none()
+      && system_actor == crate::armed_apply::AUTO_ROLLBACK_ACTOR);
+  if !stored.body.deployment_privilege_reviewed {
+    let snap = snapshot::load(&state.db).await?;
+    stored.check_deployment_privilege(&stored.steps, &snap.world)?;
+    crate::host_access::check_privilege_review(
+      plan,
+      &snap.world,
+      &stored.writes,
+    )?;
+  }
+  let requirements = stored.body.host_requirements.as_deref();
+  if requirements.is_none()
+    || !human
+      && (requirements.is_some_and(|reqs| !reqs.is_empty())
+        || !plan.needs_host.is_empty()
+        || plan.items.iter().any(|item| {
+          item.needs_host() || item.address.starts_with("server/")
+        }))
+  {
+    let snap = if requirements.is_some() {
+      snapshot::load(&state.db).await?
+    } else {
+      snapshot::Snapshot::default()
+    };
+    let core_server =
+      requirements.and_then(|_| crate::join::core_server_of(&snap));
+    crate::host_access::require_plan_host(
+      plan,
+      &stored.steps,
+      requirements,
+      perms,
+      human,
+      &snap.world,
+      core_server.as_deref(),
+    )?;
+  }
+  for entry in &stored.steps {
+    match &entry.step {
+      Step::ServiceLimitsUpdate { server, .. } => {
+        state.hub.live_limits_conn_id(server)?;
+      }
+      Step::ServiceUp { service, .. } => {
+        if let Some((spec, meta)) =
+          stored.writes.iter().find_map(|write| match write {
+            Write::Upsert {
+              kind,
+              name,
+              spec,
+              meta,
+            } if kind == crate::world::KIND_SERVICE
+              && name == service =>
+            {
+              Some((spec, meta))
+            }
+            _ => None,
+          })
+        {
+          let spec: ServiceSpec =
+            serde_json::from_value(spec.clone()).map_err(json_err)?;
+          if spec.uses_runtime_options() {
+            let conn =
+              state.hub.runtime_options_conn_id(&spec.server)?;
+            if spec.host_groups().next().is_some() {
+              check_host_groups(
+                state,
+                service,
+                &spec,
+                &serde_json::from_value(meta["host_groups"].clone())
+                  .unwrap_or_default(),
+                conn,
+                &CancellationToken::new(),
+              )
+              .await?;
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  Ok(deploy_connections)
+}

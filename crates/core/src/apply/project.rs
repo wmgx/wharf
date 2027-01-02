@@ -101,7 +101,7 @@ pub(super) async fn service_restart(
   )
 }
 
-pub(super) async fn project_recover(
+async fn project_recover(
   state: &AppState,
   server: &str,
   project: &str,
@@ -445,5 +445,168 @@ pub(super) async fn project_down(
       .call(server, op, timeout, Some(progress), cancel)
       .await?
   };
+  Ok(())
+}
+
+pub(super) async fn start(
+  ctx: StepContext<'_>,
+  step: &Step,
+  progress: &ProgressFn,
+) -> Result<(), ApiError> {
+  let StepContext {
+    state,
+    snap,
+    net,
+    cancel,
+    ..
+  } = ctx;
+  let Step::ServiceStart {
+    service,
+    instance_id,
+    expect,
+  } = step
+  else {
+    unreachable!()
+  };
+  let world = &snap.world;
+  check_step_instance(world, service, Some(instance_id))?;
+  let server = service_server(snap, service)?;
+  let (_, hash) = snapshot::service_resolved(
+    world,
+    net,
+    service,
+    &snap.render_values(world, service),
+  )?;
+  check_expect(Some(expect), &hash, &format!("服务 {service}"))?;
+  crate::wait_for::run(state, world, service, &server, cancel)
+    .await?;
+  project_stop_start(state, &server, service, true, progress, cancel)
+    .await?;
+  let (service, instance_id) = (service.clone(), instance_id.clone());
+  state
+    .db
+    .call(move |c| {
+      db::mark_deployment_started(
+        c,
+        &service,
+        &server,
+        &instance_id,
+        &hash,
+      )
+    })
+    .await?;
+  Ok(())
+}
+
+pub(super) async fn restart(
+  ctx: StepContext<'_>,
+  step: &Step,
+  progress: &ProgressFn,
+) -> Result<(), ApiError> {
+  let StepContext {
+    state,
+    snap,
+    cancel,
+    ..
+  } = ctx;
+  let Step::ServiceRestart {
+    service,
+    container,
+    scheduled,
+  } = step
+  else {
+    unreachable!()
+  };
+  let world = &snap.world;
+  let server = if let Some(identity) = scheduled {
+    crate::tasks::restart_schedule::ready(
+      state, snap, service, identity, cancel,
+    )
+    .await?
+  } else {
+    service_server(snap, service)?
+  };
+  if container.is_some()
+    && snap.pending.migrations.get(service).is_some_and(|m| {
+      m.phase != crate::pending::MigratePhase::UpDone
+        && m.payload.from == server
+        && m.payload.source_stopped
+    })
+  {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      format!(
+        "服务 {service} 正在迁移，源服务已停，不能单独重启子容器"
+      ),
+    ));
+  }
+  crate::wait_for::run(state, world, service, &server, cancel)
+    .await?;
+  crate::pending::source_changed(state, service).await?;
+  service_restart(
+    state,
+    &server,
+    service,
+    container.as_deref(),
+    scheduled.is_some(),
+    progress,
+    cancel,
+  )
+  .await?;
+  if container.is_none()
+    && snap.pending.migrations.get(service).is_some_and(|m| {
+      m.phase != crate::pending::MigratePhase::UpDone
+        && m.payload.from == server
+        && m.payload.source_stopped
+    })
+  {
+    crate::migrate::reset_after_restart(state, service).await?;
+  }
+  Ok(())
+}
+
+pub(super) async fn recover_project(
+  ctx: StepContext<'_>,
+  step: &Step,
+  progress: &ProgressFn,
+) -> Result<(), ApiError> {
+  let StepContext {
+    state,
+    snap,
+    cancel,
+    ..
+  } = ctx;
+  let Step::ProjectRecover {
+    server,
+    project,
+    service,
+  } = step
+  else {
+    unreachable!()
+  };
+  let world = &snap.world;
+  if let Some(service) = service {
+    crate::wait_for::run(state, world, service, server, cancel)
+      .await?;
+    crate::pending::source_changed(state, service).await?;
+  }
+  project_recover(
+    state,
+    server,
+    project,
+    service.as_deref(),
+    progress,
+    cancel,
+  )
+  .await?;
+  if let Some(service) = service
+    && snap.pending.migrations.get(service).is_some_and(|m| {
+      m.phase != crate::pending::MigratePhase::UpDone
+        && m.payload.from == *server
+        && m.payload.source_stopped
+    })
+  {
+    crate::migrate::reset_after_restart(state, service).await?;
+  }
   Ok(())
 }

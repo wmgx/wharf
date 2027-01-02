@@ -101,7 +101,7 @@ pub(super) async fn check_host_groups(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn service_up(
+async fn service_up(
   state: &AppState,
   run_id: &str,
   snap: &snapshot::Snapshot,
@@ -533,4 +533,123 @@ pub(super) async fn restore(
       e.message
     )),
   }
+}
+
+pub(super) async fn deploy(
+  ctx: StepContext<'_>,
+  step: &Step,
+  progress: &ProgressFn,
+) -> Result<(), ApiError> {
+  let StepContext {
+    state,
+    run_id,
+    snap,
+    cancel,
+    ..
+  } = ctx;
+  let Step::ServiceUp {
+    service,
+    expect,
+    instance_id,
+    refresh_files_from,
+    images,
+  } = step
+  else {
+    unreachable!()
+  };
+  let world = &snap.world;
+  check_step_instance(world, service, instance_id.as_deref())?;
+  let migration = snap.pending.migrations.get(service).filter(|m| {
+    m.phase != crate::pending::MigratePhase::UpDone
+      && world
+        .services
+        .get(service)
+        .is_some_and(|row| row.spec.server == m.payload.to)
+  });
+  if migration.is_some_and(|m| {
+    m.payload.has_managed_data
+      && m.phase != crate::pending::MigratePhase::Synced
+  }) {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      "迁移数据尚未同步，先运行 wharf plan",
+    ));
+  }
+  if snap.pending.adopt_data.contains_key(service) {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      "外部数据尚未复制，先重试数据收编",
+    ));
+  }
+  if let Err(e) = service_up(
+    state,
+    run_id,
+    snap,
+    service,
+    false,
+    false,
+    (
+      expect.as_deref(),
+      Some(images),
+      refresh_files_from.as_deref(),
+    ),
+    progress.clone(),
+    cancel,
+  )
+  .await
+  {
+    if let Some(m) = migration.filter(|m| m.payload.source_stopped) {
+      let from = &m.payload.from;
+      if crate::migrate::restart_source(
+        state, from, service, progress,
+      )
+      .await
+      {
+        crate::migrate::reset_after_restart(state, service).await?;
+        progress(format!(
+          "迁移至 {} 失败，已恢复 {from} 上的 {service} 运行",
+          m.payload.to
+        ));
+        return Err(e.with_hint(format!("源机已恢复运行；排查后可重试，或执行 wharf service move {service} --abort --apply 取消迁移")));
+      }
+      return Err(e.with_hint(format!("源机自动恢复失败，请先检查 {from} 并手动 wharf service restart {service}")));
+    }
+    return Err(e);
+  }
+  if let Some(m) = migration.filter(|m| m.payload.has_managed_data) {
+    progress(format!(
+      "{} 上的 /srv/{service}/ 保留 7 天，之后自动删除",
+      m.payload.from
+    ));
+  }
+  Ok(())
+}
+
+pub(super) async fn rebuild(
+  ctx: StepContext<'_>,
+  service: &str,
+  no_cache: bool,
+  progress: ProgressFn,
+) -> Result<(), ApiError> {
+  let StepContext {
+    state,
+    run_id,
+    snap,
+    cancel,
+    ..
+  } = ctx;
+  crate::build::require_not_migrating(snap, service)?;
+  service_up(
+    state,
+    run_id,
+    snap,
+    service,
+    true,
+    no_cache,
+    (None, None, None),
+    progress,
+    cancel,
+  )
+  .await?;
+  Ok(())
 }
