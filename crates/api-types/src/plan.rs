@@ -531,6 +531,97 @@ pub struct Plan {
   /// 本次计划的影响范围汇总。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub impact_scope: Option<PlanImpactScope>,
+  /// 计划空跑校验结果（会失败、可能失败、未检查）。旧计划没有。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub preflight: Vec<PreflightFinding>,
+  /// 本计划是否免受空跑校验一般性阻断（如撤销、自动回滚、紧急关门；未固定镜像版本仍阻断）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub preflight_exempt: bool,
+  /// 空跑校验是否达到总超时而提前返回已完成部分。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub preflight_timed_out: bool,
+}
+
+/// 计划空跑校验结论分级。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightLevel {
+  // 确定会失败，阻止执行。
+  WillFail,
+  // 可能失败，仅警告不阻止执行。
+  MayFail,
+  // 无法核验（旧 agent、离线或超时未完成）。
+  Unchecked,
+}
+
+impl PreflightLevel {
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::WillFail => "会失败",
+      Self::MayFail => "可能失败",
+      Self::Unchecked => "未检查",
+    }
+  }
+}
+
+/// 计划空跑校验类别。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightCheck {
+  Image,
+  Port,
+  Disk,
+  Mount,
+  Compose,
+}
+
+impl PreflightCheck {
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::Image => "镜像",
+      Self::Port => "端口",
+      Self::Disk => "磁盘",
+      Self::Mount => "挂载",
+      Self::Compose => "Compose",
+    }
+  }
+}
+
+/// 单条计划空跑校验结果。
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct PreflightFinding {
+  pub address: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub server: Option<String>,
+  pub check: PreflightCheck,
+  pub level: PreflightLevel,
+  pub message: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hint: Option<String>,
 }
 
 /// 计划影响范围汇总，由计划条目、步骤及依赖关系推导并去重。
@@ -665,6 +756,15 @@ pub fn confirm_details(plan: &Plan, missing: &[&String]) -> Value {
 impl Plan {
   pub fn is_empty(&self) -> bool {
     self.items.is_empty()
+  }
+
+  /// 计划空跑校验中是否存在会阻止本次执行的确定失败项。
+  pub fn has_preflight_blockers(&self) -> bool {
+    !self.preflight_exempt
+      && self
+        .preflight
+        .iter()
+        .any(|item| item.level == PreflightLevel::WillFail)
   }
 }
 

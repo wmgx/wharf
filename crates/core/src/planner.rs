@@ -113,6 +113,9 @@ pub(crate) async fn make_plan_for_service(
     true,
     Some(BTreeSet::from([service.to_string()])),
     false,
+    true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
@@ -120,12 +123,17 @@ pub(crate) async fn make_plan_for_service(
 pub(crate) async fn pending_plan(
   state: &AppState,
 ) -> Result<Planned, ApiError> {
-  make_plan_inner(
+  make_plan_scoped(
     state,
     PlanRequest::default(),
     snapshot::load(&state.db).await?,
     false,
     true,
+    None,
+    false,
+    false,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
@@ -215,10 +223,35 @@ pub(crate) async fn make_plan_inner(
     admin,
     None,
     false,
+    true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await?;
   planned.undo_of = undo_of;
   Ok(planned)
+}
+
+#[cfg(test)]
+pub(crate) async fn make_plan_with_preflight_timeout(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  preflight_timeout: Duration,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    true,
+    true,
+    None,
+    false,
+    true,
+    false,
+    preflight_timeout,
+  )
+  .await
 }
 
 pub(crate) async fn make_plan_full(
@@ -236,10 +269,36 @@ pub(crate) async fn make_plan_full(
     admin,
     None,
     true,
+    true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
 }
 
+pub(crate) async fn make_plan_full_exempt(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  check_migrated_images: bool,
+  admin: bool,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    check_migrated_images,
+    admin,
+    None,
+    true,
+    true,
+    true,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn make_plan_scoped(
   state: &AppState,
   mut req: PlanRequest,
@@ -248,6 +307,9 @@ async fn make_plan_scoped(
   admin: bool,
   service_targets: Option<BTreeSet<String>>,
   full_baseline: bool,
+  run_preflight: bool,
+  preflight_exempt: bool,
+  preflight_timeout: Duration,
 ) -> Result<Planned, ApiError> {
   if req.service_action.is_some() {
     return make_service_action_plan(state, req, snap, None, admin)
@@ -794,15 +856,18 @@ async fn make_plan_scoped(
     } else {
       None
     };
-  let resolved = crate::pins::resolve(
+  let resolved = crate::pins::resolve_for_plan(
     state,
     &snap,
     &mut desired,
     &refresh,
     check_migrated_images,
     resolve_targets.as_ref(),
+    run_preflight,
   )
   .await?;
+  let resolved_observations = resolved.observations;
+  let unpinned_image_blocker = !resolved.unpinned_blockers.is_empty();
   warnings.extend(resolved.warnings);
   for name in &refresh {
     if let Some(why) = desired
@@ -1535,6 +1600,29 @@ async fn make_plan_scoped(
       }
     }
   }
+  if run_preflight {
+    // 豁免计划（自动回滚、撤销、紧急关门）跳过空跑的远端镜像检查，仅保留本地提示。
+    let exempt = preflight_exempt || req.undo_of.is_some();
+    let preflight = crate::plan_preflight::run(
+      state,
+      &snap,
+      &current,
+      &desired,
+      &net,
+      &status,
+      &b.steps,
+      &b.items,
+      &resolved_observations,
+      exempt,
+      preflight_timeout,
+    )
+    .await;
+    b.preflight = preflight.findings;
+    b.preflight_timed_out = preflight.timed_out;
+    b.unpinned_image_blocker = unpinned_image_blocker;
+    b.preflight_exempt = exempt && !unpinned_image_blocker;
+    mark("空跑校验");
+  }
   tracing::info!(
     "生成计划用时 {}ms：{}",
     started.elapsed().as_millis(),
@@ -1634,7 +1722,14 @@ pub(crate) fn finish_plan(
   }
   needs_confirm.sort();
   needs_confirm.dedup();
-  let suggest = if b.items.is_empty() {
+  let preflight_exempt =
+    b.preflight_exempt && !b.unpinned_image_blocker;
+  let has_preflight_blockers = b.unpinned_image_blocker
+    || (!preflight_exempt
+      && b.preflight.iter().any(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      }));
+  let suggest = if b.items.is_empty() || has_preflight_blockers {
     vec![]
   } else {
     let confirms: String = needs_confirm
@@ -1763,10 +1858,14 @@ pub(crate) fn finish_plan(
     require_armed,
     targets: b.targets,
     impact_scope,
+    preflight: b.preflight,
+    preflight_exempt,
+    preflight_timed_out: b.preflight_timed_out,
   };
   Planned {
     undo_of: None,
     force_remove: b.force_remove,
+    unpinned_image_blocker: b.unpinned_image_blocker,
     plan,
     base_instances,
     baseline_scope,
@@ -2190,6 +2289,9 @@ pub(crate) fn save_in(
   }
   if let Some(removal) = &planned.force_remove {
     body["force_remove"] = json!(removal);
+  }
+  if planned.unpinned_image_blocker {
+    body["unpinned_image_blocker"] = json!(true);
   }
   body["base_instances"] = json!(&planned.base_instances);
   if let Some(scope) = &planned.baseline_scope {

@@ -509,6 +509,9 @@ export interface Plan {
   require_armed?: boolean;
   targets?: string[];
   impact_scope?: Gen.PlanImpactScope | null;
+  preflight?: Gen.PreflightFinding[];
+  preflight_exempt?: boolean;
+  preflight_timed_out?: boolean;
 }
 
 export interface PlanDetail extends Plan, Pick<Gen.Plan, "status" | "service_action"> {

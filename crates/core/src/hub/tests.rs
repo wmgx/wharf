@@ -77,6 +77,7 @@ fn old_hello_has_no_host_shell_capability() {
     gateway_probe,
     frpc_reload,
     exec_guard_v1,
+    plan_preflight_v1,
     task_data_files,
     task_data_sync,
     task_data_backup,
@@ -136,6 +137,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!troubleshoot_v1);
   assert!(!gateway_probe && !frpc_reload);
   assert!(!exec_guard_v1);
+  assert!(!plan_preflight_v1);
   assert!(!task_data_files);
   assert!(!task_data_sync);
   assert!(!task_data_backup);
@@ -253,6 +255,7 @@ fn old_core_ignores_new_hello_capability() {
     alpine_secdb_v1: false,
     forward_target_v1: false,
     egress_v2: false,
+    plan_preflight_v1: false,
     task_data_files: false,
     task_data_sync: false,
     task_data_backup: false,
@@ -413,6 +416,11 @@ impl Hub {
     lock(&self.conns).get_mut(server).unwrap().upgrade_pull_v2 = true;
   }
 
+  pub(crate) fn enable_mock_plan_preflight(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().plan_preflight_v1 =
+      true;
+  }
+
   pub(crate) fn mock_agent_channel(
     &self,
     server: &str,
@@ -504,6 +512,7 @@ impl Hub {
       alpine_secdb_v1: false,
       forward_target_v1: false,
       egress_v2: false,
+      plan_preflight_v1: false,
       task_data_files: false,
       task_data_sync: false,
       task_data_backup: false,
@@ -801,6 +810,7 @@ impl Hub {
         alpine_secdb_v1: false,
         forward_target_v1: false,
         egress_v2: false,
+        plan_preflight_v1: false,
         task_data_files: false,
         task_data_sync: false,
         task_data_backup: false,
@@ -1013,6 +1023,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     alpine_secdb_v1: false,
     forward_target_v1: false,
     egress_v2: false,
+    plan_preflight_v1: false,
     task_data_files: false,
     task_data_sync: false,
     task_data_backup: false,
@@ -1135,6 +1146,7 @@ fn probe_connection(
     alpine_secdb_v1: false,
     forward_target_v1: false,
     egress_v2: false,
+    plan_preflight_v1: false,
     task_data_files: false,
     task_data_sync: false,
     task_data_backup: false,

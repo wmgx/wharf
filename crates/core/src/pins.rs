@@ -1,7 +1,10 @@
 //! 计划时固定镜像版本（image 来源和 compose 里的各个镜像）：没固定过的（新服务、换了镜像、检查更新）
 //! 由服务所在机器的 agent 查出标签当前的 digest，执行时按它拉取，不会被中途更新的标签替换。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  time::Duration,
+};
 
 use wharf_api_types::{
   ApiError, ErrorCode,
@@ -12,18 +15,38 @@ use wharf_api_types::{
 
 use crate::{snapshot::Snapshot, state::AppState, world::World};
 
-const RESOLVE_TIMEOUT: std::time::Duration =
-  std::time::Duration::from_secs(60);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 比 agent 里 `git ls-remote` 的上限长，失败时带回 git 的报错而不是超时。
-pub(crate) const COMMIT_TIMEOUT: std::time::Duration =
-  std::time::Duration::from_secs(180);
+pub(crate) const COMMIT_TIMEOUT: Duration = Duration::from_secs(180);
 
+#[derive(Debug, Clone)]
+pub enum ImageObservation {
+  Resolved(ResolvedImage),
+  Missing,
+  RpcError { code: ErrorCode, message: String },
+  TimedOut,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservedImage {
+  pub service: String,
+  pub server: String,
+  pub image: String,
+  pub outcome: ImageObservation,
+}
+
+#[derive(Default)]
 pub struct Resolved {
   /// 这次查到的镜像 ID：服务 → 镜像 → `sha256:…`，用来判断正在跑的是不是这个版本。
   pub image_ids: BTreeMap<String, BTreeMap<String, String>>,
   pub warnings: Vec<String>,
+  /// 本次镜像解析记录下的全部结果，供计划空跑校验复用。
+  pub observations: Vec<ObservedImage>,
+  /// 明确确认标签不存在导致未固定版本的服务集合（任何执行入口均不得放行）。
+  pub unpinned_blockers: BTreeSet<String>,
 }
 
+#[derive(Clone)]
 struct ImageLookup {
   service: String,
   image: String,
@@ -53,7 +76,11 @@ pub fn image_containers(
     else {
       continue;
     };
-    if svc.get("build").is_some() {
+    if svc.get("build").is_some()
+      || svc["pull_policy"]
+        .as_str()
+        .is_some_and(|p| p.eq_ignore_ascii_case("never"))
+    {
       continue;
     }
     let Some(image) =
@@ -100,7 +127,12 @@ fn compose_images(
     .as_mapping()
     .into_iter()
     .flat_map(|m| m.values())
-    .filter(|svc| svc.get("build").is_none())
+    .filter(|svc| {
+      svc.get("build").is_none()
+        && svc["pull_policy"]
+          .as_str()
+          .is_none_or(|p| !p.eq_ignore_ascii_case("never"))
+    })
     .filter_map(|svc| svc["image"].as_str())
     .map(str::trim)
     .filter(|i| {
@@ -116,7 +148,10 @@ fn compose_images(
   out
 }
 
-fn digest_images(source: &Source, arch: Option<&str>) -> Vec<String> {
+pub(crate) fn digest_images(
+  source: &Source,
+  arch: Option<&str>,
+) -> Vec<String> {
   let is_digest = |i: &str| i.contains('@') && !i.contains('$');
   match source {
     Source::Image(i) if is_digest(i) => vec![i.clone()],
@@ -133,7 +168,12 @@ fn digest_images(source: &Source, arch: Option<&str>) -> Vec<String> {
         .as_mapping()
         .into_iter()
         .flat_map(|m| m.values())
-        .filter(|svc| svc.get("build").is_none())
+        .filter(|svc| {
+          svc.get("build").is_none()
+            && svc["pull_policy"]
+              .as_str()
+              .is_none_or(|p| !p.eq_ignore_ascii_case("never"))
+        })
         .filter(|svc| {
           let platform = svc["platform"]
             .as_str()
@@ -266,7 +306,7 @@ fn platform_warning(
   ))
 }
 
-fn registry_hint(why: &str) -> Option<&'static str> {
+pub(crate) fn registry_hint(why: &str) -> Option<&'static str> {
   // agent 按镜像源和原仓库的尝试顺序返回错误，优先采用末尾可分类的原因。
   why.rsplit('；').find_map(|error| {
     let status = error
@@ -425,6 +465,7 @@ pub(crate) async fn select_explicit_images(
   Ok(result)
 }
 
+#[cfg(test)]
 pub async fn resolve(
   state: &AppState,
   snap: &Snapshot,
@@ -433,10 +474,28 @@ pub async fn resolve(
   check_migrated_images: bool,
   targets: Option<&BTreeSet<String>>,
 ) -> Result<Resolved, ApiError> {
-  let mut out = Resolved {
-    image_ids: BTreeMap::new(),
-    warnings: Vec::new(),
-  };
+  resolve_for_plan(
+    state,
+    snap,
+    desired,
+    refresh,
+    check_migrated_images,
+    targets,
+    false,
+  )
+  .await
+}
+
+pub(crate) async fn resolve_for_plan(
+  state: &AppState,
+  snap: &Snapshot,
+  desired: &mut World,
+  refresh: &BTreeSet<String>,
+  check_migrated_images: bool,
+  targets: Option<&BTreeSet<String>>,
+  allow_definitive_not_found_plan: bool,
+) -> Result<Resolved, ApiError> {
+  let mut out = Resolved::default();
   let applied = &snap.applied;
   let arch = |server: &str| {
     snap
@@ -543,7 +602,10 @@ pub async fn resolve(
         });
     }
   }
-  // 各台机器同时查，一台慢不拖累别的。
+  if todo.is_empty() {
+    return Ok(out);
+  }
+  // 各台机器同时查，沿用既有 RESOLVE_TIMEOUT，一台慢不拖累别的。
   let mut jobs = Vec::with_capacity(todo.len());
   for ((server, platform_only), items) in todo {
     let pull = snap.committed_pull_policy(&server)?;
@@ -563,7 +625,7 @@ pub async fn resolve(
           &server,
           AgentOp::ResolveImages(ResolveImages {
             images,
-            pull,
+            pull: pull.clone(),
             tags: false,
           }),
           RESOLVE_TIMEOUT,
@@ -571,13 +633,26 @@ pub async fn resolve(
           &Default::default(),
         )
         .await;
-      (server, platform_only, items, resolved)
+      (server, platform_only, items, pull, resolved)
     },
   );
-  for (server, platform_only, items, resolved) in
+  for (server, platform_only, items, pull, resolved) in
     futures_util::future::join_all(calls).await
   {
-    if platform_only && resolved.is_err() {
+    if platform_only && let Err(err) = resolved {
+      if allow_definitive_not_found_plan {
+        for ImageLookup { service, image, .. } in items {
+          out.observations.push(ObservedImage {
+            service,
+            server: server.clone(),
+            image,
+            outcome: ImageObservation::RpcError {
+              code: err.code,
+              message: err.message.clone(),
+            },
+          });
+        }
+      }
       continue;
     }
     let resolved = resolved.map_err(|e| {
@@ -590,7 +665,17 @@ pub async fn resolve(
     } in items
     {
       let found = resolved.iter().find(|r| r.image == reference);
-      if let Some(warning) = found
+      if allow_definitive_not_found_plan {
+        out.observations.push(ObservedImage {
+          service: name.clone(),
+          server: server.clone(),
+          image: image.clone(),
+          outcome: match found {
+            Some(item) => ImageObservation::Resolved(item.clone()),
+            None => ImageObservation::Missing,
+          },
+        });
+      } else if let Some(warning) = found
         .and_then(|f| platform_warning(&name, &image, &server, f))
       {
         out.warnings.push(warning);
@@ -622,6 +707,14 @@ pub async fn resolve(
             out.warnings.push(format!(
               "查不到服务 {name} 的镜像 {image} 现在的版本，这次不固定、照旧按标签拉取：{why}"
             ));
+            continue;
+          }
+          if allow_definitive_not_found_plan
+            && crate::plan_preflight::is_definitive_image_not_found(
+              &image, &why, &pull,
+            )
+          {
+            out.unpinned_blockers.insert(name);
             continue;
           }
           return Err(

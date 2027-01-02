@@ -250,6 +250,14 @@ pub(crate) async fn standard_plan(
         .flatten()
     }));
   }
+  let mut visible_servers = std::collections::BTreeSet::new();
+  if let Some(services) = &auth.services {
+    for name in services {
+      if let Some(row) = snap.world.services.get(name) {
+        visible_servers.insert(row.spec.server.clone());
+      }
+    }
+  }
   let planned = if req.service_action.is_some() {
     planner::make_service_action_plan(
       &s,
@@ -327,6 +335,18 @@ pub(crate) async fn standard_plan(
     &mut plan,
     auth.services.as_ref(),
     &visible_routes,
+  );
+  if let Some(services) = auth.services.as_ref() {
+    crate::plan_preflight::extend_visible_servers_from_plan(
+      &mut visible_servers,
+      &plan,
+      services,
+    );
+  }
+  crate::plan_preflight::project_scoped(
+    &mut plan,
+    auth.services.as_ref(),
+    auth.services.as_ref().map(|_| &visible_servers),
   );
   crate::token_scope::redact_plan_baseline(
     &auth,

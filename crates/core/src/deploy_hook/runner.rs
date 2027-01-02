@@ -53,6 +53,23 @@ fn safe_plan(plan: &Plan, service: &str) -> Result<(), String> {
   if plan.items.is_empty() {
     return Err("已是最新 commit，无需重建".into());
   }
+  if plan.has_preflight_blockers() {
+    let summary = plan
+      .preflight
+      .iter()
+      .filter(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      })
+      .take(3)
+      .map(|item| item.message.as_str())
+      .collect::<Vec<_>>()
+      .join("；");
+    return Err(if summary.is_empty() {
+      "计划空跑校验发现确定会失败的问题，已跳过自动部署".into()
+    } else {
+      format!("计划空跑校验阻断自动部署：{summary}")
+    });
+  }
   let address = format!("service/{service}");
   let other: BTreeSet<&str> = plan
     .items

@@ -256,10 +256,11 @@ export function PlanFlow({
     hasActiveArmed,
   );
   const allConfirmed = needs.every((a) => confirmed.has(a));
+  const hasPreflightBlockers = !plan?.preflight_exempt && (plan?.preflight ?? []).some((f) => f.level === "will_fail");
   const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
   const apply = async () => {
-    if (!plan || applying || applyLocked) return;
+    if (!plan || applying || applyLocked || (!noteDirty && hasPreflightBlockers)) return;
     setApplying(true);
     setError(null);
     setReplanNotice(null);
@@ -488,18 +489,20 @@ export function PlanFlow({
               {undoPlanId || changes?.length === 0 ? "返回执行记录" : "返回修改"}
             </Button>
           )}
-          {!!error && !applyLocked && !preparedPlan && (
+          {(!!error || hasPreflightBlockers) && !applyLocked && !preparedPlan && (
             <Button variant={plan ? "outline" : "default"} disabled={applying} onClick={() => requestPlan(noteText.trim() || undefined)}>
               {plan ? "重新规划" : "重试生成计划"}
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
-            <Button variant={forceRemove ? "destructive" : "default"} disabled={applying || applyLocked || (!noteDirty && !allConfirmed)} onClick={apply}>
+            <Button variant={forceRemove ? "destructive" : "default"} disabled={applying || applyLocked || (!noteDirty && (hasPreflightBlockers || !allConfirmed))} onClick={apply}>
               {applying
                 ? "提交中…"
                 : noteDirty
                   ? "更新备注并重新预览"
-                  : undoPlanId
+                  : hasPreflightBlockers
+                    ? "校验阻断"
+                    : undoPlanId
                     ? "确认回滚"
                     : forceRemove
                       ? "确认强制移除"
@@ -943,7 +946,57 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
           </div>
         </div>
       )}
+      <PreflightFindings plan={plan} />
       <Warnings plan={plan} showAll={showAllWarnings} />
+    </div>
+  );
+}
+
+const PREFLIGHT_LEVEL: Record<string, { text: string; cls: string }> = {
+  will_fail: { text: "会失败", cls: "bg-destructive/10 text-destructive" },
+  may_fail: { text: "可能失败", cls: "bg-warning/10 text-warning" },
+  unchecked: { text: "未检查", cls: "bg-muted text-muted-foreground" },
+};
+
+const PREFLIGHT_CHECK: Record<string, string> = {
+  image: "镜像",
+  port: "端口",
+  disk: "磁盘",
+  mount: "挂载",
+  compose: "Compose",
+};
+
+function PreflightFindings({ plan }: { plan: Plan }) {
+  const items = plan.preflight ?? [];
+  if (!items.length && !plan.preflight_timed_out) return null;
+  const blocked = !plan.preflight_exempt && items.some((f) => f.level === "will_fail");
+  return (
+    <div className={cn("rounded-lg border p-3 text-xs space-y-2", blocked ? "border-destructive/40 bg-destructive/5" : "border-border bg-card")}>
+      <div className="flex items-center justify-between gap-2 font-medium">
+        <span>空跑校验{blocked ? " · 已阻断" : ""}</span>
+        {plan.preflight_timed_out && <span className="text-warning">总超时 · 部分结果</span>}
+      </div>
+      {items.length > 0 && (
+        <div className="divide-y rounded-md border bg-background">
+          {items.map((f, i) => {
+            const lv = PREFLIGHT_LEVEL[f.level] ?? PREFLIGHT_LEVEL.unchecked;
+            return (
+              <div key={`${f.address}-${f.check}-${f.level}-${i}`} className="flex items-start gap-2 px-2.5 py-2">
+                <Badge variant="outline" className={cn("border-transparent shrink-0", lv.cls)}>
+                  {lv.text}
+                </Badge>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-mono text-[11px] text-muted-foreground">
+                    {PREFLIGHT_CHECK[f.check] ?? f.check} · {formatPlanAddress(f.address)}
+                    {f.server ? ` @${f.server}` : ""}
+                  </div>
+                  <div className="text-foreground break-words">{f.message}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

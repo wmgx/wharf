@@ -56,6 +56,7 @@ mod network_subnets;
 mod ops;
 mod outbound;
 mod port_checks;
+mod preflight;
 mod prev_logs;
 mod probe;
 mod registry;

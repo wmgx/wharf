@@ -325,6 +325,8 @@ struct StoredPlanBody {
   undo_of: Option<String>,
   #[serde(default)]
   force_remove: Option<crate::force_remove::Removal>,
+  #[serde(default)]
+  unpinned_image_blocker: bool,
   #[serde(flatten)]
   plan: Plan,
   #[serde(default)]
@@ -765,6 +767,38 @@ pub(crate) async fn start_with_actor(
       )
       .suggest("wharf plan"),
     );
+  }
+  let is_protected = stored
+    .steps
+    .iter()
+    .any(|entry| matches!(entry.step, Step::Protected { .. }));
+  let is_background_exempt = auth.is_none()
+    && matches!(
+      system_actor,
+      "公网 IP 自动跟进" | "自动清理过期分享"
+    );
+  let preflight_exempt = plan.preflight_exempt
+    || stored.body.undo_of.is_some()
+    || is_protected
+    || force_remove
+    || is_background_exempt;
+  if stored.body.unpinned_image_blocker
+    || (!preflight_exempt && plan.has_preflight_blockers())
+  {
+    let allowed = auth.and_then(|a| a.services.as_ref());
+    let visible_servers = if let Some(allowed) = allowed {
+      let world = snapshot::load_inner(&state.db).await?.world;
+      Some(crate::plan_preflight::visible_servers_for_scope(
+        &world, plan, allowed,
+      ))
+    } else {
+      None
+    };
+    return Err(crate::plan_preflight::block_apply_error_for(
+      plan,
+      allowed,
+      visible_servers.as_ref(),
+    ));
   }
   crate::dependent_confirm::check_apply(
     state.as_ref(),
@@ -7308,6 +7342,9 @@ mod tests {
       require_armed: false,
       targets: vec![],
       impact_scope: None,
+      preflight: vec![],
+      preflight_exempt: false,
+      preflight_timed_out: false,
     };
     assert_eq!(
       crate::host_access::require_plan_host(

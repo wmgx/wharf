@@ -84,9 +84,9 @@ pub fn tail_lines(text: &str, n: usize) -> String {
 }
 
 /// 单个流最多保留的字节数，防止输出把内存撑爆。
-const MAX_CAPTURE: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 /// 单行输出上限：防止无换行流把内存撑爆。
-const MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
 /// 子进程退出后排干管道的宽限时间：防止孙进程继承管道永久卡住。
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 

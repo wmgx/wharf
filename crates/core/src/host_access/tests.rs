@@ -103,6 +103,9 @@ fn plan(
     require_armed: false,
     targets: vec![],
     impact_scope: None,
+    preflight: vec![],
+    preflight_exempt: false,
+    preflight_timed_out: false,
   }
 }
 
