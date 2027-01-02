@@ -418,8 +418,9 @@ pub(super) async fn decide_inner(
     }
   }
   if d.rollback {
-    if let Err(e) = gcp_exec::rollback_mutation(
+    if let Err(e) = gcp_exec::rollback_checked(
       &client,
+      &r.update.server,
       &r.update.mutation,
       &r.seed,
       &noop,
@@ -854,6 +855,11 @@ async fn rollback(
             Some(c) => c,
             None => aliyun_client.insert(direct(s, r).await?),
           };
+          points::require_aliyun_point(
+            client,
+            &u.server,
+            CloudPoint::Firewall,
+          )?;
           u.mutation
             .rollback(client, &id.region, &u.group, &r.seed)
             .await
@@ -865,8 +871,9 @@ async fn rollback(
               gcp_client.insert(open_gcp_for_record(s, r).await?)
             }
           };
-          gcp_exec::rollback_mutation(
+          gcp_exec::rollback_checked(
             client,
+            &u.server,
             &u.mutation,
             &r.seed,
             progress,
@@ -1001,7 +1008,8 @@ pub(in crate::cloud) async fn run(
     InstanceId::Aliyun(expected) => {
       let (client, mut r) = cancellable(cancel, async {
         let (client, identity, name, revision) =
-          machine(s, snap, &u.server, true).await?;
+          machine(s, snap, &u.server, Some(CloudPoint::Firewall))
+            .await?;
         if identity != *expected
           || name != op.account
           || revision != op.revision
@@ -1081,7 +1089,11 @@ pub(in crate::cloud) async fn run(
       r.deadline = db::now_ms() + WINDOW;
       r.stage = match result {
         Err(e) if denied(&e) => {
-          let err = manage_error(&u.server);
+          let err = points::aliyun_point_denied(
+            Some(&client.granted),
+            &u.server,
+            CloudPoint::Firewall,
+          );
           if let Err(failure) = rollback(
             s,
             &mut r,
@@ -1139,7 +1151,12 @@ async fn run_gcp(
     else {
       return Err(stale());
     };
-    connect::require_gcp_firewall_write(&client, &u.server).await?;
+    points::require_gcp_point(
+      &client,
+      Some(&u.server),
+      CloudPoint::Firewall,
+    )
+    .await?;
     if identity != *expected
       || account != op.account
       || revision != op.revision
@@ -1245,13 +1262,12 @@ async fn run_gcp(
     }
     Err(gcp_exec::ApplyErr::Denied) => {
       r.pending_op = None;
-      let level =
-        connect::gcp_power_level(&client).await.unwrap_or("read");
-      let err = connect::gcp_firewall_denied(
-        &u.server,
-        level,
-        connect::GCP_FIREWALL_WRITE_PERMS,
-      );
+      let err = points::gcp_point_denied(
+        &client,
+        Some(&u.server),
+        CloudPoint::Firewall,
+      )
+      .await;
       if let Err(failure) = rollback(
         s,
         &mut r,

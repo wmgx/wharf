@@ -2,14 +2,17 @@
 mod ingress;
 mod power;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  time::Duration,
+};
 
 use aws_lc_rs::{hmac, rand};
 use chrono::{SecondsFormat, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use urlencoding::encode;
-use wharf_api_types::cloud::AliyunIdentity;
+use wharf_api_types::cloud::{AliyunIdentity, CloudPoint};
 
 use crate::{
   ProviderError as Error,
@@ -25,12 +28,12 @@ pub struct Session {
   http: Http,
   account: String,
   credentials: Value,
-  pub manage: bool,
+  pub granted: Vec<CloudPoint>,
   extra_policies: Vec<String>,
 }
 
 pub struct Inventory {
-  pub manage: bool,
+  pub granted: Vec<CloudPoint>,
   pub extra_policies: Vec<String>,
   pub instances: Vec<String>,
 }
@@ -254,9 +257,12 @@ async fn rpc(
   .await
 }
 
-fn check_policies(body: &Value) -> Result<(bool, Vec<String>)> {
+fn check_policies(
+  body: &Value,
+) -> Result<(Vec<CloudPoint>, Vec<String>)> {
   let mut extra = Vec::new();
-  let (mut read, mut own, mut manage) = (false, false, false);
+  let (mut read, mut own) = (false, false);
+  let mut granted = BTreeSet::new();
   let policies = &body["Policies"];
   let items = match policies.get("Policy") {
     Some(items) => items.as_array().ok_or_else(malformed)?.as_slice(),
@@ -273,7 +279,16 @@ fn check_policies(body: &Value) -> Result<(bool, Vec<String>)> {
     match (field(policy, "PolicyType")?, name) {
       ("System", "AliyunECSReadOnlyAccess") => read = true,
       ("Custom", "wharf-cloud-self") => own = true,
-      ("Custom", "wharf-cloud-manage") => manage = true,
+      ("Custom", CloudPoint::ALIYUN_LEGACY_MANAGE_POLICY) => {
+        granted.extend(CloudPoint::ALIYUN.iter().copied());
+      }
+      ("Custom", other) => {
+        if let Some(point) = CloudPoint::from_aliyun_policy(other) {
+          granted.insert(point);
+        } else {
+          extra.push(name.to_owned());
+        }
+      }
       _ => extra.push(name.to_owned()),
     }
   }
@@ -283,7 +298,7 @@ fn check_policies(body: &Value) -> Result<(bool, Vec<String>)> {
       "阿里云角色缺少只读策略或角色自查策略",
     ));
   }
-  Ok((manage, extra))
+  Ok((granted.into_iter().collect(), extra))
 }
 
 pub async fn open(
@@ -332,12 +347,12 @@ async fn open_with(
     BTreeMap::from([("RoleName", "wharf-cloud")]),
   )
   .await?;
-  let (manage, extra_policies) = check_policies(&policies)?;
+  let (granted, extra_policies) = check_policies(&policies)?;
   Ok(Session {
     http,
     account: account.into(),
     credentials,
-    manage,
+    granted,
     extra_policies,
   })
 }
@@ -378,7 +393,7 @@ pub async fn inspect(
       }
       Value::Null | Value::String(_) => {
         return Ok(Inventory {
-          manage: session.manage,
+          granted: session.granted,
           extra_policies: session.extra_policies,
           instances,
         });
@@ -390,6 +405,10 @@ pub async fn inspect(
 }
 
 impl Session {
+  pub fn has_point(&self, point: CloudPoint) -> bool {
+    self.granted.contains(&point)
+  }
+
   pub async fn instance(&self, id: &AliyunIdentity) -> Result<Value> {
     if !id.valid() || self.account != id.account_id {
       return Err(Error::invalid("阿里云实例标识无效"));
@@ -560,5 +579,38 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
     assert_eq!(error("InternalError").code, code::PROVIDER_REJECTED);
     assert_eq!(error("Code?private").message, "阿里云请求失败");
+  }
+
+  #[test]
+  fn point_policies_and_legacy_manage_map_to_cloud_points() {
+    let body = |extra: &[(&str, &str)]| {
+      let mut list = vec![
+        json!({"PolicyType":"System","PolicyName":"AliyunECSReadOnlyAccess"}),
+        json!({"PolicyType":"Custom","PolicyName":"wharf-cloud-self"}),
+      ];
+      for &(ty, name) in extra {
+        list.push(json!({"PolicyType": ty, "PolicyName": name}));
+      }
+      json!({"Policies": {"Policy": list}})
+    };
+    assert_eq!(check_policies(&body(&[])).unwrap(), (vec![], vec![]));
+    assert_eq!(
+      check_policies(&body(&[("Custom", "wharf-cloud-manage")]))
+        .unwrap(),
+      (vec![CloudPoint::Power, CloudPoint::Firewall], vec![])
+    );
+    assert_eq!(
+      check_policies(&body(&[("Custom", "wharf-cloud-power")]))
+        .unwrap(),
+      (vec![CloudPoint::Power], vec![])
+    );
+    assert_eq!(
+      check_policies(&body(&[
+        ("Custom", "wharf-cloud-firewall"),
+        ("Custom", "user-extra"),
+      ]))
+      .unwrap(),
+      (vec![CloudPoint::Firewall], vec!["user-extra".to_string()])
+    );
   }
 }

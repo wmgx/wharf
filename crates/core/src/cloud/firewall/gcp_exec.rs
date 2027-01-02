@@ -1,13 +1,13 @@
 //! Google Cloud VPC 防火墙写入、异步 globalOperation 轮询、回读确认与回滚。
 use super::{gcp_rules, rules};
 use crate::{
-  cloud::{provider, read, request_id, unknown_result},
+  cloud::{points, provider, read, request_id, unknown_result},
   hub::ProgressFn,
 };
 use serde_json::Value;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use wharf_api_types::{ApiError, ErrorCode};
+use wharf_api_types::{ApiError, ErrorCode, cloud::CloudPoint};
 use wharf_providers::{
   ProviderError,
   error::code,
@@ -414,6 +414,22 @@ pub(super) async fn inspect_state(
     }
     (None, None, _) => Ok(LiveState::Before),
   }
+}
+
+pub(super) async fn rollback_checked(
+  client: &Session,
+  server: &str,
+  m: &rules::Mutation,
+  seed: &str,
+  progress: &ProgressFn,
+) -> Result<(), ApiError> {
+  points::require_gcp_point(
+    client,
+    Some(server),
+    CloudPoint::Firewall,
+  )
+  .await?;
+  rollback_mutation(client, m, seed, progress).await
 }
 
 pub(super) async fn rollback_mutation(

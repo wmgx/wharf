@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, net::IpAddr, time::Duration};
-use wharf_api_types::{ApiError, ErrorCode, cloud::FirewallRule};
+use wharf_api_types::{
+  ApiError, ErrorCode,
+  cloud::{CloudPoint, FirewallRule},
+};
 use wharf_providers::aliyun::Session;
 
 pub(super) fn fingerprint(rules: &[Value]) -> String {
@@ -494,10 +497,15 @@ impl Group<'_> {
     }
     if let Err(e) = result {
       if e.code == wharf_providers::error::code::AUTH_FAILED {
-        return Err(
-          crate::cloud::manage_error("<服务器名>")
-            .with_details(json!({"provider_code":e.code})),
+        let mut err = crate::cloud::points::aliyun_point_denied(
+          Some(&self.client.granted),
+          "<服务器名>",
+          CloudPoint::Firewall,
         );
+        if let Some(d) = err.details.as_mut() {
+          d["provider_code"] = json!(e.code);
+        }
+        return Err(err);
       }
       return Err(
         provider(e).with_hint("请在阿里云控制台核对安全组"),

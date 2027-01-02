@@ -7,8 +7,8 @@ use crate::{
   api::ApiResult,
   apply::cancellable,
   cloud::{
-    Change, InstanceId, MachineClient, Operation, connect,
-    open_machine, provider, read, request_id, stale, unknown_result,
+    Change, InstanceId, MachineClient, Operation, open_machine,
+    points, provider, read, request_id, stale, unknown_result,
   },
   db,
   hub::ProgressFn,
@@ -24,7 +24,7 @@ use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  cloud::{CloudAddress, GcpIdentity, PowerAction},
+  cloud::{CloudAddress, CloudPoint, GcpIdentity, PowerAction},
   plan::{Action, Impact, Layer},
 };
 use wharf_providers::{error::code, gcp};
@@ -88,7 +88,7 @@ pub(super) async fn status(
   id: &GcpIdentity,
 ) -> ApiResult<Value> {
   let vm = read(client.instance_detail(id)).await?;
-  let level = connect::gcp_power_level(client).await?;
+  let granted = points::granted_gcp(client).await?;
   let (core, api_via) = roles(snap, server);
   let state = gcp_status(&vm)?;
   let ip = gcp_public_ip(&vm);
@@ -104,7 +104,7 @@ pub(super) async fn status(
     "provider": "gcp",
     "core": core == Some(true),
     "api_via": api_via,
-    "level": level,
+    "granted": granted,
     "ephemeral_ip": ephemeral_ip,
   })))
 }
@@ -122,7 +122,12 @@ pub(super) async fn plan(
 ) -> Result<Planned, ApiError> {
   let (core, api_via) = roles(snap, &server);
   protect_for(core, action, CONSOLE)?;
-  connect::require_gcp_power(&client, &server).await?;
+  points::require_gcp_point(
+    &client,
+    Some(&server),
+    CloudPoint::Power,
+  )
+  .await?;
   let vm = read(client.instance_detail(&id)).await?;
   let cur_status = gcp_status(&vm)?;
   let vm_name = vm["name"]
@@ -544,7 +549,12 @@ pub(super) async fn run(
     else {
       return Err(stale());
     };
-    connect::require_gcp_power(&client, &p.server).await?;
+    points::require_gcp_point(
+      &client,
+      Some(&p.server),
+      CloudPoint::Power,
+    )
+    .await?;
     if account != op.account
       || revision != op.revision
       || id != *expected
@@ -639,7 +649,12 @@ pub(super) async fn run(
             super::clear_dns_hold(state, &p.server).await;
           }
           return Err(if e.code == code::AUTH_FAILED {
-            connect::gcp_power_denied(&p.server)
+            points::gcp_point_denied(
+              &client,
+              Some(&p.server),
+              CloudPoint::Power,
+            )
+            .await
           } else {
             provider(e)
           });
@@ -648,7 +663,14 @@ pub(super) async fn run(
       }
       Err(e) if e.code == code::AUTH_FAILED => {
         super::clear_dns_hold(state, &p.server).await;
-        return Err(connect::gcp_power_denied(&p.server));
+        return Err(
+          points::gcp_point_denied(
+            &client,
+            Some(&p.server),
+            CloudPoint::Power,
+          )
+          .await,
+        );
       }
       Err(e) if !unknown_result(&e) => {
         super::clear_dns_hold(state, &p.server).await;

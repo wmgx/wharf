@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-  cloud::gcp_test_support::{EndpointGuard, serve_fake},
+  cloud::{
+    connect,
+    gcp_test_support::{EndpointGuard, serve_fake},
+  },
   world::{GatewayRow, RouteRow, ServerRow, World},
 };
 use std::sync::{
@@ -258,7 +261,10 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
   let report_cb = report_seen.clone();
   let (base, handle) = serve_fake(move |method, path, _| {
     if path.contains(":testIamPermissions") {
-      return (200, json!({"permissions": connect::GCP_POWER_PERMS}));
+      return (
+        200,
+        json!({"permissions": CloudPoint::Power.gcp_check_permissions()}),
+      );
     }
     if method == "GET" && path.contains("/regions/us-west1/addresses")
     {
@@ -536,7 +542,7 @@ async fn gcp_power_forbids_core_stop_and_insufficient_permission() {
     if path.contains(":testIamPermissions") {
       return (
         200,
-        json!({"permissions": ["compute.instances.get"]}),
+        json!({"permissions": CloudPoint::Firewall.gcp_check_permissions()}),
       );
     }
     (200, json!({}))
@@ -555,7 +561,7 @@ async fn gcp_power_forbids_core_stop_and_insufficient_permission() {
   assert_eq!(stop_err.code, ErrorCode::Forbidden);
   assert!(stop_err.message.contains("Google Cloud 控制台"));
 
-  // 权限不足时返回缺少的档位和重新授权命令。
+  // 缺开关机点位时报错，并在 hint 中保留已有的 firewall 点位。
   let reboot_err = super::super::plan(
     &state,
     "s1".into(),
@@ -566,10 +572,14 @@ async fn gcp_power_forbids_core_stop_and_insufficient_permission() {
   .err()
   .unwrap();
   assert_eq!(reboot_err.code, ErrorCode::Forbidden);
-  assert!(reboot_err.message.contains("manage"));
+  assert!(reboot_err.message.contains("开关机"));
   assert!(reboot_err.hint.as_deref().is_some_and(|h| h.contains(
-    "wharf ops account connect gcp --server s1 --level manage --wait"
+    "wharf ops account connect gcp --server s1 --allow power,firewall --wait"
   )));
+  assert_eq!(
+    reboot_err.details.as_ref().unwrap()["missing_points"],
+    json!(["power"])
+  );
 
   handle.abort();
 }

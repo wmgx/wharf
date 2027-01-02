@@ -17,9 +17,16 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView } from "@/types";
+import type { CloudPoint } from "@/types.gen";
 import { EdgeImport } from "../edge-import";
 import { AliyunConnect, AliyunDetails, AliyunDialog, type AliyunGroup, aliyunGroups } from "../server/aliyun";
-import { AccountInventory, GoogleConnect, GoogleDialog, RemoveCloudAccount, useCloudLevel } from "../server/cloud";
+import {
+  AccountInventory,
+  GoogleConnect,
+  GoogleDialog,
+  RemoveCloudAccount,
+} from "../server/cloud";
+import { addPoint, gcpPoints, useCloudPermissions } from "../server/cloud-points";
 
 type AccountKind = "cloudflare" | "gcp" | "aliyun";
 
@@ -47,14 +54,14 @@ function cloudLink(account?: string, quote?: URLSearchParams) {
   return `/servers?${next}`;
 }
 
-function CloudLevelName({ account }: { account: AccountView }) {
-  const { label } = useCloudLevel(account);
+function CloudPermissionsName({ account }: { account: AccountView }) {
+  const { label } = useCloudPermissions(account);
   return <>{account.display_name && `${providerName(account.kind)} · `}{label}</>;
 }
 
 function accountSummary(a: AccountRow) {
   if ("servers" in a) return `待关联 · 已识别 ${a.servers.length} 台`;
-  if (a.kind === "gcp" || a.kind === "aliyun") return <CloudLevelName key={a.updated_at} account={a} />;
+  if (a.kind === "gcp" || a.kind === "aliyun") return <CloudPermissionsName key={a.updated_at} account={a} />;
   return providerName(a.kind);
 }
 
@@ -110,7 +117,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
   const adding = addingNow || addParam === "account" || initialKind !== "cloudflare";
   const [removing, setRemoving] = useState<AccountView | null>(null);
   const [linking, setLinking] = useState<AliyunGroup>();
-  const [changing, setChanging] = useState(false);
+  const [connectPoints, setConnectPoints] = useState<CloudPoint[]>();
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<AccountView | null>(null);
 
@@ -127,7 +134,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     (group) => !data?.some((a) => a.kind === "aliyun" && a.account_id === group.account_id),
   );
   const active = data?.find((a) => a.name === params.get("account"));
-  const permission = useCloudLevel(active?.kind === "gcp" ? active : undefined);
+  const permission = useCloudPermissions(active?.kind === "gcp" ? active : undefined);
   const pending = data && !active ? projects.get(params.get("project") ?? "") : undefined;
   const select = (choice: Record<string, string> = {}) => setParams({ tab: "external-creds", ...choice }, { replace: true });
 
@@ -321,14 +328,21 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               {active.warnings?.map((w) => (
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
-              {active.kind === "gcp" && <AccountInventory key={active.updated_at} account={active.name} permission={permission} onUpgrade={() => setChanging(true)} />}
+              {active.kind === "gcp" && (
+                <AccountInventory
+                  key={active.updated_at}
+                  account={active.name}
+                  permission={permission}
+                  onUpgrade={(granted) => setConnectPoints(addPoint(permission.granted ?? granted, "firewall", gcpPoints))}
+                />
+              )}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
                 {active.kind === "gcp" && (
                   <>
                     <Button asChild size="sm">
                       <Link to={cloudLink(active.name)}><PlusIcon />新建云服务器</Link>
                     </Button>
-                    <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setChanging(true)}>
+                    <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setConnectPoints(permission.granted ?? [])}>
                       更改权限
                     </Button>
                   </>
@@ -369,10 +383,14 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
         <AliyunDialog accountId={linking.account_id} server={linking.servers[0]} onClose={() => setLinking(undefined)}
           onConnected={(a) => { setLinking(undefined); select({ account: a.name }); refresh(); }} />
       )}
-      {changing && active?.kind === "gcp" && (
-        <GoogleDialog account={active} initialLevel={permission.level === "read" ? "manage" : "read"}
-          onClose={() => setChanging(false)}
-          onConnected={() => { setChanging(false); permission.refresh(); refresh(); }} />
+      {connectPoints !== undefined && active?.kind === "gcp" && (
+        <GoogleDialog
+          account={active}
+          currentPoints={permission.granted}
+          initialPoints={connectPoints}
+          onClose={() => setConnectPoints(undefined)}
+          onConnected={() => { setConnectPoints(undefined); void permission.refresh(); refresh(); }}
+        />
       )}
       {adding && (
         <AddAccount

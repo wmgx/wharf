@@ -8,253 +8,6 @@ use tokio::{sync::Mutex, time::Instant};
 use wharf_api_types::egress::EgressSpec;
 use wharf_providers::{gcp::Compute, http::Http};
 
-pub(super) struct Level {
-  pub(super) name: &'static str,
-  label: &'static str,
-  pub(super) roles: &'static [&'static str],
-  permissions: &'static [&'static str],
-}
-
-// 从低到高。每档列出相对基础读取权限额外需要的权限。
-pub(super) const LEVELS: &[Level] = &[
-  Level {
-    name: "read",
-    label: "只读",
-    roles: &["roles/compute.viewer"],
-    permissions: &[
-      "compute.instances.list",
-      "compute.instances.get",
-      "compute.instances.getEffectiveFirewalls",
-      "compute.instances.getGuestAttributes",
-      "compute.addresses.list",
-      "compute.addresses.get",
-      "compute.machineTypes.list",
-      "compute.subnetworks.list",
-      "compute.zones.list",
-      "compute.zoneOperations.get",
-      "compute.regionOperations.get",
-    ],
-  },
-  Level {
-    name: "manage",
-    label: "管理",
-    roles: &[
-      // 此角色比 v1 少授予镜像、快照等写权限。
-      "roles/compute.instanceAdmin",
-      "roles/compute.publicIpAdmin",
-    ],
-    permissions: &[
-      "compute.instances.create",
-      "compute.instances.setMetadata",
-      "compute.instances.setLabels",
-      "compute.disks.create",
-      "compute.subnetworks.use",
-      "compute.subnetworks.useExternalIp",
-      "compute.networks.useExternalIp",
-      "compute.instances.update",
-      "compute.addresses.create",
-      "compute.addresses.use",
-      "compute.instances.deleteAccessConfig",
-      "compute.instances.addAccessConfig",
-    ],
-  },
-];
-
-fn by_name(name: &str) -> Result<&'static Level, ApiError> {
-  LEVELS.iter().find(|l| l.name == name).ok_or_else(|| {
-    ApiError::invalid("请选择有效的 Google Cloud 权限")
-  })
-}
-
-async fn current(
-  client: &Session,
-  target: Option<&Level>,
-) -> Result<&'static str, ApiError> {
-  let permissions = LEVELS
-    .iter()
-    .flat_map(|l| l.permissions.iter().copied())
-    .collect::<Vec<_>>();
-  let granted = read(client.permissions(&permissions)).await?;
-  measured(&granted, target)
-}
-
-fn measured(
-  granted: &[String],
-  target: Option<&Level>,
-) -> Result<&'static str, ApiError> {
-  let has = |l: &Level| {
-    l.permissions.iter().all(|p| granted.iter().any(|g| g == p))
-  };
-  let (read, manage) = (&LEVELS[0], &LEVELS[1]);
-  let can_read = has(read);
-  let can_manage = has(manage);
-  let partial = !can_manage
-    && granted
-      .iter()
-      .any(|p| manage.permissions.contains(&p.as_str()));
-  if target.is_some() && (!can_read || partial) {
-    return Err(provider(ProviderError::new(
-      wharf_providers::error::code::AUTH_FAILED,
-      "权限正在更新",
-    )));
-  }
-  if !can_read {
-    return Err(provider(ProviderError::new(
-      wharf_providers::error::code::AUTH_FAILED,
-      "还不能查看服务器，请确认已运行授权命令",
-    )));
-  }
-  let level = if can_manage { manage } else { read };
-  if let Some(wanted) = target
-    && wanted.name != level.name
-  {
-    return Err(provider(ProviderError::new(
-      wharf_providers::error::code::AUTH_FAILED,
-      format!(
-        "云端目前是“{}”，正在等它变成“{}”",
-        level.label, wanted.label
-      ),
-    )));
-  }
-  Ok(level.name)
-}
-
-pub(super) const GCP_POWER_PERMS: &[&str] = &[
-  "compute.instances.start",
-  "compute.instances.stop",
-  "compute.instances.reset",
-  "compute.instances.get",
-  "compute.zoneOperations.get",
-];
-
-pub(super) const GCP_FIREWALL_WRITE_PERMS: &[&str] = &[
-  "compute.firewalls.create",
-  "compute.firewalls.update",
-  "compute.firewalls.delete",
-  "compute.networks.updatePolicy",
-  "compute.globalOperations.get",
-];
-
-pub(super) async fn gcp_power_level(
-  client: &Session,
-) -> Result<&'static str, ApiError> {
-  let granted = read(client.permissions(GCP_POWER_PERMS)).await?;
-  let ok = GCP_POWER_PERMS
-    .iter()
-    .all(|p| granted.iter().any(|g| g == p));
-  Ok(if ok { "manage" } else { "read" })
-}
-
-pub(super) fn gcp_power_denied(server: &str) -> ApiError {
-  ApiError::new(
-    ErrorCode::Forbidden,
-    "Google Cloud 账号当前权限为“只读”，电源操作需要“管理”（manage）权限",
-  )
-  .with_hint(format!(
-    "在账号中升级权限，或运行 wharf ops account connect gcp --server {server} --level manage --wait"
-  ))
-  .with_details(json!({
-    "current_level": "read",
-    "required_level": "manage",
-  }))
-}
-
-pub(super) async fn require_gcp_power(
-  client: &Session,
-  server: &str,
-) -> Result<(), ApiError> {
-  let granted = read(client.permissions(GCP_POWER_PERMS)).await?;
-  let missing: Vec<_> = GCP_POWER_PERMS
-    .iter()
-    .copied()
-    .filter(|p| !granted.iter().any(|g| g == p))
-    .collect();
-  if missing.is_empty() {
-    return Ok(());
-  }
-  Err(gcp_power_denied(server).with_details(json!({
-    "current_level": "read",
-    "required_level": "manage",
-    "missing_permissions": missing,
-  })))
-}
-
-pub(super) async fn gcp_firewall_writable(
-  client: &Session,
-) -> Result<bool, ApiError> {
-  let granted =
-    read(client.permissions(GCP_FIREWALL_WRITE_PERMS)).await?;
-  Ok(
-    GCP_FIREWALL_WRITE_PERMS
-      .iter()
-      .all(|p| granted.iter().any(|g| g == p)),
-  )
-}
-
-pub(super) fn gcp_firewall_denied(
-  server: &str,
-  current_level: &str,
-  missing: &[&str],
-) -> ApiError {
-  let msg = if current_level == "manage" {
-    "Google Cloud 账号当前权限为“管理”，免密钥授权不包含 VPC 防火墙写权限，防火墙当前只读"
-  } else {
-    "Google Cloud 账号当前权限为“只读”，免密钥授权不包含 VPC 防火墙写权限，防火墙当前只读"
-  };
-  ApiError::new(ErrorCode::Forbidden, msg)
-    .with_hint(
-      "免密钥账号暂不支持修改 VPC 防火墙。如需修改，请在 Google Cloud 控制台操作，或为对应服务账号单独授予 VPC 防火墙写权限（如 roles/compute.securityAdmin）",
-    )
-    .with_details(json!({
-      "server": server,
-      "current_level": current_level,
-      "required_level": "firewall",
-      "missing_permissions": missing,
-    }))
-}
-
-pub(super) async fn require_gcp_firewall_write(
-  client: &Session,
-  server: &str,
-) -> Result<(), ApiError> {
-  let granted =
-    read(client.permissions(GCP_FIREWALL_WRITE_PERMS)).await?;
-  let missing: Vec<_> = GCP_FIREWALL_WRITE_PERMS
-    .iter()
-    .copied()
-    .filter(|p| !granted.iter().any(|g| g == p))
-    .collect();
-  if missing.is_empty() {
-    return Ok(());
-  }
-  let level = gcp_power_level(client).await.unwrap_or("read");
-  Err(gcp_firewall_denied(server, level, &missing))
-}
-
-pub(super) async fn require_manage(
-  client: &Session,
-  snap: &Snapshot,
-) -> Result<(), ApiError> {
-  if current(client, None).await? == "manage" {
-    return Ok(());
-  }
-  let server = snap
-    .agents
-    .iter()
-    .find(|a| {
-      a.report.as_ref().is_some_and(|r| {
-        r.gcp_project_number.is_some()
-          && r
-            .gcp
-            .as_ref()
-            .is_some_and(|g| g.project == client.project)
-      })
-    })
-    .map_or("<服务器名>", |a| a.server.as_str());
-  Err(ApiError::new(ErrorCode::Forbidden, "当前权限为“只读”，买机器或更换 IP 需要管理权限")
-    .with_hint(format!("在账号中升级权限，或运行 wharf ops account connect gcp --server {server} --level manage --wait")))
-}
-
 fn issuer_error() -> ApiError {
   ApiError::invalid(
     "控制面需要可从公网访问的 HTTPS 域名，请先配置公网入口",
@@ -333,16 +86,17 @@ pub(crate) async fn open(
     .unwrap_or_else(|e| e.into_inner())
     .clone()
   {
+    let federation =
+      matches!(compute, Compute::WharfFederation { .. });
     let project = match compute {
       Compute::WharfFederation { project_id, .. }
       | Compute::ServiceAccount { project_id, .. } => project_id,
     };
-    return gcp::Session::loopback_for_test(
-      project,
-      &base,
-      "test-token",
-    )
-    .map_err(provider);
+    let mut session =
+      gcp::Session::loopback_for_test(project, &base, "test-token")
+        .map_err(provider)?;
+    session.federation = federation;
+    return Ok(session);
   }
   let subject = match &compute {
     Compute::WharfFederation { project_number, .. } => Some(sign(
@@ -357,7 +111,18 @@ pub(crate) async fn open(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Request {
+pub(crate) struct ConnectQuery {
+  #[serde(default)]
+  server: Option<String>,
+  #[serde(default)]
+  account: Option<String>,
+  #[serde(default)]
+  allow: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectBody {
   #[serde(default)]
   server: Option<String>,
   #[serde(default)]
@@ -365,7 +130,7 @@ pub(crate) struct Request {
   #[serde(default)]
   name: Option<String>,
   #[serde(default)]
-  level: Option<String>,
+  allow: Option<Vec<String>>,
 }
 
 fn existing(
@@ -382,45 +147,40 @@ fn existing(
   }
 }
 
-impl Request {
-  async fn project(
-    &self,
-    s: &AppState,
-  ) -> Result<(String, String), ApiError> {
-    match (&self.server, &self.account) {
-      (None, Some(account)) => {
-        existing(&account_row(s, account).await?)
-      }
-      (Some(server), None) => {
-        let name = server.clone();
-        let report = s
-          .db
-          .call(move |c| db::agent(c, &name))
-          .await?
-          .filter(|agent| agent.public_key.is_some())
-          .and_then(|agent| agent.report)
-          .ok_or_else(|| {
-            ApiError::invalid("尚未收到这台服务器的上报")
-          })?;
-        let id = report.gcp.ok_or_else(|| {
-          ApiError::invalid("这台服务器未识别为 Google Cloud 实例")
-        })?;
-        let number = report.gcp_project_number.ok_or_else(|| {
-          ApiError::invalid(
-            "缺少项目编号，请先升级这台服务器的 Agent",
-          )
-        })?;
-        if !gcp::valid_project(&id.project, &number) {
-          return Err(ApiError::invalid(
-            "上报的 Google Cloud 项目标识无效",
-          ));
-        }
-        Ok((id.project, number))
-      }
-      _ => {
-        Err(ApiError::invalid("请选择一台服务器或一个已关联的账号"))
-      }
+async fn resolve_project(
+  s: &AppState,
+  server: Option<&str>,
+  account: Option<&str>,
+) -> Result<(String, String), ApiError> {
+  match (server, account) {
+    (None, Some(account)) => {
+      existing(&account_row(s, account).await?)
     }
+    (Some(server), None) => {
+      let name = server.to_owned();
+      let report = s
+        .db
+        .call(move |c| db::agent(c, &name))
+        .await?
+        .filter(|agent| agent.public_key.is_some())
+        .and_then(|agent| agent.report)
+        .ok_or_else(|| {
+          ApiError::invalid("尚未收到这台服务器的上报")
+        })?;
+      let id = report.gcp.ok_or_else(|| {
+        ApiError::invalid("这台服务器未识别为 Google Cloud 实例")
+      })?;
+      let number = report.gcp_project_number.ok_or_else(|| {
+        ApiError::invalid("缺少项目编号，请先升级这台服务器的 Agent")
+      })?;
+      if !gcp::valid_project(&id.project, &number) {
+        return Err(ApiError::invalid(
+          "上报的 Google Cloud 项目标识无效",
+        ));
+      }
+      Ok((id.project, number))
+    }
+    _ => Err(ApiError::invalid("请选择一台服务器或一个已关联的账号")),
   }
 }
 
@@ -547,29 +307,93 @@ pub(super) async fn public_issuer(
   Ok(issuer)
 }
 
+async fn find_project_account(
+  s: &AppState,
+  project: &str,
+) -> Result<Option<db::AccountRow>, ApiError> {
+  let project = project.to_owned();
+  s.db
+    .call_credentials(move |c, key| {
+      let accounts = db::accounts(c, key)?;
+      Ok(project_account(&accounts, &project).cloned())
+    })
+    .await
+}
+
+async fn resolve_gcp_command_allow(
+  s: &AppState,
+  project: &str,
+  requested: Option<BTreeSet<CloudPoint>>,
+) -> Result<(Vec<CloudPoint>, Option<Vec<CloudPoint>>), ApiError> {
+  let existing = find_project_account(s, project).await?;
+  match (existing, requested) {
+    (None, None) => Ok((Vec::new(), Some(Vec::new()))),
+    (None, Some(wanted)) => {
+      Ok((wanted.into_iter().collect(), Some(Vec::new())))
+    }
+    (Some(row), None) => {
+      // allow 省略且账号已存在时保持云端现有点位，读取失败不得悄悄收权。
+      let client = open(s, gcp_token(&row)?).await.map_err(|e| {
+        e.with_hint(
+          "无法读取云端现有点位，请显式传 --allow 指定所需点位",
+        )
+      })?;
+      let cur =
+        points::current_gcp(&client, None).await.map_err(|e| {
+          e.with_hint(
+            "无法读取云端现有点位，请显式传 --allow 指定所需点位",
+          )
+        })?;
+      Ok((cur.clone(), Some(cur)))
+    }
+    (Some(row), Some(wanted)) => {
+      let cur = match open(s, gcp_token(&row)?).await {
+        Ok(client) => points::current_gcp(&client, None).await.ok(),
+        Err(_) => None,
+      };
+      Ok((wanted.into_iter().collect(), cur))
+    }
+  }
+}
+
 pub(crate) async fn command(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Extension(audit): Extension<AuditSlot>,
-  Query(req): Query<Request>,
+  Query(req): Query<ConnectQuery>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
-  let target = by_name(req.level.as_deref().unwrap_or("read"))?;
-  let (project, number) = req.project(&s).await?;
+  let requested =
+    points::parse_allow_query(req.allow.as_deref(), "gcp")?;
+  let (project, number) = resolve_project(
+    &s,
+    req.server.as_deref(),
+    req.account.as_deref(),
+  )
+  .await?;
+  let (target, cur) =
+    resolve_gcp_command_allow(&s, &project, requested).await?;
   let issuer = public_issuer(&s).await?;
   let command = super::command::generate(
     &project,
     &number,
     &issuer,
-    Some(target),
+    Some(&target),
   )?;
+  let (added, removed) =
+    points::compute_diff(&target, cur.as_deref());
   audit.require_record(format!(
     "生成 Google Cloud 授权命令 {project} {}",
-    target.name
+    points::format_points_audit(&target)
   ));
-  Ok(Json(
-    json!({"project":project,"level":target.name,"command":command,"shell_url":shell_url(&project)}),
-  ))
+  Ok(Json(json!({
+    "project": project,
+    "allow": target,
+    "added": added,
+    "removed": removed,
+    "command": command,
+    "shell_url": shell_url(&project),
+  })))
 }
 
 pub(crate) async fn revoke(
@@ -597,24 +421,31 @@ pub(crate) async fn revoke(
   ))
 }
 
-pub(crate) async fn level(
+pub(crate) async fn permissions(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Extension(audit): Extension<AuditSlot>,
   Path(name): Path<String>,
-) -> ApiResult<Value> {
+) -> ApiResult<CloudPermissions> {
   require_admin(&auth)?;
   let row = account_row(&s, &name).await?;
   if row.kind == "aliyun" {
     audit.require_record(format!("核对阿里云权限 {name}"));
     let inventory = aliyun::inspect(&s, &row.token).await?;
-    return Ok(Json(
-      json!({"level":aliyun::level(&inventory), "extra_policies":inventory.extra_policies}),
-    ));
+    return Ok(Json(CloudPermissions {
+      granted: inventory.granted,
+      available: CloudPoint::ALIYUN.to_vec(),
+      extra_policies: inventory.extra_policies,
+    }));
   }
   audit.require_record(format!("核对 Google Cloud 权限 {name}"));
   let client = open(&s, gcp_token(&row)?).await?;
-  Ok(Json(json!({"level":current(&client, None).await?})))
+  let granted = points::current_gcp(&client, None).await?;
+  Ok(Json(CloudPermissions {
+    granted,
+    available: CloudPoint::GCP.to_vec(),
+    extra_policies: Vec::new(),
+  }))
 }
 
 // 与快照一致，同项目按账号名取第一个。
@@ -628,30 +459,17 @@ fn project_account<'a>(
   })
 }
 
-// CLI（含旧版）只传服务器。已有密钥改成免密钥，仍按首次关联处理。
-async fn target_level(
+async fn target_points(
   s: &AppState,
   project: &str,
-  req: &Request,
-) -> Result<Option<&'static Level>, ApiError> {
-  let Some(level) = req.level.as_deref() else {
-    return Ok(None);
-  };
-  let target = by_name(level)?;
-  if req.account.is_some() {
-    return Ok(Some(target));
+  requested: Option<BTreeSet<CloudPoint>>,
+) -> Result<Option<BTreeSet<CloudPoint>>, ApiError> {
+  if let Some(wanted) = requested {
+    return Ok(Some(wanted));
   }
-  let project = project.to_owned();
-  s.db
-    .call_credentials(move |c, key| {
-      let accounts = db::accounts(c, key)?;
-      let account = project_account(&accounts, &project)
-        .and_then(|a| Compute::parse(&a.token).ok());
-      let linked =
-        matches!(account, Some(Compute::WharfFederation { .. }));
-      Ok(linked.then_some(target))
-    })
-    .await
+  let existing = find_project_account(s, project).await?;
+  // 已有账号省略 allow 时保持现有点位；首次关联默认只给查看。
+  Ok(existing.is_none().then(BTreeSet::new))
 }
 
 async fn save(
@@ -706,23 +524,31 @@ pub(crate) async fn check(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Extension(audit): Extension<AuditSlot>,
-  Json(req): Json<Request>,
+  Json(req): Json<ConnectBody>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
   if let Some(name) = &req.name {
     wharf_api_types::validate_name("账号", name)?;
   }
-  let (project, number) = req.project(&s).await?;
-  let target = target_level(&s, &project, &req).await?;
+  let requested =
+    points::parse_allow_list(req.allow.as_deref(), "gcp")?;
+  let (project, number) = resolve_project(
+    &s,
+    req.server.as_deref(),
+    req.account.as_deref(),
+  )
+  .await?;
+  let target = target_points(&s, &project, requested).await?;
   audit.set_detail(format!("检测 Google Cloud 授权 {project}"));
   let token = json!({"type":"wharf_federation","project_id":project,"project_number":number}).to_string();
   let probe = async {
     let client = open(&s, &token).await?;
-    let level = current(&client, target).await?;
+    let granted =
+      points::current_gcp(&client, target.as_ref()).await?;
     let inventory = read(client.inventory()).await?;
-    Ok::<_, ApiError>((level, inventory))
+    Ok::<_, ApiError>((granted, inventory))
   };
-  let (level, mut inventory) =
+  let (granted, mut inventory) =
     match tokio::time::timeout(Duration::from_secs(90), probe)
       .await
       .map_err(|_| {
@@ -758,8 +584,9 @@ pub(crate) async fn check(
   }
   let row = save(&s, project, req.name, token).await?;
   audit.set_detail(format!(
-    "关联 Google Cloud 账号 {} {level}",
-    row.name
+    "关联 Google Cloud 账号 {} {}",
+    row.name,
+    points::format_points_audit(&granted)
   ));
   crate::log_redact::refresh(&s.db).await;
   tokio::spawn(async move {
@@ -769,7 +596,7 @@ pub(crate) async fn check(
   });
   let mut result = json!(account_view(&row));
   result["connected"] = json!(true);
-  result["level"] = json!(level);
+  result["granted"] = json!(granted);
   result["linked"] = json!(linked);
   Ok(Json(result))
 }
@@ -860,25 +687,18 @@ mod tests {
       })
       .await
       .unwrap();
-    let pending = waiting(measured(&[], None).unwrap_err()).unwrap();
+    let pending =
+      waiting(points::measured(&[], None).unwrap_err()).unwrap();
     assert_eq!(pending.0["connected"], false);
     assert!(pending.0["reason"].is_string());
-    let read = &LEVELS[0];
-    let mut granted: Vec<_> =
-      read.permissions.iter().map(|p| p.to_string()).collect();
-    let req: Request = serde_json::from_value(json!({
-      "server":"s1", "level":"manage"
-    }))
-    .unwrap();
-    for project in ["project-1", "proj-a"] {
-      let target = target_level(&state, project, &req).await.unwrap();
-      assert_eq!(measured(&granted, target).unwrap(), "read");
-    }
-    assert_eq!(measured(&granted, Some(read)).unwrap(), "read");
-    granted.push("compute.addresses.create".into());
+    let mut granted: Vec<_> = CloudPoint::GCP_VIEW_PERMISSIONS
+      .iter()
+      .map(|p| (*p).to_string())
+      .collect();
+    let empty = BTreeSet::new();
     assert_eq!(
-      measured(&granted, Some(read)).unwrap_err().message,
-      "权限正在更新"
+      points::measured(&granted, Some(&empty)).unwrap(),
+      vec![]
     );
     assert!(
       waiting(provider(ProviderError::new(
@@ -904,15 +724,64 @@ mod tests {
       Some("proj-a")
     );
     assert_eq!(account_view(&rows[0]).federation, Some(true));
-    let target = target_level(&state, "proj-a", &req).await.unwrap();
-    granted.pop();
-    assert!(measured(&granted, target).is_err());
-    granted
-      .extend(LEVELS[1].permissions.iter().map(|p| p.to_string()));
-    assert_eq!(measured(&granted, None).unwrap(), "manage");
+    // 已有免密钥账号省略 allow 时保持现有点位（不强制清零）。
     assert_eq!(
-      measured(&granted, Some(read)).unwrap_err().message,
-      "云端目前是“管理”，正在等它变成“只读”"
+      target_points(&state, "proj-a", None).await.unwrap(),
+      None
     );
+    // 首次关联省略 allow 时默认仅查看。
+    assert_eq!(
+      target_points(&state, "project-1", None).await.unwrap(),
+      Some(BTreeSet::new())
+    );
+    // 未选点位仍具备时提示到云控制台收回。
+    granted.extend(
+      CloudPoint::Firewall
+        .gcp_check_permissions()
+        .iter()
+        .map(|p| (*p).to_string()),
+    );
+    assert_eq!(
+      points::measured(&granted, Some(&empty))
+        .unwrap_err()
+        .message,
+      "仍有「改防火墙」权限，若是你另外授予的，请到云控制台收回"
+    );
+  }
+
+  #[tokio::test]
+  async fn omitted_allow_keeps_existing_cloud_points() {
+    let _lock = TEST_GCP_LOCK.lock().await;
+    let state = crate::rules::tests::test_state();
+    let token = json!({"type":"wharf_federation","project_id":"proj-a","project_number":"123456789012"}).to_string();
+    save(&state, "proj-a".into(), None, token).await.unwrap();
+    let mut perms: Vec<&str> =
+      CloudPoint::GCP_VIEW_PERMISSIONS.to_vec();
+    perms
+      .extend_from_slice(CloudPoint::Power.gcp_check_permissions());
+    perms.extend_from_slice(CloudPoint::Ip.gcp_check_permissions());
+    let (base, handle) = crate::cloud::gcp_test_support::serve_fake(
+      move |_, path, _| {
+        if path.contains(":testIamPermissions") {
+          return (200, json!({"permissions": perms}));
+        }
+        (404, json!({}))
+      },
+    )
+    .await;
+    let _ep =
+      crate::cloud::gcp_test_support::EndpointGuard::set(base);
+    let (target, cur) =
+      resolve_gcp_command_allow(&state, "proj-a", None)
+        .await
+        .unwrap();
+    assert_eq!(target, vec![CloudPoint::Power, CloudPoint::Ip]);
+    assert_eq!(cur, Some(vec![CloudPoint::Power, CloudPoint::Ip]));
+    let (first, _) =
+      resolve_gcp_command_allow(&state, "proj-new", None)
+        .await
+        .unwrap();
+    assert!(first.is_empty());
+    handle.abort();
   }
 }

@@ -996,8 +996,8 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::cloud::connect::revoke),
     )
     .route(
-      "/api/accounts/{name}/level",
-      get(crate::cloud::connect::level),
+      "/api/accounts/{name}/permissions",
+      get(crate::cloud::connect::permissions),
     )
     .route(
       "/api/accounts/{name}",

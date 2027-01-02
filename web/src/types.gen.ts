@@ -1122,6 +1122,14 @@ export interface CloudOptions {
   zones: string[];
 }
 
+export interface CloudPermissions {
+  available: CloudPoint[];
+  extra_policies: string[];
+  granted: CloudPoint[];
+}
+
+export type CloudPoint = "power" | "firewall" | "ip" | "create";
+
 export interface ComponentMetrics {
   cpu: number;
   mem: number;

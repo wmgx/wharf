@@ -632,7 +632,7 @@ fn effect(
     | "account connect gcp"
     | "account connect aliyun"
     | "account check"
-    | "account level"
+    | "account permissions"
     | "account revoke-command" => {
       return ("read", &["admin"]);
     }
@@ -1031,7 +1031,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "account connect aliyun" => "aliyun_connect_command",
     "account check" => "cloud_check",
     "account revoke-command" => "cloud_shell_command",
-    "account level" => "cloud_level",
+    "account permissions" => "cloud_permissions",
     "secret list" | "secret unused" => "secret",
     "registry list" | "registry show" | "registry set" => "registry",
     "refs" | "secret refs" => "ref_report",
@@ -1122,7 +1122,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
             "account",
             "connect"
               | "check"
-              | "level"
+              | "permissions"
               | "revoke-command"
               | "rename",
             ..

@@ -179,7 +179,7 @@ pub(crate) async fn status(
         "status": status,
         "core": core == Some(true),
         "api_via": api_via,
-        "level": if client.manage {"manage"} else {"read"},
+        "granted": client.granted,
       })))
     }
   }
@@ -301,8 +301,12 @@ pub(super) async fn plan(
         account,
         revision,
       } => {
-        if !client.manage {
-          return Err(manage_error(&server));
+        if !client.has_point(CloudPoint::Power) {
+          return Err(points::aliyun_point_denied(
+            Some(&client.granted),
+            &server,
+            CloudPoint::Power,
+          ));
         }
         (client, id, account, revision)
       }
@@ -533,7 +537,8 @@ pub(super) async fn run(
     let (core, api_via) = roles(snap, &p.server);
     protect(core, p.action)?;
     let (client, id, account, revision) =
-      machine(state, snap, &p.server, true).await?;
+      machine(state, snap, &p.server, Some(CloudPoint::Power))
+        .await?;
     if account != op.account
       || revision != op.revision
       || id != *expected
@@ -586,7 +591,11 @@ pub(super) async fn run(
     progress("正在提交电源操作，取消只会停止等待".into());
     if let Err(e) = client.power(&id, p.action).await {
       if e.code == code::AUTH_FAILED {
-        return Err(manage_error(&p.server));
+        return Err(points::aliyun_point_denied(
+          Some(&client.granted),
+          &p.server,
+          CloudPoint::Power,
+        ));
       }
       if !unknown_result(&e) {
         return Err(
@@ -652,7 +661,7 @@ pub(crate) async fn resume(
     progress("控制面已恢复，正在核对云端状态，不重复提交".into());
     let snap = snapshot::load(&state.db).await?;
     let client = loop {
-      match machine(state, &snap, &p.server, false).await {
+      match machine(state, &snap, &p.server, None).await {
         Ok((client, id, _, _)) if id == *expected => break client,
         Ok(_) => return Err(stale()),
         Err(e)

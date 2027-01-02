@@ -2916,9 +2916,9 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的阿里云服务器。
     #[arg(long)]
     server: String,
-    /// read 只读，manage 还可修改入方向规则和开关机。
-    #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
-    level: String,
+    /// 允许的操作点位（逗号分隔）：power（开关机）、firewall（改防火墙）；不带值只保留查看，省略则保持现有权限。
+    #[arg(long, value_delimiter = ',', num_args = 0.., value_parser = ["power", "firewall"])]
+    allow: Option<Vec<String>>,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
     #[arg(long)]
     wait: bool,
@@ -2928,9 +2928,9 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的 Google Cloud 服务器。
     #[arg(long)]
     server: String,
-    /// read 只读，manage 还可开关机、买机器和更换公网 IP。
-    #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
-    level: String,
+    /// 允许的操作点位（逗号分隔）：power（开关机）、firewall（改防火墙）、ip（换公网 IP）、create（买机器）；不带值只保留查看，省略则保持现有权限。
+    #[arg(long, value_delimiter = ',', num_args = 0.., value_parser = ["power", "firewall", "ip", "create"])]
+    allow: Option<Vec<String>>,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
     #[arg(long)]
     wait: bool,
@@ -2955,8 +2955,8 @@ pub enum AccountCmd {
   Check {
     name: String,
   },
-  /// 实测云账号的当前权限。
-  Level {
+  /// 实测云账号当前具备和未授予的权限点位。
+  Permissions {
     name: String,
   },
   /// 打印撤销云端授权的命令，请在删除账号前获取。

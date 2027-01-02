@@ -4,7 +4,7 @@ use super::{
   reach_label, rules, watch,
 };
 use crate::{
-  cloud::{Change, InstanceId, Operation, connect, read, stale},
+  cloud::{Change, InstanceId, Operation, points, read, stale},
   cloud_firewall::{self, Firewall, Reach},
   planner::{self, Builder, Planned, Step},
   snapshot::Snapshot,
@@ -17,7 +17,7 @@ use std::{
 };
 use wharf_api_types::{
   ApiError,
-  cloud::{CloudAction, CloudPlan, GcpIdentity},
+  cloud::{CloudAction, CloudPlan, CloudPoint, GcpIdentity},
   plan::{Action, Impact, Layer},
 };
 use wharf_providers::gcp::{
@@ -113,7 +113,7 @@ pub(super) async fn inventory(
   account: String,
 ) -> Result<Value, ApiError> {
   let (_, nic_fws) = read(client.instance_firewalls(id)).await?;
-  let writable = connect::gcp_firewall_writable(client).await?;
+  let granted = points::granted_gcp(client).await?;
   let vpcs = collect_vpc_groups(&id.project, &nic_fws)?;
   let mut items = Vec::new();
   let mut all_policies = Vec::new();
@@ -151,20 +151,17 @@ pub(super) async fn inventory(
   items.extend(gcp_view::policy_groups(&all_policies, choice));
   let watches =
     watch::active(s, &InstanceId::Google(id.clone())).await?;
-  let mut out = json!({
+  let out = json!({
     "server": server,
     "account": account,
     "provider": "gcp",
     "groups": items,
-    "level": if writable { "manage" } else { "read" },
+    "granted": granted,
     "priority_min": 0,
     "priority_max": 65535,
     "priority_default": 1000,
     "observations": watches,
   });
-  if !writable {
-    out["write_blocked"] = json!("防火墙只读");
-  }
   Ok(out)
 }
 
@@ -520,7 +517,12 @@ pub(super) async fn plan(
   else {
     unreachable!()
   };
-  connect::require_gcp_firewall_write(&client, &server).await?;
+  points::require_gcp_point(
+    &client,
+    Some(&server),
+    CloudPoint::Firewall,
+  )
+  .await?;
   let (_, nic_fws) = read(client.instance_firewalls(&id)).await?;
   let vpcs = collect_vpc_groups(&id.project, &nic_fws)?;
   let vpc = select_vpc(&vpcs, group.as_deref(), &server)?;

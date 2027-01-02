@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-  cloud::gcp_test_support::{EndpointGuard, serve_fake},
+  cloud::{
+    connect,
+    gcp_test_support::{EndpointGuard, serve_fake},
+  },
   db, snapshot,
   world::{ServerRow, World},
 };
@@ -15,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ErrorCode,
   agent::{AgentOp, AgentReport},
-  cloud::{CloudAction, CloudPlan, FirewallRule},
+  cloud::{CloudAction, CloudPlan, FirewallRule, PowerAction},
   plan::Impact,
 };
 
@@ -186,6 +189,10 @@ async fn start_fake_gcp(
     }
     let vm1 = vm_json("1001", "vm-s1", "203.0.113.10", &["web"]);
     let vm2 = vm_json("1002", "vm-s2", "203.0.113.20", &["web"]);
+    if method == "GET" && path.contains("/regions/us-west1/addresses")
+    {
+      return (200, json!({"items": []}));
+    }
     if method == "GET" && path.contains("/aggregated/instances") {
       return (
         200,
@@ -369,7 +376,11 @@ fn base_http_rule() -> Value {
 async fn gcp_firewall_policy_readonly_and_permission_denied() {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    vec!["compute.instances.get".into()],
+    CloudPoint::Power
+      .gcp_check_permissions()
+      .iter()
+      .map(|s| (*s).to_owned())
+      .collect(),
     BTreeMap::from([("allow-http".into(), base_http_rule())]),
     vec![json!({
       "name": "organizations/1/firewallPolicies/org-pol",
@@ -389,10 +400,11 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
   let state = crate::rules::tests::test_state();
   setup_two_gcp_servers(&state).await;
 
-  // 1. 只读列表展示 VPC 规则与只读组织策略，且无写权限时标记防火墙只读。
+  // 1. 只读列表返回已有点位（含 power、不含 firewall），并展示只读组织策略。
   let listed = super::super::inventory(&state, "s1").await.unwrap();
-  assert_eq!(listed["level"], "read");
-  assert_eq!(listed["write_blocked"], "防火墙只读");
+  assert_eq!(listed["granted"], json!(["power"]));
+  assert!(listed.get("level").is_none());
+  assert!(listed.get("write_blocked").is_none());
   let groups = listed["groups"].as_array().unwrap();
   assert_eq!(groups.len(), 2);
   assert_eq!(groups[1]["readonly"], true);
@@ -404,7 +416,17 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
       .is_some_and(|s| s.contains("只读"))
   );
 
-  // 2. 权限不足拒绝写入并返回缺失权限与准确提示（不得诱导执行无效的 --level manage）。
+  // 2. 有 power 没 firewall 时：开关机可用、改防火墙被拒，且 hint 保留已有的 power 点位。
+  assert!(
+    crate::cloud::power::plan(
+      &state,
+      "s1".into(),
+      PowerAction::Reboot,
+      None,
+    )
+    .await
+    .is_ok()
+  );
   let err = super::super::plan(
     &state,
     CloudPlan {
@@ -428,21 +450,23 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
   .err()
   .unwrap();
   assert_eq!(err.code, ErrorCode::Forbidden);
+  assert!(err.message.contains("改防火墙"));
   assert!(err.hint.as_deref().is_some_and(|h| {
-    h.contains("roles/compute.securityAdmin")
-      && !h.contains("--level manage")
+    h.contains(
+      "wharf ops account connect gcp --server s1 --allow power,firewall --wait",
+    )
   }));
   assert_eq!(
-    err.details.as_ref().unwrap()["required_level"],
-    "firewall"
+    err.details.as_ref().unwrap()["missing_points"],
+    json!(["firewall"])
   );
 
   // 3. 即使有防火墙写权限，也不允许修改组织/文件夹策略。
-  store.lock().unwrap().permissions =
-    connect::GCP_FIREWALL_WRITE_PERMS
-      .iter()
-      .map(|s| (*s).to_owned())
-      .collect();
+  store.lock().unwrap().permissions = CloudPoint::Firewall
+    .gcp_check_permissions()
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
   let policy_err = super::super::plan(
     &state,
     CloudPlan {
@@ -469,7 +493,8 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
  {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    connect::GCP_FIREWALL_WRITE_PERMS
+    CloudPoint::Firewall
+      .gcp_check_permissions()
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),

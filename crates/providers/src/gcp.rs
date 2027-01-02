@@ -355,6 +355,7 @@ impl Compute {
       bearer: field(&body, "access_token")?.to_owned(),
       http,
       api_base: None,
+      federation: false,
     })
   }
 }
@@ -362,6 +363,7 @@ impl Compute {
 #[derive(Clone)]
 pub struct Session {
   pub project: String,
+  pub federation: bool,
   bearer: String,
   http: Http,
   api_base: Option<String>,
@@ -385,6 +387,7 @@ impl Session {
       .map_err(|e| network(&e, false))?;
     Ok(Self {
       project: project.into(),
+      federation: true,
       bearer: bearer.into(),
       http,
       api_base: Some(base_url.trim_end_matches('/').to_owned()),
