@@ -158,34 +158,34 @@ impl TargetContext {
   ) -> ApiError {
     let mut suggested = Vec::<TargetAddr>::new();
     let mut seen = BTreeSet::<TargetAddr>::new();
-    let mut push = |addr: TargetAddr| {
+    let mut push = |out: &mut Vec<TargetAddr>, addr: TargetAddr| {
       if !self.closure.contains_key(&addr)
         && seen.insert(addr.clone())
       {
-        suggested.push(addr);
+        out.push(addr);
       }
     };
 
     for addr in &self.omitted_changes {
       if mentions_token(&err.message, &addr.name) {
-        push(addr.clone());
+        push(&mut suggested, addr.clone());
       }
     }
     for (kind, name) in world_resources(current, desired, false) {
       if mentions_token(&err.message, name) {
-        push(TargetAddr::new(kind, name));
+        push(&mut suggested, TargetAddr::new(kind, name));
       }
     }
     if suggested.is_empty() {
       for (kind, name) in world_resources(current, desired, true) {
         if mentions_token(&err.message, name) {
-          push(TargetAddr::new(kind, name));
+          push(&mut suggested, TargetAddr::new(kind, name));
         }
       }
     }
     if suggested.is_empty() && self.omitted_changes.len() <= 3 {
       for addr in &self.omitted_changes {
-        push(addr.clone());
+        push(&mut suggested, addr.clone());
       }
     }
     suggested.truncate(4);
