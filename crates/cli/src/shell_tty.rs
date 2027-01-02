@@ -1,5 +1,6 @@
 mod panes;
 mod picker;
+mod predict;
 
 use std::{
   collections::HashMap,
@@ -47,6 +48,9 @@ pub struct Args {
   /// 把键盘输入同步发送给所有分屏。
   #[arg(long)]
   sync: bool,
+  /// 关闭本地预测回显。若程序在同一轮静默关闭回显，预测可能短暂显示密码。
+  #[arg(long)]
+  no_predict: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,62 +90,63 @@ pub(crate) async fn run(
         .into(),
     );
   }
-  let work = async {
-    let user = if args.root {
-      Some("root")
-    } else {
-      args.user.as_deref()
-    };
-    if let Some(user) = user {
-      wharf_api_types::session::validate_user(user)?;
-    }
-    let c = Client::new(url.clone(), token.clone()).await?;
-    let choice = if picking {
-      picker::pick(&c, &args).await?
-    } else {
-      let status: Status = c
-        .get_timeout("/api/status?brief=1", CONNECT_TIMEOUT)
-        .await?;
-      named(&status, args.names)?
-    };
-    let (names, session) = match choice {
-      Choice::Service(name, component) => {
-        if args.session.is_some() || args.browser || user.is_some() {
-          return Err(
-            ApiError::invalid(
-              "服务终端不支持 --session、--user、--root 或 --browser",
-            )
-            .with_hint(format!("请运行 wharf service shell {name}"))
-            .into(),
-          );
-        }
-        return service(&c, &name, component.as_deref(), false).await;
+  let user = if args.root {
+    Some("root")
+  } else {
+    args.user.as_deref()
+  };
+  if let Some(user) = user {
+    wharf_api_types::session::validate_user(user)?;
+  }
+  let c = Client::new(url.clone(), token.clone()).await?;
+  let choice = if picking {
+    with_signals(picker::pick(&c, &args)).await?
+  } else {
+    let status: Status = c
+      .get_timeout("/api/status?brief=1", CONNECT_TIMEOUT)
+      .await?;
+    named(&status, args.names)?
+  };
+  let (names, session) = match choice {
+    Choice::Service(name, component) => {
+      if args.session.is_some() || args.browser || user.is_some() {
+        return Err(
+          ApiError::invalid(
+            "服务终端不支持 --session、--user、--root 或 --browser",
+          )
+          .with_hint(format!("请运行 wharf service shell {name}"))
+          .into(),
+        );
       }
-      Choice::Servers(names, session) => {
-        (names, session.or(args.session))
-      }
-    };
-    if names.len() > 1 {
-      return panes::open(
-        &names,
-        args.sync,
-        user,
-        c.base(),
-        token.as_deref().unwrap_or_default(),
+      return service_tty(
+        &c,
+        &name,
+        component.as_deref(),
+        !args.no_predict,
       )
       .await;
     }
-    let name = &names[0];
-    if args.browser {
-      return host_browser(url, name);
+    Choice::Servers(names, session) => {
+      (names, session.or(args.session))
     }
-    host(&c, url, name, session.as_deref(), user).await
   };
-  if picking {
-    with_signals(work).await
-  } else {
-    work.await
+  if names.len() > 1 {
+    return with_signals(panes::open(
+      &names,
+      args.sync,
+      args.no_predict,
+      user,
+      c.base(),
+      token.as_deref().unwrap_or_default(),
+    ))
+    .await;
   }
+  let name = &names[0];
+  if args.browser {
+    return host_browser(url, name);
+  }
+  host(&c, url, name, session.as_deref(), user, !args.no_predict)
+    .await
 }
 
 fn named(status: &Status, names: Vec<String>) -> CliResult<Choice> {
@@ -420,13 +425,14 @@ async fn host(
   server: &str,
   session: Option<&str>,
   user: Option<&str>,
+  predict: bool,
 ) -> CliResult<()> {
   let host = Host::new(c, server, session, user);
   eprintln!("正在连接 {}，按 Ctrl-C 取消…", picker::clean(server));
-  match host.connect().await {
+  match with_signals(async { Ok(host.connect().await) }).await? {
     Ok(ws) => {
       let _ = remember(server);
-      attach(ws, Some(host)).await
+      attach(ws, Some(host), predict).await
     }
     Err(HandshakeError::Http(403, e))
       if user.is_none() && session.is_none() =>
@@ -523,6 +529,15 @@ pub(crate) async fn service(
         .into(),
     );
   }
+  service_tty(c, name, component, true).await
+}
+
+async fn service_tty(
+  c: &Client,
+  name: &str,
+  component: Option<&str>,
+  predict: bool,
+) -> CliResult<()> {
   let (cols, rows) = size();
   let mut path = format!(
     "/api/services/{}/terminal?cols={cols}&rows={rows}",
@@ -531,9 +546,10 @@ pub(crate) async fn service(
   if let Some(component) = component {
     path.push_str(&format!("&service={}", seg(component)));
   }
-  let ws = connect(c, &path).await?;
+  let ws =
+    with_signals(async { Ok(connect(c, &path).await) }).await??;
   let _ = remember(&service_key(name, component));
-  attach(ws, None).await
+  attach(ws, None, predict).await
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<
@@ -638,35 +654,41 @@ fn rejected(status: u16, body: &[u8]) -> ApiError {
 async fn attach(
   mut ws: Ws,
   mut host: Option<Host<'_>>,
+  predict: bool,
 ) -> CliResult<()> {
   use std::os::fd::AsFd;
-  let session = async {
-    let terminal = std::io::stdin()
-      .as_fd()
-      .try_clone_to_owned()
-      .and_then(Terminal::open)
-      .map_err(anyhow::Error::from)?;
-    // SAFETY: Terminal 拥有稳定且保持打开的文件描述符。
-    let input = unsafe { AsyncFd::register(terminal) }
-      .map_err(anyhow::Error::from)?;
-    loop {
-      match pump(ws, &input, host.as_mut()).await? {
-        Some(0) => return Ok(()),
-        Some(code) => return Err(CliError::Exit(code)),
-        None => {}
-      }
-      let Some(host) = host.as_mut() else {
-        return Err(disconnected());
-      };
-      ws = reconnect(host, &input).await?;
+  let terminal = std::io::stdin()
+    .as_fd()
+    .try_clone_to_owned()
+    .and_then(Terminal::open)
+    .map_err(anyhow::Error::from)?;
+  // SAFETY: Terminal 拥有稳定且保持打开的文件描述符。
+  let input = unsafe { AsyncFd::register(terminal) }
+    .map_err(anyhow::Error::from)?;
+  loop {
+    let mut model = predict::Predict::default();
+    if predict {
+      model.resize(size());
     }
-  };
-  with_signals(session).await
+    let result =
+      with_signals(pump(ws, &input, host.as_mut(), &mut model)).await;
+    // 信号、错误和重连都先撤销，再允许断线提示写入终端。
+    write_prediction(&input, &mut model, None).await;
+    match result? {
+      Some(0) => return Ok(()),
+      Some(code) => return Err(CliError::Exit(code)),
+      None => {}
+    }
+    let Some(host) = host.as_mut() else {
+      return Err(disconnected());
+    };
+    ws = with_signals(reconnect(host, &input)).await?;
+  }
 }
 
-async fn with_signals(
-  session: impl Future<Output = CliResult<()>>,
-) -> CliResult<()> {
+async fn with_signals<T>(
+  session: impl Future<Output = CliResult<T>>,
+) -> CliResult<T> {
   let mut interrupt = unix::signal(SignalKind::interrupt())
     .map_err(anyhow::Error::from)?;
   let mut terminate = unix::signal(SignalKind::terminate())
@@ -745,8 +767,25 @@ async fn write_output(
   Ok(())
 }
 
-fn resize() -> Message {
-  let (cols, rows) = size();
+// 本地绘制失败只停用预测，远端数据的写入错误仍按原路径处理。
+async fn write_prediction(
+  input: &AsyncFd<Terminal>,
+  model: &mut predict::Predict,
+  typed: Option<(&[u8], Instant)>,
+) {
+  let out = match typed {
+    Some((keys, sent)) => model.update(keys, &[], sent),
+    None => model.clear().into(),
+  };
+  if write_output(input, libc::STDOUT_FILENO, &out)
+    .await
+    .is_err()
+  {
+    *model = predict::Predict::default();
+  }
+}
+
+fn resize((cols, rows): (u16, u16)) -> Message {
   Message::text(
     serde_json::json!({"cols":cols, "rows":rows}).to_string(),
   )
@@ -796,6 +835,7 @@ async fn pump(
   mut ws: Ws,
   input: &AsyncFd<Terminal>,
   mut host: Option<&mut Host<'_>>,
+  model: &mut predict::Predict,
 ) -> CliResult<Option<i32>> {
   let is_host = host.is_some();
   let mut resized = unix::signal(SignalKind::window_change())
@@ -810,15 +850,29 @@ async fn pump(
       .as_ref()
       .and_then(|h| h.retry_until)
       .map_or(idle, |end| end.min(idle));
+    let expires = model.deadline();
+    let mut typed = 0;
     let message = tokio::select! {
       got = read_input(input, &mut bytes) => {
         let got = got?;
         if !started && bytes[..got].contains(&3) {
           return Err(CliError::Exit(130));
         }
+        typed = got;
         Message::binary(bytes[..got].to_vec())
       }
-      _ = resized.recv() => resize(),
+      _ = resized.recv() => {
+        write_prediction(input, model, None).await;
+        let dimensions = size();
+        if model.active() {
+          model.resize(dimensions);
+        }
+        resize(dimensions)
+      }
+      _ = time::sleep_until(expires.unwrap_or(idle)), if expires.is_some() => {
+        write_prediction(input, model, None).await;
+        continue;
+      }
       _ = ping.tick(), if is_host => Message::Ping(Default::default()),
       _ = time::sleep_until(deadline), if is_host => return Ok(None),
       frame = ws.next() => {
@@ -833,7 +887,8 @@ async fn pump(
                 h.delay = Duration::from_secs(1);
               }
             }
-            write_output(input, libc::STDOUT_FILENO, &bytes).await?;
+            let out = model.update(&[], &bytes, Instant::now());
+            write_output(input, libc::STDOUT_FILENO, &out).await?;
           }
           Some(Ok(Message::Text(line))) => {
             if let Some(code) = exit_status(&line) {
@@ -855,10 +910,17 @@ async fn pump(
         continue;
       }
     };
-    let until = Instant::now() + WRITE_TIMEOUT;
+    let sent = Instant::now();
+    let until = sent + WRITE_TIMEOUT;
     let until = if is_host { until.min(deadline) } else { until };
     match time::timeout_at(until, ws.send(message)).await {
-      Ok(Ok(())) => {}
+      Ok(Ok(())) => {
+        // 先发送原始帧，不让当前按键等待本地绘制。
+        if typed != 0 {
+          let keys = Some((&bytes[..typed], sent));
+          write_prediction(input, model, keys).await;
+        }
+      }
       _ if is_host => return Ok(None),
       Ok(Err(error)) => {
         return Err(anyhow::Error::from(error).into());
@@ -895,7 +957,7 @@ async fn reconnect(
         Err(e) => return Err(CliError::from(e)),
       };
       if matches!(
-        time::timeout(WRITE_TIMEOUT, ws.send(resize())).await,
+        time::timeout(WRITE_TIMEOUT, ws.send(resize(size()))).await,
         Ok(Ok(()))
       ) {
         return Ok(ws);
@@ -1037,7 +1099,7 @@ async fn reconnect_discards_typing_and_sends_size_before_input() {
       tokio_tungstenite::accept_async(tcp).await.unwrap()
     };
     let mut ws = accept().await;
-    assert_eq!(ws.next().await.unwrap().unwrap(), resize());
+    assert_eq!(ws.next().await.unwrap().unwrap(), resize(size()));
     ws.send(Message::Pong(Default::default())).await.unwrap();
     ws.send(Message::text(ERROR)).await.unwrap();
     ws.close(Some(CloseFrame {
@@ -1048,7 +1110,7 @@ async fn reconnect_discards_typing_and_sends_size_before_input() {
     .unwrap();
 
     let mut ws = accept().await;
-    assert_eq!(ws.next().await.unwrap().unwrap(), resize());
+    assert_eq!(ws.next().await.unwrap().unwrap(), resize(size()));
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
       Message::binary(b"new".to_vec())
@@ -1071,8 +1133,9 @@ async fn reconnect_discards_typing_and_sends_size_before_input() {
     host.delay = Duration::from_nanos(1);
     let ws = reconnect(&mut host, &input).await.unwrap();
     let until = host.retry_until.unwrap();
+    let mut model = predict::Predict::default();
     assert_eq!(
-      pump(ws, &input, Some(&mut host)).await.unwrap(),
+      pump(ws, &input, Some(&mut host), &mut model).await.unwrap(),
       None
     );
     master.write_all(b"old").unwrap();
@@ -1081,15 +1144,17 @@ async fn reconnect_discards_typing_and_sends_size_before_input() {
     assert_eq!(host.delay, Duration::from_nanos(4));
     master.write_all(b"new").unwrap();
     assert_eq!(
-      pump(ws, &input, Some(&mut host)).await.unwrap(),
+      pump(ws, &input, Some(&mut host), &mut model).await.unwrap(),
       Some(0)
     );
     assert!(host.retry_until.is_none());
     assert_eq!(host.delay, Duration::from_secs(1));
 
     let ws = host.connect().await.map_err(CliError::from).unwrap();
-    assert!(matches!(pump(ws, &input, Some(&mut host)).await,
-      Err(CliError::Api(e)) if e.message == ERROR));
+    assert!(
+      matches!(pump(ws, &input, Some(&mut host), &mut model).await,
+      Err(CliError::Api(e)) if e.message == ERROR)
+    );
 
     host.retry_until = Some(Instant::now());
     host.delay = Duration::from_secs(15);

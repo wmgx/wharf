@@ -22,11 +22,12 @@ fn layout(
   exe: &str,
   names: &[String],
   sync: bool,
+  no_predict: bool,
   user: Option<&str>,
-  url: &str,
-  token: &str,
+  (url, token): (&str, &str),
 ) -> CliResult<String> {
   let exe = quote(exe)?;
+  let predict = if no_predict { " --no-predict" } else { "" };
   let user = match user {
     Some(user) => format!(" --user {}", quote(user)?),
     None => String::new(),
@@ -57,7 +58,7 @@ fn layout(
     };
     // 多个独立参数让 tmux 直接 exec，不经过 sh -c。
     commands.push(format!(
-      "{action} -t {target}{env} -- {exe} shell {name}{user}"
+      "{action} -t {target}{env} -- {exe} shell {name}{user}{predict}"
     ));
     commands.push(format!("select-pane -t {target} -T {name}"));
     if i != 0 {
@@ -83,6 +84,7 @@ fn layout(
 pub(super) async fn open(
   names: &[String],
   sync: bool,
+  no_predict: bool,
   user: Option<&str>,
   url: &str,
   token: &str,
@@ -101,7 +103,15 @@ pub(super) async fn open(
   let exe = exe
     .to_str()
     .ok_or_else(|| ApiError::invalid("wharf 路径不是 UTF-8"))?;
-  let script = layout(&target, exe, names, sync, user, url, token)?;
+  let script = layout(
+    &target,
+    exe,
+    names,
+    sync,
+    no_predict,
+    user,
+    (url, token),
+  )?;
   let mut tmux = Command::new("tmux");
   if inside {
     tmux.args(["new-window", "-n", &id]);
@@ -162,12 +172,13 @@ async fn tiled_panes_have_server_titles_and_sync() {
     "/bin/sh",
     &["s1".into(), "s2".into()],
     true,
+    true,
     Some("dev"),
-    "https://core.test",
-    "fixture'$value",
+    ("https://core.test", "fixture'$value"),
   )
   .unwrap();
   assert_eq!(script.matches("--user 'dev'").count(), 2);
+  assert_eq!(script.matches("--no-predict").count(), 2);
   assert!(script.contains("select-layout -t =fixture: tiled"));
   // 有 tmux 时用独立 socket 和等待输入的假终端，不接触现有会话。
   let dir = tempfile::tempdir().unwrap();
