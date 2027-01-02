@@ -2258,6 +2258,9 @@ pub enum TaskKind {
     env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hook: Option<String>,
+    /// 脚本任务 `/data` 持久目录的定时备份策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<crate::spec::BackupSpec>,
   },
   /// 宿主机命令，要服务器开了"命令执行"。
   Host { command: String },
@@ -3324,6 +3327,9 @@ pub struct SsoUserView {
   /// 当前活跃的浏览器登录会话数。
   #[serde(default)]
   pub active_sessions: u32,
+  /// 已注册的通行密钥数量。
+  #[serde(default)]
+  pub passkey_count: u32,
   pub created_at: DateTime<Utc>,
   pub updated_at: DateTime<Utc>,
 }
@@ -3386,6 +3392,54 @@ pub struct SsoUserRevokeResult {
   pub username: String,
   pub sessions_revoked: usize,
   pub refresh_tokens_revoked: usize,
+}
+
+/// 已注册的通行密钥（Passkey）元数据；只含公开标识与时间，不含私钥或密钥材料。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyView {
+  pub id: String,
+  pub name: String,
+  pub rp_id: String,
+  pub created_at: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_used_at: Option<i64>,
+}
+
+/// `POST /api/passkeys/register/begin` 请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyRegisterBeginRequest {
+  pub name: String,
+  pub password: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub code: String,
+}
+
+/// WebAuthn 注册或登录开始接口返回的一次性挑战与浏览器选项。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyChallengeResponse {
+  pub challenge_id: String,
+  pub options: serde_json::Value,
+}
+
+/// `PUT /api/passkeys/{id}` 重命名通行密钥的请求体。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyRenameRequest {
+  pub name: String,
+}
+
+/// `POST /api/passkeys/{id}/delete` 删除通行密钥的请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyDeleteRequest {
+  pub password: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub code: String,
+}
+
+/// 删除通行密钥的返回值。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PasskeyDeleteResult {
+  pub id: String,
+  pub name: String,
 }
 
 /// 门禁访问凭证；列表不包含明文或哈希。
@@ -3785,6 +3839,8 @@ pub struct TreeDependency {
   pub service: String,
   pub server: Option<String>,
   pub kind: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -4877,4 +4933,95 @@ pub struct OriginCertResponse {
   pub plan_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub plan: Option<crate::plan::Plan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreRekeyStatusView {
+  pub key_fingerprint: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_rotated_at: Option<DateTime<Utc>>,
+  pub has_previous_key: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_key_fingerprint: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_expires_at: Option<DateTime<Utc>>,
+  pub old_key_snapshots: usize,
+  pub backup_configured: bool,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreRekeyRequest {
+  #[serde(default)]
+  pub confirm: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub password: Option<crate::agent::OneTimeSecret>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub skip_snapshot: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub keep_prev_hours: Option<u16>,
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct CoreRekeyCounts {
+  pub secrets: usize,
+  pub secrets_prev: usize,
+  pub app_accounts: usize,
+  pub accounts: usize,
+  pub settings: usize,
+  pub admin_totp: usize,
+  pub sso_users_totp: usize,
+}
+
+impl CoreRekeyCounts {
+  pub fn total(&self) -> usize {
+    self.secrets
+      + self.secrets_prev
+      + self.app_accounts
+      + self.accounts
+      + self.settings
+      + self.admin_totp
+      + self.sso_users_totp
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreRekeyResult {
+  pub old_key_fingerprint: String,
+  pub new_key_fingerprint: String,
+  pub rotated_at: DateTime<Utc>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub snapshot_id: Option<String>,
+  pub reencrypted: CoreRekeyCounts,
+  pub total_reencrypted: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prev_expires_at: Option<DateTime<Utc>>,
+  pub backup_configured: bool,
+  pub next_steps: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreRekeyPurgeRequest {
+  #[serde(default)]
+  pub confirm: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub prune_old_snapshots: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreRekeyPurgeResult {
+  pub removed_prev_key: bool,
+  pub removed_snapshots: Vec<String>,
 }

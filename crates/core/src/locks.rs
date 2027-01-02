@@ -273,6 +273,22 @@ impl OpLocks {
     lock.lock_owned().await
   }
 
+  pub(crate) fn key_locked(
+    &self,
+    kind: &'static str,
+    name: &str,
+  ) -> bool {
+    let lock = {
+      let state =
+        self.state.lock().unwrap_or_else(|p| p.into_inner());
+      state
+        .keyed
+        .get(&(kind, name.to_owned()))
+        .and_then(Weak::upgrade)
+    };
+    lock.is_some_and(|m| m.try_lock().is_err())
+  }
+
   pub(crate) fn has_alert_windows(&self, now: i64) -> bool {
     self
       .state
@@ -331,6 +347,26 @@ impl OpLocks {
           matches!(spec, LockSpec::Global | LockSpec::HostFile(..))
         })
       })
+  }
+
+  /// 查询当前持有 `LockSpec::Backup(backup_key)` 的锁已预约的备份目标机。
+  pub(crate) fn reserved_backup_target(
+    &self,
+    backup_key: &str,
+  ) -> Option<String> {
+    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    state.held.values().find_map(|held| {
+      let matches = held.specs.iter().any(
+        |spec| matches!(spec, LockSpec::Backup(k) if k == backup_key),
+      );
+      if !matches {
+        return None;
+      }
+      held.specs.iter().find_map(|spec| match spec {
+        LockSpec::BackupTarget(target) => Some(target.clone()),
+        _ => None,
+      })
+    })
   }
 
   pub fn is_service_busy(&self, service: &str) -> bool {

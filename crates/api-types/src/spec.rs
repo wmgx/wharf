@@ -502,6 +502,9 @@ pub struct ServiceSpec {
   /// 主域名：服务有多个域名时优先展示的域名。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub primary_domain: Option<String>,
+  /// 显式声明的服务关联（目标服务名 → 备注），仅用于提示，不改变启停顺序，修改不重建容器。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub links: BTreeMap<String, String>,
 }
 
 #[derive(
@@ -657,6 +660,62 @@ pub fn validate_wait_for(
       }
       _ => {}
     }
+  }
+  Ok(())
+}
+
+pub const MAX_SERVICE_LINKS: usize = 64;
+pub const MAX_SERVICE_LINK_NOTE_CHARS: usize = 200;
+
+pub fn normalize_service_link_note(
+  raw: &str,
+) -> Result<String, crate::ApiError> {
+  let trimmed = raw.trim();
+  if trimmed.chars().any(char::is_control) {
+    return Err(
+      crate::ApiError::invalid("服务关联备注不能包含换行或控制字符")
+        .with_hint("请使用单行简短备注（最多 200 字）"),
+    );
+  }
+  if trimmed.chars().count() > MAX_SERVICE_LINK_NOTE_CHARS {
+    return Err(crate::ApiError::invalid(format!(
+      "服务关联备注最多 {MAX_SERVICE_LINK_NOTE_CHARS} 个字符"
+    )));
+  }
+  Ok(trimmed.to_string())
+}
+
+pub fn validate_service_links(
+  service: &str,
+  links: &BTreeMap<String, String>,
+) -> Result<(), crate::ApiError> {
+  if links.len() > MAX_SERVICE_LINKS {
+    return Err(crate::ApiError::invalid(format!(
+      "每个服务最多声明 {MAX_SERVICE_LINKS} 条服务关联"
+    )));
+  }
+  for (target, note) in links {
+    crate::validate_name("服务", target)?;
+    if !service.is_empty() && target == service {
+      return Err(
+        crate::ApiError::invalid(format!(
+          "服务 {service} 不能关联自己"
+        ))
+        .with_hint("填写其他服务名"),
+      );
+    }
+    normalize_service_link_note(note)?;
+  }
+  Ok(())
+}
+
+pub fn normalize_service_links(
+  service: &str,
+  links: &mut BTreeMap<String, String>,
+) -> Result<(), crate::ApiError> {
+  validate_service_links(service, links)?;
+  for note in links.values_mut() {
+    *note = normalize_service_link_note(note)?;
   }
   Ok(())
 }
@@ -1795,6 +1854,9 @@ pub struct RouteSpec {
   /// 网关级 API 令牌代换（OIDC Bearer），与 `sso`、`auth` 互斥。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub oidc_bearer: Option<OidcBearerSpec>,
+  /// 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub inject: Option<RouteInjectSpec>,
   /// 服务已下线：不绑定服务或上游，保留路由与 DNS，返回 410 已下线页。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub offline: bool,
@@ -1839,6 +1901,7 @@ impl RouteSpec {
       || !self.well_known.is_empty()
       || self.cors.is_some()
       || self.oidc_bearer.is_some()
+      || self.inject.is_some()
       || self.offline_page.is_some()
       || self
         .paths
@@ -1868,6 +1931,11 @@ impl RouteSpec {
   /// 是否需要在网关上渲染 `wharf_sso`（含管理员门禁或临时分享密码/限次门禁）。
   pub fn uses_gate(&self) -> bool {
     self.sso.is_some() || self.uses_share_gate()
+  }
+
+  /// 是否开启了仅已过门禁用户可见的网页脚本注入（需要门禁公钥和吊销上下文）。
+  pub fn uses_inject_auth(&self) -> bool {
+    self.inject.as_ref().is_some_and(|i| i.auth_only)
   }
 }
 
@@ -1971,6 +2039,28 @@ pub struct OidcBearerSpec {
   /// 允许已有非 JWT 凭证（如 `sk-...`）原样透传到上游，不影响老客户端。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub passthrough: bool,
+}
+
+/// 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct RouteInjectSpec {
+  /// 要注入的 JavaScript 代码，禁止包含密钥或应用账号占位符。
+  pub js: String,
+  /// 仅对匹配路径前缀的 HTML 生效；为空时全站生效。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  /// 公开站点仅对已过门禁（持有有效 `wharf_gate`/`wharf_gate_rt`）的用户注入，脚本端点同步验签。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub auth_only: bool,
 }
 
 /// 删除服务时，指向该服务的路由去向。
@@ -2793,5 +2883,38 @@ mod auto_update_policy_tests {
     assert!(serialized.get("auto_update_policy").is_none());
     assert!(serialized.get("auto_update_allow_stateful").is_none());
     assert!(serialized.get("auto_update_backup").is_none());
+    assert!(serialized.get("links").is_none());
+  }
+
+  #[test]
+  fn service_links_validation_allows_cycles_and_rejects_self_or_control_chars()
+   {
+    let mut a: ServiceSpec =
+      serde_json::from_value(serde_json::json!({
+        "server": "s1",
+        "source": { "image": "fixture:1" },
+        "links": { "b": "  面板 SQLite 上游  " }
+      }))
+      .unwrap();
+    let b: ServiceSpec = serde_json::from_value(serde_json::json!({
+      "server": "s1",
+      "source": { "image": "fixture:1" },
+      "links": { "a": "回调通知" }
+    }))
+    .unwrap();
+    normalize_service_links("a", &mut a.links).unwrap();
+    assert_eq!(a.links["b"], "面板 SQLite 上游");
+    // 声明式关联允许循环，不影响启动依赖环校验。
+    validate_service_dependencies([("a", &a), ("b", &b)]).unwrap();
+
+    // 拒绝自关联与换行控制字符。
+    let self_link =
+      BTreeMap::from([("a".to_string(), "self".to_string())]);
+    assert!(validate_service_links("a", &self_link).is_err());
+    let newline = BTreeMap::from([(
+      "b".to_string(),
+      "第一行\n第二行".to_string(),
+    )]);
+    assert!(validate_service_links("a", &newline).is_err());
   }
 }

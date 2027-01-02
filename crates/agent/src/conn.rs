@@ -399,6 +399,9 @@ async fn handshake(
     forward_target_v1: true,
     egress_v2: true,
     plan_preflight_v1: true,
+    task_data_files: true,
+    task_data_sync: true,
+    task_data_backup: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

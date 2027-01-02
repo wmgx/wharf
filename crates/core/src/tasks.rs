@@ -68,6 +68,7 @@ static RUNNING: LazyLock<Mutex<HashMap<String, ActiveRun>>> =
 struct ActiveRun {
   id: i64,
   cancel: CancellationToken,
+  reason: Option<&'static str>,
 }
 
 static HOOKS: LazyLock<Mutex<crate::notify_keys::RequestLimit>> =
@@ -141,6 +142,20 @@ pub(crate) struct RunGuard {
 
 impl RunGuard {
   fn acquire(name: &str) -> Option<Self> {
+    Self::acquire_with_reason(name, None)
+  }
+
+  pub(crate) fn acquire_for(
+    name: &str,
+    reason: &'static str,
+  ) -> Option<Self> {
+    Self::acquire_with_reason(name, Some(reason))
+  }
+
+  fn acquire_with_reason(
+    name: &str,
+    reason: Option<&'static str>,
+  ) -> Option<Self> {
     let mut running =
       RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let std::collections::hash_map::Entry::Vacant(slot) =
@@ -152,6 +167,7 @@ impl RunGuard {
     slot.insert(ActiveRun {
       id: 0,
       cancel: cancel.clone(),
+      reason,
     });
     Some(Self {
       name: name.into(),
@@ -171,6 +187,13 @@ impl Drop for RunGuard {
   fn drop(&mut self) {
     release(&self.name);
   }
+}
+
+pub(crate) fn is_running(name: &str) -> bool {
+  RUNNING
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .contains_key(name)
 }
 
 const MAX_RETRY_WINDOW_MINS: i64 = 15;
@@ -564,6 +587,27 @@ async fn load_one_row(
     .await
 }
 
+pub(crate) fn load_one_with_version_in(
+  c: &rusqlite::Connection,
+  name: &str,
+) -> Result<Option<(TaskSpec, u64, i64)>, ApiError> {
+  let row: Option<(String, i64, i64)> = c
+    .query_row(
+      "SELECT spec, version, created_at FROM tasks WHERE name = ?1",
+      [name],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(sql_err)?;
+  row
+    .map(|(raw, ver, created_at)| {
+      let spec: TaskSpec =
+        serde_json::from_str(&raw).map_err(db::json_err)?;
+      Ok((spec, ver as u64, created_at))
+    })
+    .transpose()
+}
+
 async fn load_one(
   state: &AppState,
   name: &str,
@@ -647,6 +691,12 @@ fn run_service<'s>(
   ))
 }
 
+fn same_except_server(a: &TaskSpec, b: &TaskSpec) -> bool {
+  let mut rhs = b.clone();
+  rhs.server.clone_from(&a.server);
+  *a == rhs
+}
+
 async fn start_with_guard(
   state: &Arc<AppState>,
   name: &str,
@@ -656,6 +706,66 @@ async fn start_with_guard(
   guard: Option<RunGuard>,
   mut request: RunTaskRequest,
 ) -> Result<(i64, bool), ApiError> {
+  let spec = if guard.is_some() {
+    let latest = load_one_row(state, name).await?.map(|(_, s, _)| s);
+    match trigger {
+      "schedule" | "catch_up" => {
+        let Some(latest) = latest else {
+          return Ok((0, true));
+        };
+        if !latest.enabled
+          || matches!(latest.how, TaskKind::Ping { .. })
+        {
+          return Ok((0, true));
+        }
+        latest
+      }
+      "hook" => {
+        let expected = task_token(&spec);
+        let Some(latest) = latest.filter(|fresh| {
+          fresh.enabled
+            && matches!(
+              (&fresh.how, expected),
+              (TaskKind::Script { hook: Some(t), .. }, Some(old))
+                if !t.is_empty() && constant_time_eq(t, old)
+            )
+        }) else {
+          return Err(ApiError::not_found("触发地址无效"));
+        };
+        if !same_except_server(&spec, &latest) {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "任务配置已变更，请重试",
+          ));
+        }
+        latest
+      }
+      "manual" => {
+        let Some(latest) = latest else {
+          return Err(
+            ApiError::not_found(format!("没有定时任务 {name}"))
+              .with_hint("wharf ops task ls"),
+          );
+        };
+        if !same_except_server(&spec, &latest)
+          || (latest.server != spec.server
+            && crate::host_access::assess(
+              crate::host_access::HostTarget::Task(&latest),
+            )
+            .required)
+        {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "任务配置已变更，请重试",
+          ));
+        }
+        latest
+      }
+      _ => latest.unwrap_or(spec),
+    }
+  } else {
+    spec
+  };
   let snap = snapshot::load(&state.db).await?;
   let service = run_service(&spec, &snap);
   let action = matches!(spec.how, TaskKind::Action { .. });
@@ -688,7 +798,13 @@ async fn start_with_guard(
     );
   }
   let skip = if guard.is_none() {
-    Some("上一次还没跑完".to_string())
+    let reason = RUNNING
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(name)
+      .and_then(|run| run.reason)
+      .unwrap_or("上一次还没跑完");
+    Some(reason.to_string())
   } else {
     target.as_ref().err().cloned()
   };
@@ -1973,7 +2089,7 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
     })
     .await
     .unwrap_or_default();
-  rows
+  let mut out: Vec<Issue> = rows
     .into_iter()
     .map(|(n, s)| Issue {
       code: "task_failed".into(),
@@ -1987,7 +2103,9 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
       ack: None,
       alert: None,
     })
-    .collect()
+    .collect();
+  out.extend(data_backup::issues(state).await);
+  out
 }
 
 /// 控制面启动时把上次没跑完的记录标成中断。
@@ -2182,8 +2300,30 @@ fn validate(
       image,
       deps,
       runtime,
+      backup,
       ..
-    } => validate_script(*runtime, code, deps, image.as_deref())?,
+    } => {
+      validate_script(*runtime, code, deps, image.as_deref())?;
+      if let Some(backup) = backup {
+        if !snap.world.servers.contains_key(&backup.to) {
+          return Err(crate::world::server_not_found(&backup.to));
+        }
+        if backup.to == spec.server {
+          return Err(
+            ApiError::invalid(
+              "备份目标服务器不能与任务执行服务器相同",
+            )
+            .with_hint("请先修改备份目标服务器或关闭备份"),
+          );
+        }
+        wharf_api_types::backup::validate_backup_excludes(
+          &backup.exclude,
+        )?;
+        if let Some(retention) = backup.retention {
+          wharf_api_types::backup::validate_retention(retention)?;
+        }
+      }
+    }
     TaskKind::Container { image, mounts, .. } => {
       if blank(image) {
         return Err(ApiError::invalid("镜像不能为空"));
@@ -2370,6 +2510,9 @@ pub struct TaskQuery {
 }
 
 pub(crate) mod artifacts;
+pub(crate) mod data_backup;
+pub(crate) mod data_files;
+pub(crate) mod data_move;
 #[path = "tasks/read.rs"]
 mod read;
 use read::build_views;
@@ -2419,6 +2562,64 @@ pub struct PutTaskQuery {
   rotate_token: bool,
 }
 
+fn needs_task_data_lock(
+  old: Option<&TaskSpec>,
+  new: &TaskSpec,
+) -> bool {
+  let new_script = matches!(new.how, TaskKind::Script { .. });
+  match old {
+    None => new_script,
+    Some(old) => {
+      let old_script = matches!(old.how, TaskKind::Script { .. });
+      let old_backup_to =
+        data_backup::script_backup(old).map(|b| b.to.as_str());
+      let new_backup_to =
+        data_backup::script_backup(new).map(|b| b.to.as_str());
+      (old_script
+        && (!new_script
+          || old.server != new.server
+          || old_backup_to != new_backup_to))
+        || (!old_script && new_script)
+    }
+  }
+}
+
+fn task_data_basis(
+  spec: Option<&TaskSpec>,
+) -> Option<(bool, &str, Option<&str>)> {
+  spec.map(|s| {
+    (
+      matches!(s.how, TaskKind::Script { .. }),
+      s.server.as_str(),
+      data_backup::script_backup(s).map(|b| b.to.as_str()),
+    )
+  })
+}
+
+fn reject_script_server_switch(
+  name: &str,
+  old: Option<&TaskSpec>,
+  new: &TaskSpec,
+) -> Result<(), ApiError> {
+  if let Some(old) = old
+    && matches!(old.how, TaskKind::Script { .. })
+    && old.server != new.server
+  {
+    let cmd =
+      format!("wharf ops task set {name} --server {}", new.server);
+    return Err(
+      ApiError::invalid(format!(
+        "脚本任务 {name} 更换执行服务器请走迁移计划，不能直接修改 server"
+      ))
+      .with_hint(format!(
+        "执行：{cmd}（跳过迁移 /data 可加 --no-migrate-data）"
+      ))
+      .suggest(cmd),
+    );
+  }
+  Ok(())
+}
+
 /// `PUT /api/tasks/{name}`：新建或修改。
 pub async fn put(
   State(s): State<Arc<AppState>>,
@@ -2435,6 +2636,7 @@ pub async fn put(
     fields.entry("timeout_secs").or_insert_with(|| 30.into());
   }
   let keep_notify_after = body.get("notify_after").is_none();
+  let keep_backup = body.get("backup").is_none();
   let mut spec: TaskSpec =
     serde_json::from_value(body).map_err(|e| {
       if action {
@@ -2460,6 +2662,14 @@ pub async fn put(
   check_action_write(&auth, &spec, &snap.world)?;
   let previous =
     load_one_row(&s, &name).await?.map(|(_, spec, _)| spec);
+  if keep_backup
+    && let TaskKind::Script { backup, .. } = &mut spec.how
+  {
+    *backup = previous
+      .as_ref()
+      .and_then(data_backup::script_backup)
+      .cloned();
+  }
   if let Some(old) = &previous {
     need_change_perm(
       &auth,
@@ -2469,6 +2679,7 @@ pub async fn put(
     )?;
     check_action_write(&auth, old, &snap.world)?;
   }
+  reject_script_server_switch(&name, previous.as_ref(), &spec)?;
   let admin = auth.has(Perm::Admin);
   let guarded = action
     || previous
@@ -2515,7 +2726,19 @@ pub async fn put(
       )
     })
     .transpose()?;
+  let lock_data = needs_task_data_lock(previous.as_ref(), &spec);
+  let _data_lock = if lock_data {
+    Some(s.locks.acquire(
+      crate::locks::LockSpec::apply([format!(
+        "{TASK_DATA_PREFIX}{name}"
+      )]),
+      "保存定时任务",
+    )?)
+  } else {
+    None
+  };
   let old_cli = crate::api::cli_api(&headers) == Some(2);
+  let task_name_for_cooldown = name.clone();
   let result = s.db.call(move |c| {
     let mut spec = spec;
     crate::task_runtimes::validate_task(c,&spec.how)?;
@@ -2524,6 +2747,17 @@ pub async fn put(
     )?;
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
+    if keep_backup
+      && let TaskKind::Script { backup, .. } = &mut spec.how
+    {
+      *backup = old.and_then(data_backup::script_backup).cloned();
+    }
+    reject_script_server_switch(&name, old, &spec)?;
+    if (lock_data || needs_task_data_lock(old, &spec))
+      && task_data_basis(old) != task_data_basis(previous.as_ref())
+    {
+      return Err(ApiError::new(ErrorCode::Conflict, "任务配置已变更"));
+    }
     let _guard = if guarded || old.is_some_and(|s| matches!(s.how, TaskKind::Action { .. })) {
       if previous.as_ref() != old {
         return Err(ApiError::new(ErrorCode::Conflict,"任务配置已变更"));
@@ -2542,17 +2776,7 @@ pub async fn put(
     {
       return Err(crate::api::old_cli_runtime_options());
     }
-    let mut warnings = Vec::new();
-    if let Some(old) = old
-      && matches!(old.how, TaskKind::Script { .. })
-      && matches!(spec.how, TaskKind::Script { .. })
-      && old.server != spec.server
-    {
-      warnings.push(format!(
-        "任务已从 {} 改到 {}，旧服务器上的持久化数据 /srv/{TASK_DATA_PREFIX}{name} 不会自动迁移",
-        old.server, spec.server
-      ));
-    }
+    let warnings = Vec::new();
     if query.rotate_token {
       rotate_task_token(&mut spec.how)?;
     }
@@ -2579,9 +2803,21 @@ pub async fn put(
     let tx = c.transaction().map_err(sql_err)?;
     tx.execute(
       "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
-       ON CONFLICT (name) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at",
+       ON CONFLICT (name) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at, version = tasks.version + 1",
       params![name, text, now_ms()],
     ).map_err(sql_err)?;
+    if matches!(spec.how, TaskKind::Script { .. })
+      && old.is_none_or(|o| {
+        !matches!(o.how, TaskKind::Script { .. })
+          || o.server != spec.server
+      })
+    {
+      tx.execute(
+        "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",
+        params![format!("{TASK_DATA_PREFIX}{name}"), spec.server],
+      )
+      .map_err(sql_err)?;
+    }
     if !spec.enabled || !spec.notify {
       crate::db::set_setting(&tx, &task_notice_key(&name), None)?;
     }
@@ -2592,6 +2828,11 @@ pub async fn put(
     index_hooks(&load_rows(c)?);
     Ok(TaskPutResult { spec, warnings })
   }).await?;
+  if lock_data {
+    data_backup::clear_scheduled_cooldown_task(
+      &task_name_for_cooldown,
+    );
+  }
   crate::log_redact::refresh(&s.db).await;
   Ok(Json(result))
 }
@@ -2634,6 +2875,8 @@ pub(crate) fn forget(
   })?;
   c.execute("DELETE FROM tasks WHERE name = ?1", [name])
     .map_err(sql_err)?;
+  data_backup::delete_http_secrets_in_tx(c, name)?;
+  data_backup::clear_scheduled_cooldown_task(name);
   crate::db::set_setting(c, &task_notice_key(name), None)?;
   crate::db::set_setting(c, &task_output_hash_key(name), None)?;
   Ok(guard)
@@ -2655,9 +2898,30 @@ pub async fn remove(
     crate::join::core_server_of(&snap).as_deref(),
   )?;
   require_confirm_task_data(&auth, &name, &spec, q.data)?;
+  let is_script = matches!(spec.how, TaskKind::Script { .. });
+  let _data_lock = if is_script {
+    Some(s.locks.acquire(
+      crate::locks::LockSpec::apply([format!(
+        "{TASK_DATA_PREFIX}{name}"
+      )]),
+      "删除定时任务",
+    )?)
+  } else {
+    None
+  };
   let _guard = RunGuard::acquire(&name).ok_or_else(|| {
     ApiError::new(ErrorCode::Busy, "任务仍在运行，结束后再删除")
   })?;
+  if is_script {
+    let fresh = load_one(&s, &name).await?;
+    if fresh.server != spec.server
+      || !matches!(fresh.how, TaskKind::Script { .. })
+    {
+      return Err(
+        ApiError::new(ErrorCode::Conflict, "任务配置已变更").into(),
+      );
+    }
+  }
   if matches!(spec.how, TaskKind::Action { .. })
     && load_one(&s, &name).await? != spec
   {
@@ -2666,7 +2930,7 @@ pub async fn remove(
     );
   }
   // 先在持锁期间完成远端持久化目录删除，失败时保留数据库记录以便用户重试。
-  if q.data && matches!(spec.how, TaskKind::Script { .. }) {
+  if q.data && is_script {
     let result: wharf_api_types::agent::RemoveDataResult = s
       .hub
       .call(
@@ -2684,6 +2948,7 @@ pub async fn remove(
     }
   }
   let task_name = name.clone();
+  let task_server = spec.server.clone();
   let mut servers: std::collections::BTreeSet<String> = s.db.call(move |c| {
     let tx = c.transaction().map_err(sql_err)?;
     let servers = {
@@ -2694,6 +2959,16 @@ pub async fn remove(
     };
     tx.execute("DELETE FROM tasks WHERE name = ?1", params![name]).map_err(sql_err)?;
     tx.execute("DELETE FROM task_runs WHERE task = ?1", params![name]).map_err(sql_err)?;
+    if is_script {
+      data_backup::delete_http_secrets_in_tx(&tx, &name)?;
+    }
+    if q.data && is_script {
+      tx.execute(
+        "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",
+        params![format!("{TASK_DATA_PREFIX}{name}"), task_server],
+      )
+      .map_err(sql_err)?;
+    }
     crate::db::set_setting(&tx, &task_notice_key(&name), None)?;
     crate::db::set_setting(&tx, &task_output_hash_key(&name), None)?;
     tx.commit().map_err(sql_err)?;
@@ -2701,6 +2976,7 @@ pub async fn remove(
     Ok(servers)
   }).await?;
   servers.insert(spec.server.clone());
+  data_backup::clear_scheduled_cooldown_task(&task_name);
   artifacts::prune(&s, &task_name, &servers).await;
   crate::log_redact::refresh(&s.db).await;
   Ok(Json(serde_json::json!({ "ok": true })))
@@ -4208,7 +4484,7 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
     })
   };
 
-  // 2. 新建脚本任务无告警；更换服务器后返回持久化数据不自动迁移告警，且兼容旧 TaskSpec 反序列化
+  // 2. 新建脚本任务无告警；直接 PUT 更换脚本任务服务器应返回 400 并给出可照抄命令
   let Json(created) = put(
     State(state.clone()),
     admin(),
@@ -4222,8 +4498,12 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   .await
   .unwrap();
   assert!(created.warnings.is_empty());
+  let compat: TaskSpec =
+    serde_json::from_value(serde_json::to_value(&created).unwrap())
+      .unwrap();
+  assert_eq!(compat.server, "s1");
 
-  let Json(moved) = put(
+  let move_err = put(
     State(state.clone()),
     admin(),
     Path("job".into()),
@@ -4234,21 +4514,18 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
     Json(script_spec("s2")),
   )
   .await
-  .unwrap();
-  assert_eq!(moved.warnings.len(), 1);
-  assert!(moved.warnings[0].contains("s1"));
-  assert!(moved.warnings[0].contains("s2"));
+  .unwrap_err()
+  .0;
+  assert_eq!(move_err.code, ErrorCode::InvalidInput);
   assert!(
-    moved.warnings[0]
-      .contains(&format!("/srv/{TASK_DATA_PREFIX}job"))
+    move_err
+      .suggest
+      .iter()
+      .any(|cmd| cmd == "wharf ops task set job --server s2")
   );
-  let compat: TaskSpec =
-    serde_json::from_value(serde_json::to_value(&moved).unwrap())
-      .unwrap();
-  assert_eq!(compat.server, "s2");
 
   // 3. remove --data 先删远端再删库：远端被占用或失败时保留数据库记录，可重试成功
-  state.hub.mock_safe_delete_agent("s2", |op| match op {
+  state.hub.mock_safe_delete_agent("s1", |op| match op {
     AgentOp::RemoveData { service } => {
       assert_eq!(service, format!("{TASK_DATA_PREFIX}job"));
       Ok(serde_json::json!({
@@ -4274,7 +4551,7 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   );
   assert!(load_one(&state, "job").await.is_ok());
 
-  state.hub.mock_safe_delete_agent("s2", |op| match op {
+  state.hub.mock_safe_delete_agent("s1", |op| match op {
     AgentOp::RemoveData { .. } => Ok(serde_json::json!({
       "removed": true,
       "blocked_by": []
@@ -4293,6 +4570,165 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
 }
 
 #[tokio::test]
+async fn task_file_write_lock_blocks_remove_and_server_switch_not_ordinary_edit()
+ {
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      for srv in ["s1", "s2"] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: srv.into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let admin = || Auth {
+    name: "admin".into(),
+    perms: Perm::ALL.into_iter().collect(),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: true,
+  };
+  let script_spec = |server: &str, code: &str| {
+    serde_json::json!({
+      "server": server,
+      "schedule": "0 * * * *",
+      "kind": "script",
+      "runtime": "shell",
+      "code": code
+    })
+  };
+  let _ = put(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s1", "echo v1")),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+  let mut started_tx = Some(started_tx);
+  state.hub.mock_agent("s1", false, move |op| {
+    let AgentOp::TaskFiles {
+      task,
+      file_op: wharf_api_types::agent::TaskFilesOp::Write { .. },
+    } = op
+    else {
+      panic!("意外请求：{op:?}");
+    };
+    assert_eq!(task, "lock-job");
+    if let Some(tx) = started_tx.take() {
+      let _ = tx.send(());
+    }
+    Ok(serde_json::Value::Null)
+  });
+  state.hub.enable_mock_task_data_files("s1");
+
+  let (body_tx, body_rx) = tokio::sync::mpsc::channel::<
+    Result<axum::body::Bytes, std::io::Error>,
+  >(2);
+  let stream =
+    futures_util::stream::unfold(body_rx, |mut rx| async move {
+      rx.recv().await.map(|item| (item, rx))
+    });
+  let upload_task = tokio::spawn(data_files::upload(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(crate::files_api::FileQuery {
+      path: "seed.bin".into(),
+    }),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Body::from_stream(stream),
+  ));
+  body_tx
+    .send(Ok(axum::body::Bytes::from(vec![
+      b'a';
+      wharf_api_types::agent::FILE_CHUNK
+        as usize
+        + 1
+    ])))
+    .await
+    .unwrap();
+  started_rx.await.unwrap();
+
+  // 文件写入持锁期间，删除任务与切换服务器均返回 Busy。
+  let rm_err = remove(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(RemoveQuery { data: true }),
+  )
+  .await
+  .unwrap_err()
+  .0;
+  assert_eq!(rm_err.code, ErrorCode::Busy);
+
+  let kind_err = put(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(serde_json::json!({
+      "server": "s1",
+      "schedule": "0 * * * *",
+      "kind": "host",
+      "command": "true"
+    })),
+  )
+  .await
+  .unwrap_err()
+  .0;
+  assert_eq!(kind_err.code, ErrorCode::Busy);
+
+  // 普通编辑（同服务器脚本代码修改）不加锁，不受影响。
+  let Json(edited) = put(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s1", "echo v2")),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  assert!(matches!(
+    edited.spec.how,
+    TaskKind::Script { ref code, .. } if code == "echo v2"
+  ));
+
+  drop(body_tx);
+  let Json(done) =
+    upload_task.await.unwrap().map_err(|e| e.0).unwrap();
+  assert_eq!(
+    done["size"],
+    wharf_api_types::agent::FILE_CHUNK as usize + 1
+  );
+}
+
+#[tokio::test]
 async fn interrupted_write_is_unknown_and_not_replayed() {
   let state = crate::rules::tests::test_state();
   let due = minute_floor(Utc::now());
@@ -4305,7 +4741,7 @@ async fn interrupted_write_is_unknown_and_not_replayed() {
         "schedule":"* * * * *","notify":false,"timeout_secs":30
       });
       c.execute(
-        "INSERT INTO tasks VALUES ('sync-fixture',?1,0,0)",
+        "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES ('sync-fixture',?1,0,0)",
         [spec.to_string()],
       )
       .map_err(sql_err)?;

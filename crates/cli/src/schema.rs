@@ -24,6 +24,13 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("preflight_finding", schema_for!(plan::PreflightFinding)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
+    (
+      "wharf_manifest",
+      schema_for!(crate::commands::up::WharfManifest),
+    ),
+    ("up_preview", schema_for!(crate::commands::up::UpPreview)),
+    ("up_run", schema_for!(crate::commands::up::UpRun)),
+    ("up_init", schema_for!(crate::commands::up::UpInitResult)),
     ("run", schema_for!(plan::Run)),
     ("status", schema_for!(view::Status)),
     ("summary", schema_for!(view::SummaryView)),
@@ -172,6 +179,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ),
     ("gateway_view", schema_for!(view::GatewayView)),
     ("route_view", schema_for!(view::RouteView)),
+    (
+      "route_explain",
+      schema_for!(wharf_api_types::route_explain::RouteExplainView),
+    ),
     ("ip_ban", schema_for!(view::IpBanView)),
     ("ip_ban_created", schema_for!(view::IpBanCreateResult)),
     ("allow_lease", schema_for!(view::AllowLeaseView)),
@@ -182,6 +193,11 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("gate_pass", schema_for!(view::GatePassView)),
     ("gate_pass_created", schema_for!(view::GatePassCreated)),
     ("doctor", schema_for!(view::DoctorReport)),
+    ("verify", schema_for!(wharf_api_types::verify::VerifyReport)),
+    (
+      "verify_request",
+      schema_for!(wharf_api_types::verify::VerifyRequest),
+    ),
     ("network", schema_for!(view::NetworkView)),
     ("data", schema_for!(view::DataView)),
     ("data_cleanup", schema_for!(view::DataCleanupView)),
@@ -258,12 +274,17 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "service_env_sync",
       schema_for!(crate::env_sync::SyncResponse),
     ),
+    (
+      "service_link",
+      schema_for!(crate::commands::service_link::ServiceLinkEntry),
+    ),
     ("config", schema_for!(view::ConfigItemView)),
     ("service_defaults", schema_for!(spec::ServiceDefaults)),
     ("ref_report", schema_for!(view::RefReport)),
     ("tree", schema_for!(view::TreeView)),
     ("search", schema_for!(view::SearchResponse)),
     ("lint", schema_for!(view::LintReport)),
+    ("waste", schema_for!(wharf_api_types::waste::WasteReport)),
     ("task_artifacts", schema_for!(view::TaskArtifactsView)),
     (
       "missing_ref",
@@ -306,6 +327,9 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("audit", schema_for!(view::AuditEntry)),
     ("core_snapshots", schema_for!(view::CoreSnapshotsView)),
     ("core_key", schema_for!(view::CoreKeyView)),
+    ("core_rekey_status", schema_for!(view::CoreRekeyStatusView)),
+    ("core_rekey_result", schema_for!(view::CoreRekeyResult)),
+    ("core_rekey_purge", schema_for!(view::CoreRekeyPurgeResult)),
     ("core_status", schema_for!(view::CoreStatusView)),
     ("schedule", schema_for!(view::ScheduleView)),
     ("oidc", schema_for!(view::OidcView)),
@@ -317,6 +341,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("sso_test_all", schema_for!(view::SsoTestAllResult)),
     ("sso_keys", schema_for!(view::SsoKeysStatusView)),
     ("sso_rotate_keys", schema_for!(view::SsoRotateKeysResult)),
+    ("passkeys", schema_for!(Vec<view::PasskeyView>)),
+    ("passkey_delete", schema_for!(view::PasskeyDeleteResult)),
     ("timeline", schema_for!(view::Timeline)),
     ("pull_code", schema_for!(crate::deploy::PullCodeResult)),
     ("deploy_hook", schema_for!(view::DeployHookView)),
@@ -391,6 +417,14 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     (
       "undo_list",
       schema_for!(Vec<wharf_api_types::exec_guard::UndoStatusView>),
+    ),
+    (
+      "config_diff",
+      schema_for!(wharf_api_types::diff::ConfigDiffView),
+    ),
+    (
+      "service_file_diff",
+      schema_for!(wharf_api_types::diff::ServiceFileDiffView),
     ),
     (
       "lock_queue",
@@ -498,6 +532,8 @@ fn command_output_schema(
         | "wharf service list"
         | "wharf service files"
         | "wharf service files ls"
+        | "wharf service link"
+        | "wharf service link list"
         | "wharf service history"
         | "wharf service sessions"
         | "wharf gateway list"
@@ -507,6 +543,8 @@ fn command_output_schema(
         | "wharf ops notify list"
         | "wharf ops task ls"
         | "wharf ops task logs"
+        | "wharf ops task files"
+        | "wharf ops task files ls"
         | "wharf ops token list"
         | "wharf network edge list"
         | "wharf network edge quota"
@@ -663,6 +701,19 @@ mod tests {
         .iter()
         .any(|row| row["path"] == "handoffs[].summary")
     );
+    let waste_schema = serde_json::to_value(&all["waste"]).unwrap();
+    let waste_paths = super::paths(&waste_schema);
+    for expected in [
+      "items[].command",
+      "items[].evidence",
+      "insufficient[].reason",
+      "source_errors[].message",
+    ] {
+      assert!(
+        waste_paths.iter().any(|row| row["path"] == expected),
+        "缺少 waste schema 路径：{expected}"
+      );
+    }
   }
 
   #[test]

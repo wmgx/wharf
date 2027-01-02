@@ -36,6 +36,8 @@ pub(super) enum PlanInput {
   Cloud(wharf_api_types::cloud::CloudPlan),
   ForceRemove(crate::force_remove::Request),
   Protected(wharf_api_types::protection::ProtectionPlan),
+  TaskMove(Box<wharf_api_types::plan::TaskMovePlan>),
+  TaskRestore(wharf_api_types::plan::TaskRestorePlan),
   Standard(Box<PlanRequest>),
 }
 
@@ -103,6 +105,45 @@ pub(super) async fn make_plan(
       }
       return Ok(Json(plan));
     }
+    PlanInput::TaskMove(req) => {
+      if query.preview_secrets.is_some() {
+        return Err(
+          ApiError::invalid("任务换机迁移不支持密钥预览").into(),
+        );
+      }
+      let task_name = req.task.clone();
+      let mut planned =
+        crate::tasks::data_move::plan(&s, &auth, *req).await?;
+      planner::save(&s, &planned).await?;
+      audit.set_detail(format!(
+        "plan={} 迁移定时任务 {task_name}",
+        planned.plan.plan_id,
+      ));
+      if query.brief() {
+        planner::compact_plan(&mut planned.plan);
+      }
+      return Ok(Json(planned.plan));
+    }
+    PlanInput::TaskRestore(req) => {
+      if query.preview_secrets.is_some() {
+        return Err(
+          ApiError::invalid("任务数据恢复不支持密钥预览").into(),
+        );
+      }
+      let task_name = req.task.clone();
+      let mut planned =
+        crate::tasks::data_backup::plan_restore(&s, &auth, req)
+          .await?;
+      planner::save(&s, &planned).await?;
+      audit.set_detail(format!(
+        "plan={} 恢复定时任务 {task_name}",
+        planned.plan.plan_id,
+      ));
+      if query.brief() {
+        planner::compact_plan(&mut planned.plan);
+      }
+      return Ok(Json(planned.plan));
+    }
     PlanInput::Standard(req) => *req,
   };
   standard_plan(s, auth, query, audit, cli_api(&headers), req).await
@@ -115,7 +156,7 @@ pub(crate) async fn standard_plan(
   query: BriefQuery,
   audit: crate::audit::AuditSlot,
   cli_version: Option<u32>,
-  req: PlanRequest,
+  mut req: PlanRequest,
 ) -> ApiResult<Plan> {
   if let Err(error) =
     planner::require_plan_request(&s, &auth, &req).await
@@ -160,6 +201,11 @@ pub(crate) async fn standard_plan(
     audit.skip_record();
     return Err(error.into());
   }
+  crate::token_scope::preserve_hidden_service_links(
+    &auth,
+    &snap.world,
+    &mut req,
+  );
   if req.changes.iter().any(|change| {
     matches!(
       change,
@@ -271,6 +317,14 @@ pub(crate) async fn standard_plan(
     &mut plan,
     auth.services.as_ref(),
     &visible_routes,
+  );
+  crate::service_links::project_warnings(
+    &mut plan,
+    auth.services.as_ref(),
+  );
+  crate::service_links::project_plan_links(
+    &mut plan,
+    auth.services.as_ref(),
   );
   crate::brief::project_plan_notes(
     &mut plan,

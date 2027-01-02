@@ -3,6 +3,7 @@
 import type * as Gen from "./types.gen";
 export type {
   AclView,
+  BackupSpec,
   CloudAddress,
   CloudInstance,
   CloudInventory,
@@ -289,6 +290,8 @@ export interface RouteSpec {
   }[];
   /** 自定义 Caddy 配置，原样插进网关里这个域名的站点块。 */
   caddy?: string;
+  /** 路由级自定义网页脚本注入（网关油猴能力）。 */
+  inject?: Gen.RouteInjectSpec | null;
 }
 
 export interface RouteView {
@@ -1324,7 +1327,7 @@ export type TaskKind =
       env?: Record<string, string>;
       mounts?: string[];
     }
-  | { kind: "script"; runtime: ScriptRuntime; runtime_env?: string; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string }
+  | { kind: "script"; runtime: ScriptRuntime; runtime_env?: string; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string; backup?: Gen.BackupSpec | null }
   | { kind: "host"; command: string }
   | { kind: "ping"; token?: string; grace_mins: number };
 
@@ -1334,6 +1337,7 @@ export type TaskSpec = TaskKind & {
   timeout_secs: number;
   enabled: boolean;
   notify: boolean;
+  notify_after?: number | null;
   skip_if_stopped?: boolean;
   catch_up_mins?: number;
   limits?: Gen.TaskSpec["limits"];
@@ -1346,6 +1350,23 @@ export type TaskSpec = TaskKind & {
   artifacts_max_mb?: number | null;
   artifacts_keep?: number | null;
 };
+
+export interface TaskMovePlan {
+  task: string;
+  to: string;
+  migrate_data: boolean;
+  bwlimit?: string | null;
+  spec?: TaskSpec | null;
+  note?: string | null;
+}
+
+export interface TaskRestorePlan {
+  task: string;
+  snapshot: string;
+  from?: string | null;
+  pre_snapshot: boolean;
+  note?: string | null;
+}
 
 export type TaskStatus =
   "running" | "succeeded" | "failed" | "timed_out" | "skipped" | "cancelled";

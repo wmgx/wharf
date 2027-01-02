@@ -521,6 +521,18 @@ impl Ops {
         {
           let _guard = self.acquire_core_move(ctx).await?;
           crate::sync::serve(&s, &self.data_dir, ctx).await
+        } else if s.kind.is_task_data() {
+          let _guard = self
+            .lock_data(
+              &format!(
+                "{}{}",
+                wharf_api_types::agent::TASK_DATA_PREFIX,
+                s.service
+              ),
+              ctx,
+            )
+            .await?;
+          crate::sync::serve(&s, &self.data_dir, ctx).await
         } else if s.kind.is_service_data() {
           let _guard = self.lock_data(&s.service, ctx).await?;
           crate::sync::serve(&s, &self.data_dir, ctx).await
@@ -533,6 +545,19 @@ impl Ops {
         if p.kind == wharf_api_types::agent::SyncKind::CoreMovePackage
         {
           let _guard = self.acquire_core_move(ctx).await?;
+          return crate::sync::push(&p, &self.data_dir, ctx).await;
+        }
+        if p.kind.is_task_data() {
+          let _guard = self
+            .lock_data(
+              &format!(
+                "{}{}",
+                wharf_api_types::agent::TASK_DATA_PREFIX,
+                p.service
+              ),
+              ctx,
+            )
+            .await?;
           return crate::sync::push(&p, &self.data_dir, ctx).await;
         }
         let _guard = if p.kind.is_service_data() {
@@ -600,6 +625,7 @@ impl Ops {
       AgentOp::DirSpace {
         service,
         measure_data,
+        kind,
       } => {
         let cancel = ctx.cancel.clone();
         to_value(
@@ -608,6 +634,7 @@ impl Ops {
               Path::new("/srv"),
               &service,
               measure_data,
+              kind,
               &cancel,
             )
           })
@@ -747,6 +774,36 @@ impl Ops {
         let cancel = ctx.cancel.clone();
         tokio::task::spawn_blocking(move || {
           crate::files::handle(op, &cancel)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+      }
+      AgentOp::TaskFiles { task, file_op: op } => {
+        let _guard = match &op {
+          wharf_api_types::agent::TaskFilesOp::Write { .. }
+          | wharf_api_types::agent::TaskFilesOp::AbortWrite {
+            ..
+          }
+          | wharf_api_types::agent::TaskFilesOp::Rm { .. }
+          | wharf_api_types::agent::TaskFilesOp::Mv { .. }
+          | wharf_api_types::agent::TaskFilesOp::Mkdir { .. } => {
+            Some(
+              self
+                .lock_data(
+                  &format!(
+                    "{}{task}",
+                    wharf_api_types::agent::TASK_DATA_PREFIX
+                  ),
+                  ctx,
+                )
+                .await?,
+            )
+          }
+          _ => None,
+        };
+        let cancel = ctx.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+          crate::files::handle_task(&task, op, &cancel)
         })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -1091,18 +1148,21 @@ impl Ops {
     ctx: &Ctx,
   ) -> Result<Value, ApiError> {
     use wharf_api_types::agent::{ResticAction, ResticRepo};
-    wharf_api_types::validate_name("service", &job.service)?;
+    let kind = if job.target.is_task_data() {
+      "任务"
+    } else {
+      "service"
+    };
+    wharf_api_types::validate_name(kind, &job.service)?;
+    let repo_key = job.repo_name();
     match &job.action {
       ResticAction::ExtractRead { token, offset, len } => {
-        return to_value(self.extracts.read(
-          &job.service,
-          token,
-          *offset,
-          *len,
-        )?);
+        return to_value(
+          self.extracts.read(&repo_key, token, *offset, *len)?,
+        );
       }
       ResticAction::ExtractClose { token } => {
-        self.extracts.close(&job.service, token);
+        self.extracts.close(&repo_key, token);
         return Ok(Value::Null);
       }
       _ => {}
@@ -1111,12 +1171,17 @@ impl Ops {
       ResticRepo::Local | ResticRepo::LocalCore => "local",
       ResticRepo::Rest { .. } => "rest",
     };
-    let lock = self.restic_lock(format!("{scope}:{}", job.service));
+    let lock = self.restic_lock(format!("{scope}:{repo_key}"));
     let busy = || {
       ApiError::new(
         ErrorCode::Busy,
         format!(
-          "服务 {} 的备份仓库正在使用，请稍后再试",
+          "{}{} 的备份仓库正在使用，请稍后再试",
+          if job.target.is_task_data() {
+            "任务 "
+          } else {
+            "服务 "
+          },
           job.service
         ),
       )
@@ -1145,7 +1210,7 @@ impl Ops {
         ResticAction::Backup { .. } | ResticAction::Restore { .. }
       ) && job.core_marker.is_none()
       {
-        Some(self.lock_data(&job.service, ctx).await?)
+        Some(self.lock_data(&repo_key, ctx).await?)
       } else {
         None
       };

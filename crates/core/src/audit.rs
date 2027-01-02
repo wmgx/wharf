@@ -188,7 +188,13 @@ pub async fn layer(
   let status = resp.status().as_u16();
   let rejected = matches!(status, 401 | 403)
     && path.starts_with("/api/")
-    && !matches!(path.as_str(), "/api/login" | "/api/setup");
+    && !matches!(
+      path.as_str(),
+      "/api/login"
+        | "/api/setup"
+        | "/api/passkey/login/begin"
+        | "/api/passkey/login/finish"
+    );
   if state.core_move.frozen() {
     return resp;
   }
@@ -300,7 +306,15 @@ fn percent_decode(s: &str) -> Option<String> {
 
 pub fn should_record(method: &Method, path: &str) -> bool {
   if !path.starts_with("/api/")
-    || matches!(path, "/api/login" | "/api/logout" | "/api/setup")
+    || matches!(
+      path,
+      "/api/login"
+        | "/api/logout"
+        | "/api/setup"
+        | "/api/routes/explain"
+        | "/api/passkey/login/begin"
+        | "/api/passkey/login/finish"
+    )
   {
     return false;
   }
@@ -331,6 +345,15 @@ pub fn should_record(method: &Method, path: &str) -> bool {
           "/files/tail",
           "/files/grep",
           "/code",
+        ]
+        .iter()
+        .any(|&suffix| path.ends_with(suffix)))
+      || (path.starts_with("/api/tasks/")
+        && [
+          "/files/download",
+          "/files/tail",
+          "/files/grep",
+          "/backups/extract",
         ]
         .iter()
         .any(|&suffix| path.ends_with(suffix)))
@@ -844,6 +867,9 @@ fn shell_log_redacts_commands_and_audit_records_sensitive_reads() {
     "/api/edge/w/script",
     "/api/servers/s1/host-units",
     "/api/servers/s1/host-units/app.service/logs",
+    "/api/tasks/nightly/files/download",
+    "/api/tasks/nightly/files/tail",
+    "/api/tasks/nightly/files/grep",
   ] {
     assert!(should_record(&Method::GET, path), "{path}");
   }

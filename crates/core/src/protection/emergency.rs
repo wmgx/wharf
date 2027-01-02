@@ -48,6 +48,7 @@ pub(super) fn public_changes(
       && !spec.offline
       && spec.caddy.is_none()
       && spec.caddy_file.is_none()
+      && spec.inject.is_none()
       && gateways.iter().all(|name| {
         world.gateways.get(*name).is_some_and(|gateway| {
           gateway.spec.kind == GatewayKind::Caddy

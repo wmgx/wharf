@@ -286,16 +286,21 @@ pub(crate) async fn reconcile_world(
     .flatten()
     .map(|watch| watch.id)
     .collect::<BTreeSet<_>>();
-  let task_names: BTreeSet<String> = state
+  let (task_names, task_backup_names): (
+    BTreeSet<String>,
+    BTreeSet<String>,
+  ) = state
     .db
     .call(|c| {
-      let mut stmt = c
-        .prepare("SELECT name FROM tasks")
-        .map_err(crate::db::sql_err)?;
-      let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(crate::db::sql_err)?;
-      Ok(rows.flatten().collect())
+      let mut all = BTreeSet::new();
+      let mut with_backup = BTreeSet::new();
+      for (name, spec, _) in crate::tasks::load_rows(c)? {
+        if crate::tasks::data_backup::script_backup(&spec).is_some() {
+          with_backup.insert(name.clone());
+        }
+        all.insert(name);
+      }
+      Ok((all, with_backup))
     })
     .await?;
   super::ensure_loaded(state).await;
@@ -415,10 +420,18 @@ pub(crate) async fn reconcile_world(
       "backup_spike" if subject == crate::core_backup::REPO => {
         core_backup_enabled
       }
-      "backup_spike" => world
-        .services
-        .get(subject)
-        .is_some_and(|row| row.spec.backup.is_some()),
+      "backup_spike" => {
+        if let Some(task) =
+          crate::tasks::data_backup::task_name_from_repo(subject)
+        {
+          task_backup_names.contains(task)
+        } else {
+          world
+            .services
+            .get(subject)
+            .is_some_and(|row| row.spec.backup.is_some())
+        }
+      }
       "heartbeat_late" => {
         service() && world.services[subject].spec.heartbeat.is_some()
       }

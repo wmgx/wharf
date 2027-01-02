@@ -9,7 +9,7 @@ use wharf_api_types::{
   plan::{Action, Layer, Plan},
   spec::{
     GatewaySpec, PathRedirect, RouteCorsSpec, RouteHeadersSpec,
-    RouteSpec, SsoMode, UpstreamRetrySpec,
+    RouteInjectSpec, RouteSpec, SsoMode, UpstreamRetrySpec,
   },
 };
 
@@ -31,6 +31,8 @@ pub(crate) fn route_caddy_changed(
       != after.and_then(|r| r.tls_cert.as_deref())
     || before.and_then(|r| r.tls_key.as_deref())
       != after.and_then(|r| r.tls_key.as_deref())
+    || before.and_then(|r| r.inject.as_ref())
+      != after.and_then(|r| r.inject.as_ref())
 }
 
 fn caddy_field(spec: Option<&Value>) -> Option<&str> {
@@ -76,6 +78,7 @@ pub(crate) fn require_route_caddy(
       item.action != Action::Delete
         && item.address.starts_with("route/")
         && (changed("snippets")
+          || changed("inject")
           || caddy_field(before) != caddy_field(after)
           || core_mesh_field(before) != core_mesh_field(after)
           || tls_secret_field(before, "tls_cert")
@@ -86,7 +89,7 @@ pub(crate) fn require_route_caddy(
   {
     return Err(ApiError::new(
       ErrorCode::Forbidden,
-      "修改自定义 Caddy 配置、控制面组网限制或自带证书需要 admin 权限",
+      "修改自定义 Caddy 配置、网页注入脚本、控制面组网限制或自带证书需要 admin 权限",
     ));
   }
   Ok(())
@@ -1274,6 +1277,74 @@ pub(crate) fn validate_acme_directory(
     return Err(ApiError::invalid(
       "自定义 ACME directory 必须是 https:// 地址且不能包含凭据",
     ));
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_route_inject(
+  host: &str,
+  inject: &RouteInjectSpec,
+) -> Result<(), ApiError> {
+  if inject.js.trim().is_empty() {
+    return Err(
+      ApiError::invalid(format!("路由 {host}：网页注入脚本不能为空"))
+        .with_hint("去掉脚本请使用 --off 或删除配置"),
+    );
+  }
+  if inject.js.len() > 64 * 1024 {
+    return Err(
+      ApiError::invalid(format!(
+        "路由 {host}：网页注入脚本超过 64 KB"
+      ))
+      .with_hint("精简脚本体积或拆分按需加载逻辑"),
+    );
+  }
+  if inject.js.contains('\0') {
+    return Err(ApiError::invalid(format!(
+      "路由 {host}：网页注入脚本不能包含空字节"
+    )));
+  }
+  if inject.paths.len() > 32 {
+    return Err(ApiError::invalid(format!(
+      "路由 {host}：网页注入脚本的生效路径前缀最多 32 条"
+    )));
+  }
+  let mut seen = BTreeSet::new();
+  for raw in &inject.paths {
+    if raw.len() > 200
+      || !raw.starts_with('/')
+      || raw.contains("//")
+      || raw.contains('*')
+      || raw.contains('?')
+      || raw.chars().any(|c| {
+        c.is_whitespace()
+          || c.is_control()
+          || matches!(c, '{' | '}' | '"' | '#' | '`' | '\\')
+      })
+      || raw.split('/').any(|seg| matches!(seg, "." | ".."))
+    {
+      return Err(
+        ApiError::invalid(format!(
+          "路由 {host}：网页注入路径前缀 {raw} 不合法"
+        ))
+        .with_hint("以 / 开头，不能含空白、*、?、.. 或 {}\"#`\\"),
+      );
+    }
+    let norm = if raw == "/" {
+      "/"
+    } else {
+      raw.trim_end_matches('/')
+    };
+    if norm == "/_wharf" || norm.starts_with("/_wharf/") {
+      return Err(ApiError::invalid(format!(
+        "路由 {host}：网页注入路径前缀不能指向 /_wharf 保留路径：{raw}"
+      )));
+    }
+    if !seen.insert(norm) {
+      return Err(ApiError::invalid(format!(
+        "路由 {host}：网页注入路径前缀 {raw} 重复"
+      )));
+    }
   }
   Ok(())
 }

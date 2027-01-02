@@ -25,24 +25,21 @@ pub fn used(text: &str) -> Vec<String> {
   out
 }
 
-/// 服务配置里引用到的服务。
+/// 服务配置里引用到的服务（扫描 env、compose、files，按字段独立扫描避免跨字段串扰）。
 pub fn uses(
   spec: &wharf_api_types::spec::ServiceSpec,
 ) -> Vec<String> {
-  use wharf_api_types::spec::Source;
-  let mut text: String =
-    spec.env.values().map(|v| format!("{v}\n")).collect();
-  if let Source::Compose {
-    content: Some(c), ..
-  } = &spec.source
-  {
-    text.push_str(c);
+  let mut out = Vec::new();
+  for (_, text) in crate::missing_refs::service_texts(spec) {
+    scan(text, |r| {
+      if !out.iter().any(|s| s == r.service) {
+        out.push(r.service.to_string());
+      }
+      Ok(String::new())
+    })
+    .ok();
   }
-  for f in &spec.files {
-    text.push('\n');
-    text.push_str(&f.content);
-  }
-  used(&text)
+  out
 }
 
 /// 逐个替换 `[[@...]]`，其余内容原样保留。
@@ -153,9 +150,15 @@ pub(crate) fn validate_task_ref(
   reference: &Ref<'_>,
 ) -> Result<(), ApiError> {
   let server = world.services.get(reference.service);
-  if !server.is_some_and(|row| match reference.port {
-    Some(name) => row.spec.ports.iter().any(|p| p.name == name),
-    None => !row.spec.ports.is_empty(),
+  if !server.is_some_and(|row| {
+    if !reference.needs_port() {
+      true
+    } else {
+      match reference.port {
+        Some(name) => row.spec.ports.iter().any(|p| p.name == name),
+        None => !row.spec.ports.is_empty(),
+      }
+    }
   }) {
     return Err(
       ApiError::invalid(format!(
@@ -199,35 +202,43 @@ fn resolve_from_with_reach(
       .with_hint("引用写作 [[@服务名]] 或 [[@服务名.端口名]]")
       .suggest("wharf service list")
     })?;
-    let port_name = match r.port {
-      Some(p) => p.to_string(),
-      None => {
-        row.spec.ports.first().map(|p| p.name.clone()).ok_or_else(
-          || {
+    let port = if r.needs_port() {
+      let port_name = match r.port {
+        Some(p) => p.to_string(),
+        None => {
+          let first = row.spec.ports.first().map(|p| p.name.clone());
+          first.ok_or_else(|| {
             ApiError::invalid(format!(
               "{caller} 引用的服务 {} 没有端口",
               r.service
             ))
-          },
-        )?
-      }
+            .with_hint(
+              "若只需要目标所在机器的内网地址，可写 [[@服务名:host]]",
+            )
+          })?
+        }
+      };
+      let port =
+        *row.host_ports.get(&port_name).ok_or_else(|| {
+          ApiError::invalid(format!(
+            "{caller} 引用的服务 {} 没有端口 {port_name}",
+            r.service
+          ))
+          .with_hint(format!(
+            "可用的端口：{}",
+            row
+              .spec
+              .ports
+              .iter()
+              .map(|p| p.name.as_str())
+              .collect::<Vec<_>>()
+              .join("、")
+          ))
+        })?;
+      Some(port)
+    } else {
+      None
     };
-    let port = row.host_ports.get(&port_name).ok_or_else(|| {
-      ApiError::invalid(format!(
-        "{caller} 引用的服务 {} 没有端口 {port_name}",
-        r.service
-      ))
-      .with_hint(format!(
-        "可用的端口：{}",
-        row
-          .spec
-          .ports
-          .iter()
-          .map(|p| p.name.as_str())
-          .collect::<Vec<_>>()
-          .join("、")
-      ))
-    })?;
     let target = &row.spec.server;
     let addr = net.private.get(target).ok_or_else(|| {
       ApiError::invalid(format!(
@@ -257,10 +268,12 @@ fn resolve_from_with_reach(
       addr.ip.clone()
     };
     Ok(match r.part {
-      Part::Both => format!("{host}:{port}"),
+      Part::Both => {
+        format!("{host}:{}", port.expect("Both 已校验端口"))
+      }
       Part::Host if legacy => host,
       Part::Host => addr.ip.clone(),
-      Part::Port => port.to_string(),
+      Part::Port => port.expect("Port 已校验端口").to_string(),
     })
   })
 }

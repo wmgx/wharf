@@ -406,28 +406,6 @@ async fn make_plan_scoped(
       }
     }
   }
-  if !extra_sso_accounts.is_empty() {
-    let accounts: BTreeSet<String> =
-      extra_sso_accounts.values().cloned().collect();
-    state
-      .db
-      .call(move |c| {
-        for account in accounts {
-          if !crate::app_accounts::exists(c, &account)? {
-            return Err(
-              ApiError::not_found(format!(
-                "应用账号 {account} 不存在"
-              ))
-              .with_hint(
-                "用 wharf network sso account list 查看或先创建账号",
-              ),
-            );
-          }
-        }
-        Ok(())
-      })
-      .await?;
-  }
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
     && req.changes.iter().all(|change| {
@@ -546,11 +524,13 @@ async fn make_plan_scoped(
         ),
       );
     }
-    if old.is_none_or(|old| {
-      old.spec != row.spec
-        && !crate::service_monitor::config_only(old, row)
-    }) && (has_external(&row.spec)
-      || old.is_some_and(|old| has_external(&old.spec)))
+    if desired.servers.contains_key(&row.spec.server)
+      && old.is_none_or(|old| {
+        old.spec != row.spec
+          && !crate::service_monitor::config_only(old, row)
+      })
+      && (has_external(&row.spec)
+        || old.is_some_and(|old| has_external(&old.spec)))
     {
       state.hub.host_bind_conn_id(&row.spec.server)?;
     }
@@ -581,7 +561,11 @@ async fn make_plan_scoped(
     &desired,
     &snap.secrets,
   )?;
-  crate::missing_refs::check_plan(&desired, &snap)?;
+  crate::missing_refs::check_plan_with_sso_accounts(
+    &desired,
+    &snap,
+    &extra_sso_accounts,
+  )?;
   for (name, row) in &desired.services {
     if let Some(binding) = &row.spec.actions {
       crate::service_actions::action_port(
@@ -1555,6 +1539,10 @@ pub(crate) fn finish_plan(
   b.warnings.extend(crate::lint::plan_warnings(
     snap, desired, &b.items, &b.steps,
   ));
+  b.warnings
+    .extend(crate::service_links::plan_impact_warnings(
+      snap, desired, &b.items, &b.steps,
+    ));
   b.steps.sort_by_key(|s| {
     (
       s.step.order(),
@@ -2063,6 +2051,97 @@ fn config_items(
       reason,
     );
   }
+}
+
+/// 仅为指定服务器受影响的路由和 DNS 记录生成 DNS 修正计划（不自动执行）。
+pub(crate) async fn plan_server_dns(
+  state: &AppState,
+  server: &str,
+  note: &str,
+) -> Result<Option<Planned>, ApiError> {
+  let snap = snapshot::load(&state.db).await?;
+  let world = &snap.world;
+  let net = snap.net(world);
+  let mut route_hosts: BTreeSet<String> = world
+    .routes
+    .iter()
+    .filter(|(host, row)| {
+      !row.spec.internal
+        && row.spec.dns
+          != wharf_api_types::spec::RouteDnsMode::Manual
+        && world.live_gateway(host, &row.spec).is_some_and(|gw| {
+          world.gateways.get(gw).is_some_and(|g| {
+            g.spec.server == server
+              && g.spec.kind
+                != wharf_api_types::spec::GatewayKind::CloudflareTunnel
+          })
+        })
+    })
+    .map(|(host, _)| host.clone())
+    .collect();
+  route_hosts.extend(
+    world
+      .layer4_tls_hosts()
+      .filter(|(_, gw)| {
+        world.gateways.get(*gw).is_some_and(|g| {
+          g.spec.server == server
+            && g.spec.kind
+              != wharf_api_types::spec::GatewayKind::CloudflareTunnel
+        })
+      })
+      .map(|(host, _)| host.to_owned()),
+  );
+  let dns_ids: BTreeSet<String> = world
+    .dns_records
+    .iter()
+    .filter(|(_, row)| row.spec.server_ref() == Some(server))
+    .map(|(id, _)| id.clone())
+    .collect();
+  if route_hosts.is_empty() && dns_ids.is_empty() {
+    return Ok(None);
+  }
+  let mut b = Builder::default();
+  if !route_hosts.is_empty() {
+    dns_items(
+      &mut b,
+      &snap,
+      world,
+      &net,
+      None,
+      Some(&route_hosts),
+      false,
+      None,
+    )
+    .await?;
+  }
+  if !dns_ids.is_empty() {
+    crate::dns_records::plan_items(
+      &mut b,
+      &snap,
+      world,
+      &net,
+      Some(&dns_ids),
+      false,
+    )
+    .await?;
+  }
+  if b.items.is_empty() {
+    return Ok(None);
+  }
+  crate::token_scope::record_dns_routes(
+    &mut b.route_effects,
+    &b.steps,
+    world,
+    world,
+  );
+  Ok(Some(finish_plan(
+    &snap,
+    world,
+    b,
+    vec![],
+    BTreeSet::new(),
+    Some(note),
+  )))
 }
 
 /// 保存计划。

@@ -194,6 +194,11 @@ pub(crate) async fn plan(
   spec.actions = None;
   spec.log_alerts.clear();
   spec.port_checks.clear();
+  spec.links.retain(|dep, _| {
+    dep != &target
+      && current.services.contains_key(dep)
+      && allowed.is_none_or(|names| names.contains(dep))
+  });
   if let Source::Compose {
     content: Some(content),
     ..
@@ -524,6 +529,7 @@ async fn check_target(
         AgentOp::DirSpace {
           service: target.into(),
           measure_data: true,
+          kind: wharf_api_types::agent::SyncKind::ServiceData,
         },
         CHECK_TIMEOUT,
         None,
@@ -646,6 +652,7 @@ async fn check_capacity(
       AgentOp::DirSpace {
         service: name,
         measure_data,
+        kind: wharf_api_types::agent::SyncKind::ServiceData,
       },
       CHECK_TIMEOUT,
       None,

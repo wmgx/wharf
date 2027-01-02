@@ -441,7 +441,7 @@ fn scan_backup_repos(
         let name = entry.file_name().to_string_lossy().into_owned();
         if name != "wharf-core"
           && entry.file_type()?.is_dir()
-          && wharf_api_types::validate_name("备份仓库", &name).is_ok()
+          && wharf_api_types::validate_backup_repo_name(&name).is_ok()
         {
           repos.insert(name, count(&entry.path())?);
         }

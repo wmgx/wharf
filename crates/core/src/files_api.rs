@@ -19,7 +19,7 @@ use wharf_api_types::{
   agent::{
     AgentOp, FILE_CHUNK, FileChunk, FileEntry, FileGrepResult,
     FileMkdirResult, FileMvResult, FileRmResult, FileTailResult,
-    FileVersion, FilesOp, HostWriteOptions,
+    FileVersion, FilesOp, HostWriteOptions, TaskFilesOp,
   },
   view::Perm,
 };
@@ -232,10 +232,24 @@ fn encode(name: &str) -> String {
     .collect()
 }
 
+#[derive(Clone)]
+pub(crate) enum UploadTarget {
+  Service(String),
+  Host,
+  TaskData { task: String, conn_id: u64 },
+}
+
+fn random_upload_id() -> Result<String, ApiError> {
+  let mut bytes = [0u8; 16];
+  getrandom::fill(&mut bytes)
+    .map_err(|_| ApiError::internal("随机数不可用"))?;
+  Ok(hex::encode(bytes))
+}
+
 struct AbortOnDrop {
   state: Arc<AppState>,
   server: String,
-  service: Option<String>,
+  target: UploadTarget,
   path: String,
   upload: Option<String>,
   started: bool,
@@ -244,24 +258,40 @@ struct AbortOnDrop {
 impl AbortOnDrop {
   fn abort_timeout(&self) -> Duration {
     // 文件助手可能刚因取消而被回收，须给重启留足时间。
-    if self.service.is_none() {
+    if matches!(self.target, UploadTarget::Host) {
       CHUNK_TIMEOUT
     } else {
       Duration::from_secs(15)
     }
   }
 
-  fn abort_op(&self, upload: String) -> FilesOp {
-    match &self.service {
-      Some(service) => FilesOp::AbortWrite {
-        service: service.clone(),
+  fn abort_op(&self, upload: String) -> AgentOp {
+    match &self.target {
+      UploadTarget::Service(service) => {
+        AgentOp::Files(FilesOp::AbortWrite {
+          service: service.clone(),
+          path: self.path.clone(),
+          upload,
+        })
+      }
+      UploadTarget::Host => AgentOp::Files(FilesOp::HostAbort {
         path: self.path.clone(),
         upload,
+      }),
+      UploadTarget::TaskData { task, .. } => AgentOp::TaskFiles {
+        task: task.clone(),
+        file_op: TaskFilesOp::AbortWrite {
+          path: self.path.clone(),
+          upload,
+        },
       },
-      None => FilesOp::HostAbort {
-        path: self.path.clone(),
-        upload,
-      },
+    }
+  }
+
+  fn conn_id(&self) -> Option<u64> {
+    match self.target {
+      UploadTarget::TaskData { conn_id, .. } => Some(conn_id),
+      UploadTarget::Service(_) | UploadTarget::Host => None,
     }
   }
 
@@ -278,17 +308,30 @@ impl AbortOnDrop {
       return;
     };
     let cancel = CancellationToken::new();
-    let _: Result<serde_json::Value, _> = self
-      .state
-      .hub
-      .call(
-        &self.server,
-        AgentOp::Files(self.abort_op(upload)),
-        self.abort_timeout(),
-        None,
-        &cancel,
-      )
-      .await;
+    let op = self.abort_op(upload);
+    let timeout = self.abort_timeout();
+    let _: Result<serde_json::Value, _> = match self.conn_id() {
+      Some(conn) => {
+        self
+          .state
+          .hub
+          .call_bound(
+            (&self.server, conn),
+            op,
+            timeout,
+            None,
+            &cancel,
+          )
+          .await
+      }
+      None => {
+        self
+          .state
+          .hub
+          .call(&self.server, op, timeout, None, &cancel)
+          .await
+      }
+    };
   }
 }
 
@@ -304,12 +347,20 @@ impl Drop for AbortOnDrop {
     let server = self.server.clone();
     let op = self.abort_op(upload);
     let timeout = self.abort_timeout();
+    let conn = self.conn_id();
     tokio::spawn(async move {
       let cancel = CancellationToken::new();
-      let _: Result<serde_json::Value, _> = state
-        .hub
-        .call(&server, AgentOp::Files(op), timeout, None, &cancel)
-        .await;
+      let _: Result<serde_json::Value, _> = match conn {
+        Some(conn) => {
+          state
+            .hub
+            .call_bound((&server, conn), op, timeout, None, &cancel)
+            .await
+        }
+        None => {
+          state.hub.call(&server, op, timeout, None, &cancel).await
+        }
+      };
     });
   }
 }
@@ -334,7 +385,7 @@ pub async fn upload(
   upload_file(
     s,
     server,
-    Some(name),
+    UploadTarget::Service(name),
     q.path,
     body,
     HostWriteOptions::default(),
@@ -345,24 +396,27 @@ pub async fn upload(
 pub(crate) async fn upload_file(
   s: Arc<AppState>,
   server: String,
-  service: Option<String>,
+  target: UploadTarget,
   path: String,
   body: Body,
   options: HostWriteOptions,
 ) -> ApiResult<serde_json::Value> {
-  let upload_id =
-    if service.is_none() || s.hub.supports_files_upload_v2(&server) {
-      let mut bytes = [0u8; 16];
-      getrandom::fill(&mut bytes)
-        .map_err(|_| ApiError::internal("随机数不可用"))?;
-      Some(hex::encode(bytes))
-    } else {
-      None
-    };
+  let upload_id = match &target {
+    UploadTarget::Service(_) => {
+      if s.hub.supports_files_upload_v2(&server) {
+        Some(random_upload_id()?)
+      } else {
+        None
+      }
+    }
+    UploadTarget::Host | UploadTarget::TaskData { .. } => {
+      Some(random_upload_id()?)
+    }
+  };
   let mut abort = AbortOnDrop {
     state: s.clone(),
     server: server.clone(),
-    service: service.clone(),
+    target: target.clone(),
     path: path.clone(),
     upload: upload_id.clone(),
     started: false,
@@ -377,27 +431,73 @@ pub(crate) async fn upload_file(
 
   let send_chunk = |offset: u64, data: &[u8], last: bool| {
     let data = STANDARD.encode(data);
-    let op = match &service {
-      Some(service) => FilesOp::Write {
-        service: service.clone(),
-        path: path.clone(),
-        offset,
-        data,
-        last,
-        upload: upload_id.clone(),
-      },
-      None => FilesOp::HostWrite {
-        options: options.clone(),
-        path: path.clone(),
-        offset,
-        data,
-        last,
-        upload: upload_id
-          .clone()
-          .expect("宿主机传输必须有独立上传标识"),
-      },
-    };
-    call::<serde_json::Value>(&s, &server, op, &cancel)
+    let s = &s;
+    let server = &server;
+    let target = &target;
+    let path = &path;
+    let upload_id = &upload_id;
+    let options = &options;
+    let cancel = &cancel;
+    async move {
+      match target {
+        UploadTarget::Service(service) => {
+          call::<serde_json::Value>(
+            s,
+            server,
+            FilesOp::Write {
+              service: service.clone(),
+              path: path.clone(),
+              offset,
+              data,
+              last,
+              upload: upload_id.clone(),
+            },
+            cancel,
+          )
+          .await
+        }
+        UploadTarget::Host => {
+          call::<serde_json::Value>(
+            s,
+            server,
+            FilesOp::HostWrite {
+              options: options.clone(),
+              path: path.clone(),
+              offset,
+              data,
+              last,
+              upload: upload_id
+                .clone()
+                .expect("宿主机传输必须有独立上传标识"),
+            },
+            cancel,
+          )
+          .await
+        }
+        UploadTarget::TaskData { task, conn_id } => {
+          s.hub
+            .call_bound::<serde_json::Value>(
+              (server, *conn_id),
+              AgentOp::TaskFiles {
+                task: task.clone(),
+                file_op: TaskFilesOp::Write {
+                  path: path.clone(),
+                  offset,
+                  data,
+                  last,
+                  upload: upload_id
+                    .clone()
+                    .expect("任务文件传输必须有独立上传标识"),
+                },
+              },
+              CHUNK_TIMEOUT,
+              None,
+              cancel,
+            )
+            .await
+        }
+      }
+    }
   };
 
   while let Some(frame) = stream.next().await {
@@ -445,30 +545,32 @@ pub(crate) async fn upload_file(
     return Err(e.into());
   }
   abort.disarm();
-  tracing::info!(
-    "上传 {}:{path}（{total} 字节）",
-    service.as_deref().unwrap_or(&server)
-  );
+  let label = match &target {
+    UploadTarget::Service(service) => service.as_str(),
+    UploadTarget::Host => server.as_str(),
+    UploadTarget::TaskData { task, .. } => task.as_str(),
+  };
+  tracing::info!("上传 {label}:{path}（{total} 字节）");
   Ok(Json(serde_json::json!({ "size": total })))
 }
 
 #[derive(Deserialize)]
 pub struct TailQuery {
-  path: String,
+  pub(crate) path: String,
   #[serde(default = "default_lines")]
-  lines: u32,
-  max_bytes: Option<u32>,
+  pub(crate) lines: u32,
+  pub(crate) max_bytes: Option<u32>,
 }
 
 #[derive(Deserialize)]
 pub struct GrepQuery {
   #[serde(default)]
-  path: String,
-  pattern: String,
+  pub(crate) path: String,
+  pub(crate) pattern: String,
   #[serde(default)]
-  regex: bool,
+  pub(crate) regex: bool,
   #[serde(default = "default_lines")]
-  limit: u32,
+  pub(crate) limit: u32,
 }
 
 fn default_lines() -> u32 {
@@ -579,24 +681,24 @@ pub async fn grep(
 
 #[derive(Deserialize)]
 pub struct RmQuery {
-  path: String,
+  pub(crate) path: String,
   #[serde(default)]
-  recursive: bool,
+  pub(crate) recursive: bool,
 }
 
 #[derive(Deserialize)]
 pub struct MvRequest {
-  from: String,
-  to: String,
+  pub(crate) from: String,
+  pub(crate) to: String,
   #[serde(default)]
-  force: bool,
+  pub(crate) force: bool,
 }
 
 #[derive(Deserialize)]
 pub struct MkdirRequest {
-  path: String,
+  pub(crate) path: String,
   #[serde(default)]
-  parents: bool,
+  pub(crate) parents: bool,
 }
 
 async fn edit<T: serde::de::DeserializeOwned>(

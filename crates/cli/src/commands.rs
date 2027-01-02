@@ -45,11 +45,19 @@ use crate::{
   fleet, print,
 };
 
+pub(crate) mod diff;
 pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
+pub(crate) mod passkeys;
 pub(crate) mod route_advanced;
+pub(crate) mod route_explain;
+pub(crate) mod route_inject;
 pub(crate) mod route_rules;
+pub(crate) mod service_link;
+pub(crate) mod up;
+pub(crate) mod verify;
+pub(crate) mod waste;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -157,6 +165,9 @@ pub async fn run(cli: Cli) -> CliResult<()> {
       let port = port.first().or_else(|| add_port.first()).map(|p| parse_port(p)).transpose()?.and_then(|p| p.container);
       crate::deploy::detect_only(&dir, &name, &build, port, j)
     }
+    Command::Up(args) if args.init && args.from.is_none() => {
+      up::run_init_offline(&args.dir, j)
+    }
     Command::Token(cmd) => {
       crate::token::run(cmd, cli.url, cli.token, j).await
     }
@@ -179,7 +190,14 @@ pub async fn run(cli: Cli) -> CliResult<()> {
     command => {
       let pinned = matches!(&command, Command::Core(cmd) if !matches!(
         cmd,
-        crate::CoreCmd::Status | crate::CoreCmd::Key | crate::CoreCmd::Addresses | crate::CoreCmd::Logs(_)
+        crate::CoreCmd::Status
+          | crate::CoreCmd::Key
+          | crate::CoreCmd::Addresses
+          | crate::CoreCmd::Logs(_)
+          | crate::CoreCmd::Rekey(crate::core_rekey::RekeyArgs {
+            status: true,
+            ..
+          })
       ));
       let c = if pinned {
         // 操作控制面实例时须区分持有同一公钥的源端与目标端。
@@ -525,6 +543,8 @@ async fn dispatch_command(
     Command::PubSvc(cmd) => {
       crate::public_service::run(c, cmd, j).await
     }
+    Command::Up(args) => up::run(c, args, j).await,
+    Command::Verify(args) => verify::run(c, args, j).await,
     Command::Deploy {
       dir,
       name,
@@ -670,6 +690,7 @@ async fn dispatch_command(
     }
     Command::Tree(args) => crate::catalog::tree(c, args, j).await,
     Command::Lint(args) => crate::lint_cmd::run(c, args, j).await,
+    Command::Waste(args) => waste::run(c, args, j).await,
     Command::Search(args) => crate::catalog::search(c, args, j).await,
     Command::Defaults(args) => {
       crate::defaults::run(c, *args, j).await
@@ -788,6 +809,9 @@ async fn dispatch_command(
     }) => {
       rotate_core_key(c, window_hours, force, commit, rollback, j)
         .await
+    }
+    Command::Core(crate::CoreCmd::Rekey(args)) => {
+      crate::core_rekey::run(c, args, j).await
     }
     Command::Core(crate::CoreCmd::Addresses) => {
       let view: wharf_api_types::view::CoreAddresses =
@@ -1470,6 +1494,7 @@ async fn dispatch_command(
       .await
     }
     Command::Undo(args) => crate::exec_guard::undo(c, args, j).await,
+    Command::Diff(args) => diff::run_diff(c, args, j).await,
     Command::Run(cmd) => run_cmd(c, cmd, j).await,
     Command::Import(args) => crate::bundle::import(c, args, j).await,
     Command::Export {
@@ -1693,6 +1718,53 @@ pub(crate) async fn apply_prepared_plan(
   finish_prepared_plan(c, plan, flags, j, None, context).await
 }
 
+/// 执行准备好的计划并返回 `(plan, run, armed)`；预览或无变化时直接输出并返回 `Ok(None)`。
+pub(crate) async fn run_prepared_plan(
+  c: &Client,
+  plan: Plan,
+  flags: ApplyFlags,
+  j: bool,
+  context: Option<(&str, serde_json::Value)>,
+) -> CliResult<Option<(Plan, Run, bool)>> {
+  if !flags.apply || plan.items.is_empty() {
+    finish_prepared_plan(c, plan, flags, j, None, context).await?;
+    return Ok(None);
+  }
+  let verify_before_dns = flags.dns_verify.mode();
+  let missing: Vec<&String> = plan
+    .needs_confirm
+    .iter()
+    .filter(|a| !flags.confirm.contains(a))
+    .collect();
+  if !missing.is_empty() {
+    finish_prepared_plan(c, plan, flags, j, None, context).await?;
+    return Ok(None);
+  }
+  if !j && !print::is_quiet() {
+    print::plan_with(&plan, false);
+  }
+  let confirm_within_secs = crate::exec_guard::parse_confirm_within(
+    flags.confirm_within.as_deref(),
+  )?;
+  let wait_lock_secs =
+    crate::exec_guard::validate_wait_lock(flags.wait_lock)?;
+  let armed = confirm_within_secs.is_some();
+  let req = ApplyRequest {
+    plan_id: plan.plan_id.clone(),
+    confirm: flags.confirm,
+    skip_snapshot: false,
+    verify_before_dns,
+    confirm_within_secs,
+    wait_lock_secs,
+  };
+  let resp: ApplyResponse = c.post("/api/apply", &req).await?;
+  let mut run = wait_run(c, &resp.run_id, j, &[]).await?;
+  if flags.brief {
+    crate::plan_cmd::compact_run(&mut run);
+  }
+  Ok(Some((plan, run, armed)))
+}
+
 async fn finish_prepared_plan(
   c: &Client,
   plan: Plan,
@@ -1811,7 +1883,7 @@ async fn finish_prepared_plan(
   let req = ApplyRequest {
     plan_id: plan.plan_id.clone(),
     confirm: flags.confirm,
-    skip_snapshot: false,
+    skip_snapshot: flags.skip_snapshot,
     verify_before_dns,
     confirm_within_secs,
     wait_lock_secs,
@@ -3643,7 +3715,7 @@ fn parse_port(s: &str) -> CliResult<PortSpec> {
   })
 }
 
-fn reconcile_source_switch(
+pub(crate) fn reconcile_source_switch(
   spec: &mut ServiceSpec,
   source: Source,
   refresh_compose_ports: bool,
@@ -3685,6 +3757,7 @@ async fn service(
   j: bool,
 ) -> CliResult<()> {
   match cmd {
+    ServiceCmd::Link(args) => service_link::run(c, args, j).await,
     ServiceCmd::Probe(args) => {
       crate::probe::service(c, args, j).await
     }
@@ -5100,6 +5173,7 @@ async fn service(
             group: None,
             hidden: false,
             primary_domain: None,
+            links: Default::default(),
           }
         }
       };
@@ -5717,7 +5791,11 @@ async fn service(
       )
       .await
     }
+    ServiceCmd::File { cmd: Some(cmd), .. } => {
+      diff::run_service_file_diff(c, cmd, j).await
+    }
     ServiceCmd::File {
+      cmd: None,
       name,
       container,
       path,
@@ -5727,6 +5805,10 @@ async fn service(
       metadata,
       apply,
     } => {
+      let name = name.ok_or_else(|| {
+        ApiError::invalid("请指定服务名")
+          .suggest("wharf service file --help")
+      })?;
       let mut spec = c
         .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
         .await?
@@ -6008,7 +6090,7 @@ async fn service(
 }
 
 /// 目录名转成服务名：小写，非字母数字换成 `-`。
-fn dir_name(dir: &std::path::Path) -> CliResult<String> {
+pub(crate) fn dir_name(dir: &std::path::Path) -> CliResult<String> {
   let abs = std::fs::canonicalize(dir).map_err(|e| {
     ApiError::invalid(format!("{}：{e}", dir.display()))
   })?;
@@ -6035,7 +6117,7 @@ fn dir_name(dir: &std::path::Path) -> CliResult<String> {
 }
 
 /// 只有一台已加入的服务器时自动选它。
-async fn pick_server(c: &Client) -> CliResult<String> {
+pub(crate) async fn pick_server(c: &Client) -> CliResult<String> {
   let servers: Vec<ServerView> = c.get("/api/servers").await?;
   let joined: Vec<&ServerView> =
     servers.iter().filter(|s| s.joined).collect();
@@ -6935,6 +7017,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     RouteCmd::Logs(args) => {
       crate::access_logs::route(c, args, j).await
     }
+    RouteCmd::Explain(args) => {
+      route_explain::run_explain(c, args, j).await
+    }
     RouteCmd::DnsCheck { hostname } => {
       crate::external::dns(
         c,
@@ -7694,6 +7779,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     }
     RouteCmd::Bearer(args) => {
       route_advanced::run_bearer(c, *args, j).await
+    }
+    RouteCmd::Inject(args) => {
+      route_inject::run_inject(c, *args, j).await
     }
     RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {

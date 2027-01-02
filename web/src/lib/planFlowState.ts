@@ -1,5 +1,5 @@
 import { ApiError } from "@/api";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, UndoStatusView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, TaskMovePlan, TaskRestorePlan, UndoStatusView } from "@/types";
 
 /** 续跑会换执行编号，配置和反向变更仍归属原计划。 */
 export function undoBlocked(undo: UndoStatusView): string | null {
@@ -15,16 +15,19 @@ export interface ForceRemove {
   name: string;
 }
 
-export interface PlanReqBody {
-  changes?: Change[];
-  force_remove?: ForceRemove;
-  protection?: ProtectionPlan["protection"];
-  cloud?: CloudPlanAction;
-  note?: string;
-  fleet?: unknown;
-  partial?: unknown;
-  service_action?: ServiceAction;
-}
+export type PlanReqBody =
+  | {
+      changes?: Change[];
+      force_remove?: ForceRemove;
+      protection?: ProtectionPlan["protection"];
+      cloud?: CloudPlanAction;
+      note?: string;
+      fleet?: unknown;
+      partial?: unknown;
+      service_action?: ServiceAction;
+    }
+  | TaskMovePlan
+  | TaskRestorePlan;
 
 export interface ApplyReqBody {
   plan_id: string;

@@ -17,7 +17,7 @@ use crate::{
 };
 
 fn stale() -> ApiError {
-  ApiError::new(ErrorCode::PlanStale, "停删服务的依赖影响已变更")
+  ApiError::new(ErrorCode::PlanStale, "受影响服务的依赖关系已变更")
     .with_hint("重新生成并确认计划")
 }
 
@@ -29,15 +29,23 @@ fn impacts(
   name: &str,
 ) -> Vec<Dependent> {
   use DependentDisposition::*;
+  let key = |dep: &Dependent| {
+    (dep.address.clone(), dep.kind.clone(), dep.field.clone())
+  };
   let before =
     direct_dependents_with_pubsvc(current, pubsvcs, bindings, name);
   let after =
     direct_dependents_with_pubsvc(desired, pubsvcs, bindings, name);
-  before
-    .union(&after)
-    .cloned()
-    .map(|mut dep| {
-      dep.disposition = if after.contains(&dep) {
+  let after_keys: BTreeSet<_> = after.iter().map(key).collect();
+  let mut merged: BTreeMap<_, Dependent> =
+    before.into_iter().map(|dep| (key(&dep), dep)).collect();
+  for dep in after {
+    merged.insert(key(&dep), dep);
+  }
+  merged
+    .into_iter()
+    .map(|(k, mut dep)| {
+      dep.disposition = if after_keys.contains(&k) {
         let stopping = dep
           .address
           .strip_prefix("service/")
@@ -94,6 +102,18 @@ pub(crate) fn mark_with_pubsvc(
     let Some(name) = item.address.strip_prefix("service/") else {
       continue;
     };
+    let rename = steps.iter().any(|step| {
+      step.items.contains(&item.id)
+        && matches!(&step.step, Step::RenameService { job } if job.source == name)
+    });
+    if rename {
+      item.dependents = direct_dependents_with_pubsvc(
+        current, pubsvcs, bindings, name,
+      )
+      .into_iter()
+      .collect();
+      continue;
+    }
     let remove = !desired.services.contains_key(name)
       && (item.action == Action::Delete || steps.iter().any(|step| {
         step.items.contains(&item.id)
@@ -113,7 +133,14 @@ pub(crate) fn mark_with_pubsvc(
             && matches!(&step.step, Step::ServiceStop { service }
             | Step::ServiceUp { service, .. } if service == name)
         }));
-    if remove || stop {
+    let moved = item.layer == Layer::Config
+      && item.action == Action::Update
+      && current
+        .services
+        .get(name)
+        .zip(desired.services.get(name))
+        .is_some_and(|(old, new)| old.spec.server != new.spec.server);
+    if remove || stop || moved {
       item.dependents =
         impacts(current, desired, pubsvcs, bindings, name);
       item.stopping_service = stop;
@@ -383,12 +410,10 @@ fn retry_accepts_confirmed_consumer_created_in_same_plan() {
   check_retry(&after, &plan, &steps, &committed_instances).unwrap();
   after.services.get_mut("app").unwrap().instance_id =
     "fixture-replacement".into();
-  assert_eq!(
-    check_retry(&after, &plan, &steps, &committed_instances)
-      .unwrap_err()
-      .code,
-    ErrorCode::PlanStale,
-  );
+  let err = check_retry(&after, &plan, &steps, &committed_instances)
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::PlanStale);
+  assert_eq!(err.message, "受影响服务的依赖关系已变更");
 }
 
 #[test]

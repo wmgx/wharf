@@ -78,6 +78,9 @@ fn old_hello_has_no_host_shell_capability() {
     frpc_reload,
     exec_guard_v1,
     plan_preflight_v1,
+    task_data_files,
+    task_data_sync,
+    task_data_backup,
     ..
   } = hello
   else {
@@ -135,6 +138,9 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!gateway_probe && !frpc_reload);
   assert!(!exec_guard_v1);
   assert!(!plan_preflight_v1);
+  assert!(!task_data_files);
+  assert!(!task_data_sync);
+  assert!(!task_data_backup);
 }
 
 #[test]
@@ -250,6 +256,9 @@ fn old_core_ignores_new_hello_capability() {
     forward_target_v1: false,
     egress_v2: false,
     plan_preflight_v1: false,
+    task_data_files: false,
+    task_data_sync: false,
+    task_data_backup: false,
   };
   let json = serde_json::to_string(&hello).unwrap();
   let old = serde_json::from_str::<OldAgentMsg>(&json);
@@ -366,6 +375,24 @@ impl Hub {
     let conn = conns.get_mut(server).unwrap();
     conn.data_ops = true;
     conn.files_upload_v2 = true;
+  }
+
+  pub(crate) fn enable_mock_task_data_files(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().task_data_files = true;
+  }
+
+  pub(crate) fn enable_mock_task_data_sync(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().task_data_sync = true;
+  }
+
+  pub(crate) fn enable_mock_task_data_backup(&self, server: &str) {
+    let mut conns = lock(&self.conns);
+    let conn = conns.get_mut(server).unwrap();
+    conn.task_data_backup = true;
+    conn.safe_backup = true;
+    conn.backup_v2 = true;
+    conn.backup_isolation = true;
+    conn.backup_check = true;
   }
 
   pub(crate) fn enable_mock_host_ops_v1(&self, server: &str) {
@@ -486,6 +513,9 @@ impl Hub {
       forward_target_v1: false,
       egress_v2: false,
       plan_preflight_v1: false,
+      task_data_files: false,
+      task_data_sync: false,
+      task_data_backup: false,
     };
     let closed = conn.closed.clone();
     self.register(server, conn.clone());
@@ -781,6 +811,9 @@ impl Hub {
         forward_target_v1: false,
         egress_v2: false,
         plan_preflight_v1: false,
+        task_data_files: false,
+        task_data_sync: false,
+        task_data_backup: false,
         upgrade_only: false,
       },
     );
@@ -991,6 +1024,9 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     forward_target_v1: false,
     egress_v2: false,
     plan_preflight_v1: false,
+    task_data_files: false,
+    task_data_sync: false,
+    task_data_backup: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -1111,6 +1147,9 @@ fn probe_connection(
     forward_target_v1: false,
     egress_v2: false,
     plan_preflight_v1: false,
+    task_data_files: false,
+    task_data_sync: false,
+    task_data_backup: false,
     upgrade_only: false,
   };
   (conn, rx)
@@ -1636,6 +1675,7 @@ async fn backup_move_blocks_old_agent_and_keeps_service_sync_compat()
       password: OneTimeSecret(String::new()),
       action: ResticAction::Snapshots,
       bwlimit_kbps: None,
+      target: wharf_api_types::agent::ResticTarget::Service,
       pull: wharf_api_types::agent::PullPolicy {
         mirrors: Default::default(),
         mirrors_only: false,

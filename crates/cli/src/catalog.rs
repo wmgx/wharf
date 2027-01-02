@@ -48,7 +48,13 @@ pub async fn refs(
         println!("  {}/{}", hit.kind, hit.name);
         previous = Some(resource);
       }
-      println!("    {}  {}", hit.field, hit.relation);
+      if let Some(detail) =
+        hit.detail.as_deref().filter(|d| !d.is_empty())
+      {
+        println!("    {}  {}  （{detail}）", hit.field, hit.relation);
+      } else {
+        println!("    {}  {}", hit.field, hit.relation);
+      }
     }
   });
   Ok(())
@@ -144,13 +150,19 @@ fn service(s: &TreeServiceNode) {
       let kind = match dep.kind.as_str() {
         "shared_volume" => "共享卷",
         "public_service" => "公共服务",
+        "service_link" => "声明关联",
         _ => "服务引用",
       };
       let server = dep
         .server
         .as_deref()
         .map_or_else(String::new, |name| format!(" ({name})"));
-      println!("    [{kind}] {}{server}", dep.service);
+      let note = dep
+        .note
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map_or_else(String::new, |n| format!(" — {n}"));
+      println!("    [{kind}] {}{server}{note}", dep.service);
     }
   } else if !s.dependencies.is_empty() {
     println!("    依赖：{}", s.dependencies.join("、"));

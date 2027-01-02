@@ -222,6 +222,8 @@ exit 4
   let job = Job {
     docker: &docker,
     service: "s1",
+    repo_name: "s1",
+    target: ResticTarget::Service,
     repo: "/repo".into(),
     password: "",
     http_auth: None,
@@ -253,6 +255,7 @@ fn locked_repo_error_maps_to_unlock_hint() {
     },
     "restic backup",
     "s1",
+    ResticTarget::Service,
   )
   .unwrap_err();
   assert_eq!(error.code, ErrorCode::Conflict);
@@ -297,6 +300,8 @@ exit 9
   let job = Job {
     docker: &docker,
     service: "s1",
+    repo_name: "s1",
+    target: ResticTarget::Service,
     repo: "/repo".into(),
     password: "",
     http_auth: None,
@@ -314,4 +319,65 @@ exit 9
       && b.starts_with("wharf-restic-s1-")
   );
   assert_ne!(a, b);
+}
+
+#[test]
+fn task_data_restore_replaces_only_data_keeps_deps_and_prunes_long_name()
+ {
+  let dir = tempfile::tempdir().unwrap();
+  let srv = dir.path().join("srv");
+  let restore = srv.join(".wharf-restore");
+  let task = "t".repeat(40);
+  let repo =
+    format!("{}{task}", wharf_api_types::agent::TASK_DATA_PREFIX);
+  let live_task = srv.join(&repo);
+  fs::create_dir_all(live_task.join("data")).unwrap();
+  fs::create_dir_all(live_task.join("deps")).unwrap();
+  fs::create_dir_all(live_task.join("artifacts/1")).unwrap();
+  fs::write(live_task.join("data/old.txt"), "before").unwrap();
+  fs::write(live_task.join("deps/pkg.py"), "dep-keep").unwrap();
+  fs::write(live_task.join("artifacts/1/out.txt"), "art-keep")
+    .unwrap();
+
+  let work_name = format!("{repo}-20260101-000000-abcdef12");
+  let fresh_data = restore
+    .join(&work_name)
+    .join("srv")
+    .join(&repo)
+    .join("data");
+  fs::create_dir_all(&fresh_data).unwrap();
+  fs::write(fresh_data.join("new.txt"), "after").unwrap();
+
+  let kept_name = format!("{repo}-before-20260101-000000-abcdef12");
+  let had_old = install_restored_task_data(
+    &srv, &repo, &work_name, &kept_name, "abcd1234",
+  )
+  .unwrap();
+  assert!(had_old);
+  assert_eq!(
+    fs::read_to_string(live_task.join("data/new.txt")).unwrap(),
+    "after"
+  );
+  assert!(!live_task.join("data/old.txt").exists());
+  assert_eq!(
+    fs::read_to_string(live_task.join("deps/pkg.py")).unwrap(),
+    "dep-keep"
+  );
+  assert_eq!(
+    fs::read_to_string(live_task.join("artifacts/1/out.txt"))
+      .unwrap(),
+    "art-keep"
+  );
+  assert_eq!(
+    fs::read_to_string(restore.join(&kept_name).join("old.txt"))
+      .unwrap(),
+    "before"
+  );
+  assert_eq!(
+    prune_restore_kept(&srv, 0, &Ctx::detached())
+      .unwrap()
+      .removed,
+    1
+  );
+  assert!(!restore.join(&kept_name).exists());
 }

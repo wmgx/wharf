@@ -81,15 +81,95 @@ pub async fn target(
     q.allow_unpinned,
     &mut warnings,
   )?;
+  let mut spec = crate::service_monitor::heartbeat::redact(&spec);
+  if let Some(allowed) = &auth.services {
+    crate::scope_filter::filter_service_spec_links(
+      allowed, &mut spec,
+    );
+  }
   Ok(Json(RollbackTarget {
     service: name,
     deployment_id: id,
     deployed_at: to_time(created),
-    spec: crate::service_monitor::heartbeat::redact(&spec),
+    spec,
     pins,
     commit,
     warnings,
   }))
+}
+
+/// 验收失败时计算可直接运行的回滚命令（只读查询，绝不自动回滚）。
+pub(crate) async fn suggested_rollback_command(
+  s: &AppState,
+  name: &str,
+  instance_id: &str,
+) -> (Option<String>, Option<String>) {
+  let service = name.to_string();
+  let instance = instance_id.to_string();
+  let selected = s
+    .db
+    .call(move |c| select(c, &service, &instance, None))
+    .await;
+  let Ok((id, _, Some(spec_raw), images_raw, _, commit)) = selected
+  else {
+    return (
+      None,
+      Some(format!(
+        "服务 {name} 尚无历史版本可回滚（可能是首次部署）；可先运行 wharf service logs {name} 排查，或 wharf service stop {name} --apply 止损"
+      )),
+    );
+  };
+  let Ok(spec) = serde_json::from_str::<ServiceSpec>(&spec_raw)
+  else {
+    return (
+      None,
+      Some(format!(
+        "历史部署 #{id} 配置无法解析，请运行 wharf service history {name} 查看其他版本"
+      )),
+    );
+  };
+  if let Err(err) = require_upload(s, name, id, &spec.source) {
+    return (None, Some(err.message));
+  }
+  let Ok(images) =
+    serde_json::from_str::<Vec<ImageInfo>>(&images_raw)
+  else {
+    return (
+      Some(format!(
+        "wharf service rollback {name} --to {id} --apply"
+      )),
+      None,
+    );
+  };
+  let mut warnings = Vec::new();
+  if extract_pins_and_commit(
+    name,
+    id,
+    &spec.source,
+    &images,
+    commit,
+    false,
+    &mut warnings,
+  )
+  .is_ok()
+  {
+    (
+      Some(format!(
+        "wharf service rollback {name} --to {id} --apply"
+      )),
+      None,
+    )
+  } else {
+    (
+      Some(format!(
+        "wharf service rollback {name} --to {id} --allow-unpinned --apply"
+      )),
+      Some(
+        "上一个版本缺少固定镜像 digest 或 commit，回滚命令已附加 --allow-unpinned"
+          .into(),
+      ),
+    )
+  }
 }
 
 fn require_upload(
@@ -213,6 +293,7 @@ pub(crate) fn merge_settings(
   spec.group.clone_from(&current.group);
   spec.hidden = current.hidden;
   spec.primary_domain.clone_from(&current.primary_domain);
+  spec.links.clone_from(&current.links);
   spec.start_timeout_secs = current.start_timeout_secs;
   spec.lan = current.lan;
   spec.extra_hosts.clone_from(&current.extra_hosts);

@@ -316,7 +316,7 @@ impl ServiceDeps {
     let mut uses = BTreeMap::new();
     let mut used_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, row) in &world.services {
-      let deps = crate::shared_volumes::uses(&row.spec);
+      let deps = crate::service_links::uses(&row.spec);
       for target in &deps {
         used_by
           .entry(target.clone())
@@ -488,7 +488,7 @@ pub(crate) fn service_view_with_deps(
   let silenced = crate::rules::op_silence::service_busy(state, name);
   let uses = deps
     .and_then(|d| d.uses.get(name).cloned())
-    .unwrap_or_else(|| crate::shared_volumes::uses(&row.spec));
+    .unwrap_or_else(|| crate::service_links::uses(&row.spec));
   let used_by = deps
     .map(|d| d.used_by.get(name).cloned().unwrap_or_default())
     .unwrap_or_else(|| {
@@ -497,7 +497,7 @@ pub(crate) fn service_view_with_deps(
         .services
         .iter()
         .filter(|(_, r)| {
-          crate::shared_volumes::uses(&r.spec)
+          crate::service_links::uses(&r.spec)
             .iter()
             .any(|u| u == name)
         })
@@ -613,20 +613,34 @@ pub fn gateway_view(
     }
     l
   });
-  let gate_core = if routes
-    .iter()
-    .any(|host| world.routes[host].spec.uses_gate())
-  {
+  let gate_core = if routes.iter().any(|host| {
+    let spec = &world.routes[host].spec;
+    spec.uses_gate() || spec.uses_inject_auth()
+  }) {
     snapshot::gateway_render(world, net, name)
       .ok()
       .and_then(|r| {
-        r.sites.into_iter().find_map(|s| s.gate).map(|gate| {
-          let network = if gate.core == gate.login {
-            "公网"
+        r.sites.into_iter().find_map(|s| {
+          if let Some(gate) = s.gate {
+            let network = if gate.core == gate.login {
+              "公网"
+            } else {
+              "内网"
+            };
+            Some(format!("{network} ({})", gate.core))
+          } else if let Some(core) =
+            s.inject.filter(|i| i.auth_only).and_then(|i| i.core)
+          {
+            let network =
+              if net.gate_login.as_deref() == Some(core.as_str()) {
+                "公网"
+              } else {
+                "内网"
+              };
+            Some(format!("{network} ({core})"))
           } else {
-            "内网"
-          };
-          format!("{network} ({})", gate.core)
+            None
+          }
         })
       })
   } else {
@@ -1298,6 +1312,12 @@ pub fn compact_status(status: &mut Status) {
         .omitted
         .insert("spec.error_page_404".into(), page.len());
     }
+    if let Some(inject) = view.spec.inject.as_mut() {
+      view
+        .omitted
+        .insert("spec.inject.js".into(), inject.js.len());
+      inject.js.clear();
+    }
     if let Some(script) = view
       .spec
       .sso
@@ -1618,6 +1638,7 @@ mod tests {
             image: None,
             env: BTreeMap::new(),
             hook: Some("secret_hook_token_1234567890".into()),
+            backup: None,
           },
           timeout_secs: 600,
           enabled: true,

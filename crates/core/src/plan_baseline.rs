@@ -176,6 +176,7 @@ impl BaselineScope {
         let (provider, service) = name.split_once('/')?;
         self.pubsvc(snap, provider, service);
       }
+      "task" => self.add("task", name),
       kind if resource_kind(kind) => self.add(kind, name),
       _ => return None,
     }
@@ -228,6 +229,21 @@ impl BaselineScope {
         self.add("service", service);
         self.add("server", from);
         self.add("server", to);
+      }
+      Step::TaskMove { task, from, to, .. } => {
+        self.add("task", task);
+        self.add("server", from);
+        self.add("server", to);
+      }
+      Step::TaskRestore {
+        task,
+        server,
+        target,
+        ..
+      } => {
+        self.add("task", task);
+        self.add("server", server);
+        self.add("server", target);
       }
       Step::ServiceLimitsUpdate { server, job, .. } => {
         self.add("server", server);
@@ -326,6 +342,7 @@ impl BaselineScope {
       | Step::Backup { .. }
       | Step::BackupMove { .. }
       | Step::Restore { .. }
+      | Step::TaskBackup { .. }
       | Step::Rebuild { .. }
       | Step::CleanupData { .. }
       | Step::CleanupArchive { .. }
@@ -381,6 +398,16 @@ impl BaselineScope {
         });
         if port_change && let Some(new) = new {
           self.port_servers.insert(new.spec.server.clone());
+        }
+        if let Some(new) = new
+          && old.map(|o| &o.spec.links) != Some(&new.spec.links)
+        {
+          for target in new.spec.links.keys() {
+            if !old.is_some_and(|o| o.spec.links.contains_key(target))
+            {
+              self.add("service", target);
+            }
+          }
         }
         if old.is_some_and(|old| {
           new.is_none_or(|new| {
@@ -560,7 +587,7 @@ impl BaselineScope {
             self.add("server", server);
           }
           self.watch_core_routes |=
-            spec.sso.is_some() || spec.uses_share_gate();
+            spec.uses_gate() || spec.uses_inject_auth();
           if spec.internal
             || !spec.internal_paths.is_empty()
             || spec.mask_5xx
@@ -713,7 +740,7 @@ impl BaselineScope {
           self.inputs.secrets.insert(secret.clone());
         }
       }
-      "var" | "bookmark" | "action_set" => {}
+      "var" | "bookmark" | "action_set" | "task" => {}
       _ => return None,
     }
     Some(())

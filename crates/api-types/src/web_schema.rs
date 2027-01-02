@@ -54,6 +54,13 @@ pub fn web_schema() -> Value {
   let _ =
     generator.subschema_for::<view::SsoUserTotpConfirmRequest>();
   let _ = generator.subschema_for::<view::SsoUserRevokeResult>();
+  let _ = generator.subschema_for::<view::PasskeyView>();
+  let _ =
+    generator.subschema_for::<view::PasskeyRegisterBeginRequest>();
+  let _ = generator.subschema_for::<view::PasskeyChallengeResponse>();
+  let _ = generator.subschema_for::<view::PasskeyRenameRequest>();
+  let _ = generator.subschema_for::<view::PasskeyDeleteRequest>();
+  let _ = generator.subschema_for::<view::PasskeyDeleteResult>();
   let _ = generator.subschema_for::<spec::PrivateNetwork>();
   let _ = generator.subschema_for::<view::CoreAddress>();
   let _ = generator.subschema_for::<view::CoreAddresses>();
@@ -95,6 +102,10 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::RouteView>();
   let _ = generator.subschema_for::<view::RouteFailoverRequest>();
   let _ = generator.subschema_for::<view::RouteFailoverView>();
+  let _ = generator
+    .subschema_for::<crate::route_explain::RouteExplainRequest>();
+  let _ = generator
+    .subschema_for::<crate::route_explain::RouteExplainView>();
   let _ = generator.subschema_for::<view::ProbeView>();
   let _ = generator.subschema_for::<spec::EdgeKind>();
   let _ = generator.subschema_for::<spec::EdgeSource>();
@@ -184,6 +195,8 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::DataView>();
   let _ = generator.subschema_for::<view::ServiceStatus>();
   let _ = generator.subschema_for::<view::TaskKind>();
+  let _ = generator.subschema_for::<plan::TaskMovePlan>();
+  let _ = generator.subschema_for::<plan::TaskRestorePlan>();
   let _ = generator.subschema_for::<view::TaskSpec>();
   let _ = generator.subschema_for::<view::ServiceRenderView>();
   let _ = generator.subschema_for::<view::ServiceExecResponse>();

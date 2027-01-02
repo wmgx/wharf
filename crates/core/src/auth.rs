@@ -343,7 +343,7 @@ async fn authenticate(
   let perms = decode_perms(&row.perms).ok_or_else(unauthorized)?;
   if row.max_uses.is_some() && !skip_activity {
     if !track_activity {
-      return Err(AppError::from(crate::core_move::busy()));
+      return Err(AppError::from(state.core_move.busy_error()));
     }
     let name = row.name.clone();
     let consume_hash = hash.clone();

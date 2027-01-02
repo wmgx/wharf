@@ -134,11 +134,11 @@ pub fn check_service_scope(
       [
         "",
         "api",
-        "status" | "brief" | "services" | "routes" | "certs"
+        "status" | "brief" | "diff" | "services" | "routes" | "certs"
         | "shares" | "data" | "alerts" | "doctor" | "report"
         | "schedule" | "uptime" | "export" | "plans" | "runs"
         | "secrets" | "tasks" | "refs" | "tree" | "search" | "lint"
-        | "events",
+        | "events" | "waste",
       ]
       | ["", "api", "alerts", "history"]
       | ["", "api", "data", "cleanup"]
@@ -185,12 +185,13 @@ pub fn check_service_scope(
       ["", "api", "alerts", id] if *id != "options" => {
         *method == Method::PUT
       }
-      ["", "api", "routes", _, "cert", "retry"]
+      ["", "api", "routes", "explain"]
+      | ["", "api", "routes", _, "cert", "retry"]
       | ["", "api", "routes", _, "failover"]
       | ["", "api", "routes", _, "sso", "test" | "refresh"]
       | ["", "api", "sso", "test-all"]
       | ["", "api", "ip-acl", "allow-me"]
-      | ["", "api", "plan" | "apply" | "undo"]
+      | ["", "api", "plan" | "apply" | "undo" | "verify"]
       | ["", "api", "data", "cleanup"]
       | ["", "api", "runs", _, "cancel" | "retry"]
       | ["", "api", "convert", "docker-run"] => {
@@ -552,6 +553,22 @@ pub fn require_plan_request(
         ));
       }
     }
+    for (target, note) in &spec.links {
+      if !services.contains(target) {
+        let unchanged_undo = req.undo_of.is_some()
+          && current
+            .services
+            .get(name)
+            .and_then(|row| row.spec.links.get(target))
+            == Some(note);
+        if !unchanged_undo {
+          return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "服务关联目标超出令牌范围",
+          ));
+        }
+      }
+    }
   }
   let shared_refs = req
     .partial
@@ -714,6 +731,42 @@ pub fn require_plan_request(
   }
 }
 
+/// 受限令牌写入服务时，将当前配置中超出令牌范围的 `spec.links` 键原样保留，
+/// 避免受限读出后原样写回导致范围外关联丢失或产生多余 plan diff。
+pub fn preserve_hidden_service_links(
+  auth: &Auth,
+  current: &World,
+  req: &mut PlanRequest,
+) {
+  let Some(services) = &auth.services else {
+    return;
+  };
+  let merge =
+    |name: &str, spec: &mut wharf_api_types::spec::ServiceSpec| {
+      if !services.contains(name) {
+        return;
+      }
+      let Some(row) = current.services.get(name) else {
+        return;
+      };
+      for (target, note) in &row.spec.links {
+        if !services.contains(target) {
+          spec.links.insert(target.clone(), note.clone());
+        }
+      }
+    };
+  if let Some(partial) = &mut req.partial {
+    for (name, spec) in &mut partial.services {
+      merge(name, spec);
+    }
+  }
+  for change in &mut req.changes {
+    if let Change::UpsertService { name, spec, .. } = change {
+      merge(name, spec);
+    }
+  }
+}
+
 pub(crate) fn redact_plan_baseline(
   auth: &Auth,
   plan: &mut Plan,
@@ -770,6 +823,7 @@ mod tests {
     for path in [
       "/api/services/other/logs",
       "/api/services/other/files",
+      "/api/services/other/config-files/diff",
       "/api/core/logs",
       "/api/gateways/edge/config",
       "/api/servers/s1/agent-logs",
@@ -874,6 +928,8 @@ mod tests {
     for path in [
       "/api/status",
       "/api/brief",
+      "/api/diff",
+      "/api/services/blog/config-files/diff",
       "/api/kb/incidents",
       "/api/kb/decisions",
       "/api/kb/handoffs",
@@ -907,8 +963,10 @@ mod tests {
       (Method::POST, "/api/alerts/unack"),
       (Method::POST, "/api/alerts/custom"),
       (Method::DELETE, "/api/alerts/custom/slow"),
+      (Method::POST, "/api/routes/explain"),
       (Method::POST, "/api/routes/blog.example.com/cert/retry"),
       (Method::POST, "/api/routes/blog.example.com/failover"),
+      (Method::POST, "/api/verify"),
       (Method::PUT, "/api/routes/blog.example.com/note"),
     ] {
       assert!(check_service_scope(&scope, &method, path), "{path}");

@@ -5,18 +5,11 @@
 
 use std::{
   collections::BTreeSet,
-  fs::{self, OpenOptions},
-  io::Write as _,
-  os::unix::fs::OpenOptionsExt,
-  path::Path,
+  fs,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use chacha20poly1305::{
-  ChaCha20Poly1305, KeyInit, Nonce,
-  aead::{Aead, Payload},
-};
 use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -26,6 +19,35 @@ use wharf_api_types::{
   spec::AdoptSpec,
   view::{Applied, ImportRecord, LastOp, OpStatus},
 };
+
+mod credentials;
+mod key_files;
+mod recovery;
+mod rekey;
+mod rekey_purge;
+mod slots;
+
+pub use credentials::CredentialsKey;
+pub use key_files::{
+  CREDENTIALS_KEY_FILE, CREDENTIALS_KEY_NEXT_FILE,
+  CREDENTIALS_KEY_PREV_FILE, KEY_FINGERPRINT_SETTING,
+  PREV_EXPIRES_AT_SETTING, PREV_FINGERPRINT_SETTING,
+  REKEY_AT_SETTING,
+};
+pub(crate) use key_files::{KeyFileRead, read_regular_key_file};
+#[cfg(test)]
+pub(crate) use key_files::{ZeroizingKey, key_fingerprint};
+pub(crate) use rekey::RekeyParams;
+#[cfg(test)]
+pub(crate) use rekey::{RekeyFault, RekeyPauseHook};
+#[cfg(test)]
+mod rekey_fault_tests;
+#[cfg(test)]
+mod rekey_tests;
+#[cfg(test)]
+use slots::ENCRYPTED;
+use slots::EncryptedSlot;
+pub use slots::verify_snapshot_decryptable;
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
@@ -435,6 +457,8 @@ CREATE INDEX undo_records_pending ON undo_records(seq)
   WHERE undo_of IS NULL AND undone_by IS NULL;
 "#,
   "ALTER TABLE accounts ADD COLUMN display_name TEXT;",
+  crate::passkey::MIGRATION,
+  "ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
 ];
 
 const P24_5_MIGRATION: &str = r#"
@@ -800,10 +824,16 @@ fn restrict_db_file(path: &Path) {
   }
 }
 
+struct DbInner {
+  conn: Connection,
+  credentials: CredentialsKey,
+  credentials_broken: bool,
+  key_path: Option<PathBuf>,
+}
+
 #[derive(Clone)]
 pub struct Db {
-  conn: Arc<Mutex<Connection>>,
-  credentials: Arc<CredentialsKey>,
+  inner: Arc<Mutex<DbInner>>,
 }
 
 impl Db {
@@ -848,13 +878,13 @@ impl Db {
       tx.pragma_update(None, "user_version", i + 1)?;
       tx.commit()?;
     }
-    let credentials = match key_path {
-      Some(path) => CredentialsKey::load(&conn, path)?,
-      None => CredentialsKey::new(&[0; 32]),
-    };
     let fenced = setting(&conn, "core_move.fence")
       .map_err(|e| anyhow::anyhow!(e.message))?
       .is_some();
+    let credentials = match key_path {
+      Some(path) => CredentialsKey::load(&conn, path, fenced)?,
+      None => CredentialsKey::new(&[0; 32]),
+    };
     if !fenced
       && credentials
         .migrate(&mut conn)
@@ -863,8 +893,12 @@ impl Db {
       conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     }
     Ok(Self {
-      conn: Arc::new(Mutex::new(conn)),
-      credentials: Arc::new(credentials),
+      inner: Arc::new(Mutex::new(DbInner {
+        conn,
+        credentials,
+        credentials_broken: false,
+        key_path: key_path.map(Path::to_path_buf),
+      })),
     })
   }
 
@@ -889,10 +923,10 @@ impl Db {
     F:
       FnOnce(&mut Connection) -> Result<R, ApiError> + Send + 'static,
   {
-    let conn = self.conn.clone();
+    let inner = self.inner.clone();
     tokio::task::spawn_blocking(move || {
-      let mut conn = conn.lock().unwrap_or_else(|p| p.into_inner());
-      f(&mut conn)
+      let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+      f(&mut guard.conn)
     })
     .await
     .map_err(|e| ApiError::internal(format!("数据库任务失败：{e}")))?
@@ -908,8 +942,21 @@ impl Db {
       + Send
       + 'static,
   {
-    let key = self.credentials.clone();
-    self.call(move |c| f(c, &key)).await
+    let inner = self.inner.clone();
+    tokio::task::spawn_blocking(move || {
+      let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+      if guard.credentials_broken {
+        return Err(ApiError::internal(
+          "主密钥状态未决，请重启控制面完成恢复",
+        ));
+      }
+      let DbInner {
+        conn, credentials, ..
+      } = &mut *guard;
+      f(conn, credentials)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("数据库任务失败：{e}")))?
   }
 
   /// 将 WAL 刷回主库并截断，供优雅停机调用。
@@ -1279,6 +1326,20 @@ pub fn versions(
   rows.collect::<Result<_, _>>().map_err(sql_err)
 }
 
+pub fn task_version(
+  conn: &Connection,
+  name: &str,
+) -> Result<Option<u64>, ApiError> {
+  conn
+    .query_row(
+      "SELECT version FROM tasks WHERE name = ?1",
+      [name],
+      |r| r.get::<_, i64>(0).map(|v| v as u64),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
 // AGENTS
 
 #[derive(Debug, Clone)]
@@ -1348,624 +1409,9 @@ pub fn agent(
 
 // SECRETS
 
-pub const CREDENTIALS_KEY_FILE: &str = "secrets.key";
-const ENCRYPTED: &str = "enc:v1:";
-const CREDENTIAL_COLUMNS: [(&str, &str); 3] = [
-  ("secrets", "value"),
-  ("app_accounts", "password"),
-  ("accounts", "token"),
-];
-const ENCRYPTED_SETTINGS: &[&str] = &[
-  "gate.key",
-  "gate.key.prev",
-  "gate.rt_key",
-  "gate.revocation_seed",
-  "oidc.rsa",
-  "oidc.rsa.prev",
-  "oidc.client_key",
-  "oidc.refresh_key",
-  "oidc.sub_seed",
-];
-const ADMIN_TOTP_COLUMNS: [&str; 2] = ["totp_secret", "totp_pending"];
-
-pub struct CredentialsKey(ChaCha20Poly1305);
-
-fn table_has_column(
-  c: &Connection,
-  table: &str,
-  column: &str,
-) -> bool {
-  let Ok(mut stmt) =
-    c.prepare(&format!("PRAGMA table_info({table})"))
-  else {
-    return false;
-  };
-  stmt
-    .query_map([], |r| r.get::<_, String>(1))
-    .ok()
-    .is_some_and(|rows| rows.flatten().any(|name| name == column))
-}
-
-pub fn verify_snapshot_decryptable(
-  c: &Connection,
-  path: &Path,
-) -> Result<(), ApiError> {
-  let invalid = || {
-    ApiError::new(
-      wharf_api_types::ErrorCode::Conflict,
-      "快照中的加密凭据无法用当前主密钥解密",
-    )
-    .with_hint("核对数据目录中的 secrets.key")
-  };
-  let load_key = || -> Result<CredentialsKey, ApiError> {
-    let bytes = fs::read(path).map_err(|_| invalid())?;
-    let bytes = bytes.as_slice().try_into().map_err(|_| invalid())?;
-    Ok(CredentialsKey::new(bytes))
-  };
-  let has_table = |table: &str| -> Result<bool, ApiError> {
-    c.query_row(
-      "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
-      [table],
-      |r| r.get(0),
-    )
-    .map_err(|_| invalid())
-  };
-  for (table, column) in CREDENTIAL_COLUMNS {
-    if !has_table(table)? {
-      continue;
-    }
-    let row: Option<(String, String)> = c
-      .query_row(
-        &format!(
-          "SELECT name, {column} FROM {table} WHERE instr({column}, ?1) = 1 LIMIT 1"
-        ),
-        [ENCRYPTED],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-      )
-      .optional()
-      .map_err(|_| invalid())?;
-    if let Some((name, value)) = row {
-      load_key()?
-        .decrypt(table, &name, &value)
-        .map_err(|_| invalid())?;
-    }
-  }
-  if has_table("settings")? {
-    for key_name in ENCRYPTED_SETTINGS {
-      let row: Option<String> = c
-        .query_row(
-          "SELECT value FROM settings WHERE key = ?1 AND instr(value, ?2) = 1 LIMIT 1",
-          params![key_name, ENCRYPTED],
-          |r| r.get(0),
-        )
-        .optional()
-        .map_err(|_| invalid())?;
-      if let Some(value) = row {
-        load_key()?
-          .decrypt("settings", key_name, &value)
-          .map_err(|_| invalid())?;
-      }
-    }
-  }
-  if has_table("admin")? {
-    for col in ADMIN_TOTP_COLUMNS {
-      if !table_has_column(c, "admin", col) {
-        continue;
-      }
-      let row: Option<String> = c
-        .query_row(
-          &format!(
-            "SELECT {col} FROM admin WHERE id = 1 AND instr({col}, ?1) = 1 LIMIT 1"
-          ),
-          [ENCRYPTED],
-          |r| r.get(0),
-        )
-        .optional()
-        .map_err(|_| invalid())?;
-      if let Some(value) = row {
-        load_key()?
-          .decrypt("admin", col, &value)
-          .map_err(|_| invalid())?;
-      }
-    }
-  }
-  if has_table("sso_users")? {
-    let row: Option<(String, String)> = c
-      .query_row(
-        "SELECT username, totp_secret FROM sso_users WHERE totp_secret IS NOT NULL AND instr(totp_secret, ?1) = 1 LIMIT 1",
-        [ENCRYPTED],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-      )
-      .optional()
-      .map_err(|_| invalid())?;
-    if let Some((username, value)) = row {
-      load_key()?
-        .decrypt("sso_users", &username, &value)
-        .map_err(|_| invalid())?;
-    }
-  }
-  Ok(())
-}
-
-impl CredentialsKey {
-  fn new(bytes: &[u8; 32]) -> Self {
-    Self(ChaCha20Poly1305::new(bytes.into()))
-  }
-
-  fn load(conn: &Connection, path: &Path) -> anyhow::Result<Self> {
-    use anyhow::Context;
-    let read = fs::read(path);
-    if let Ok(bytes) = &read
-      && let Ok(bytes) = <&[u8; 32]>::try_from(bytes.as_slice())
-    {
-      return Ok(Self::new(bytes));
-    }
-    let missing = read
-      .as_ref()
-      .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if !missing && let Err(e) = read {
-      return Err(e)
-        .with_context(|| format!("读取主密钥 {}", path.display()));
-    }
-    for (table, column) in CREDENTIAL_COLUMNS {
-      let name: Option<String> = conn
-        .query_row(
-          &format!(
-            "SELECT name FROM {table} WHERE instr({column}, ?1) = 1 LIMIT 1"
-          ),
-          [ENCRYPTED],
-          |r| r.get(0),
-        )
-        .optional()?;
-      if let Some(name) = name {
-        anyhow::bail!("{}", Self::decrypt_error(&name).message);
-      }
-    }
-    for key_name in ENCRYPTED_SETTINGS {
-      let found: Option<String> = conn
-        .query_row(
-          "SELECT key FROM settings WHERE key = ?1 AND instr(value, ?2) = 1 LIMIT 1",
-          params![key_name, ENCRYPTED],
-          |r| r.get(0),
-        )
-        .optional()?;
-      if let Some(name) = found {
-        anyhow::bail!("{}", Self::decrypt_error(&name).message);
-      }
-    }
-    for col in ADMIN_TOTP_COLUMNS {
-      let found: Option<String> = conn
-        .query_row(
-          &format!(
-            "SELECT {col} FROM admin WHERE id = 1 AND instr({col}, ?1) = 1 LIMIT 1"
-          ),
-          [ENCRYPTED],
-          |r| r.get(0),
-        )
-        .optional()?;
-      if found.is_some() {
-        anyhow::bail!("{}", Self::decrypt_error(col).message);
-      }
-    }
-    anyhow::ensure!(
-      missing,
-      "主密钥文件长度不对：{}",
-      path.display()
-    );
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes)
-      .map_err(|_| anyhow::anyhow!("随机数不可用"))?;
-    let mut file = OpenOptions::new()
-      .create_new(true)
-      .write(true)
-      .mode(0o600)
-      .open(path)
-      .with_context(|| format!("创建主密钥 {}", path.display()))?;
-    if let Err(e) =
-      file.write_all(&bytes).and_then(|()| file.sync_all())
-    {
-      let _ = fs::remove_file(path);
-      return Err(e)
-        .with_context(|| format!("写入主密钥 {}", path.display()));
-    }
-    Ok(Self::new(&bytes))
-  }
-
-  fn decrypt_error(name: &str) -> ApiError {
-    ApiError::internal(format!("主密钥不匹配，无法解密密钥 {name}"))
-  }
-
-  fn encrypt(
-    &self,
-    table: &str,
-    name: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    let mut nonce = [0; 12];
-    getrandom::fill(&mut nonce)
-      .map_err(|_| ApiError::internal("随机数不可用"))?;
-    let aad = format!("{table}:{name}");
-    let ciphertext = self
-      .0
-      .encrypt(
-        Nonce::from_slice(&nonce),
-        Payload {
-          msg: value.as_bytes(),
-          aad: aad.as_bytes(),
-        },
-      )
-      .map_err(|_| {
-        ApiError::internal(format!("无法加密密钥 {name}"))
-      })?;
-    let mut record = nonce.to_vec();
-    record.extend(ciphertext);
-    Ok(format!("{ENCRYPTED}{}", STANDARD.encode(record)))
-  }
-
-  fn decrypt(
-    &self,
-    table: &str,
-    name: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    let err = || Self::decrypt_error(name);
-    let bytes = STANDARD
-      .decode(value.strip_prefix(ENCRYPTED).ok_or_else(err)?)
-      .map_err(|_| err())?;
-    let (nonce, ciphertext) =
-      bytes.split_at_checked(12).ok_or_else(err)?;
-    let aad = format!("{table}:{name}");
-    let plaintext = self
-      .0
-      .decrypt(
-        Nonce::from_slice(nonce),
-        Payload {
-          msg: ciphertext,
-          aad: aad.as_bytes(),
-        },
-      )
-      .map_err(|_| err())?;
-    String::from_utf8(plaintext).map_err(|_| err())
-  }
-
-  fn decrypt_compat(
-    &self,
-    table: &str,
-    name: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    if value.starts_with(ENCRYPTED) {
-      self.decrypt(table, name, value)
-    } else {
-      Ok(value.to_string())
-    }
-  }
-
-  fn migrate(&self, conn: &mut Connection) -> Result<bool, ApiError> {
-    let tx = conn.transaction().map_err(sql_err)?;
-    let mut changed = false;
-    for (table, column) in CREDENTIAL_COLUMNS {
-      let mut read = tx
-        .prepare(&format!("SELECT name, {column} FROM {table}"))
-        .map_err(sql_err)?;
-      let rows = read
-        .query_map([], |row| {
-          Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sql_err)?;
-      let mut write = tx
-        .prepare(&format!(
-          "UPDATE {table} SET {column} = ?2 WHERE name = ?1"
-        ))
-        .map_err(sql_err)?;
-      for (name, value) in rows {
-        if value.starts_with(ENCRYPTED) {
-          self.decrypt(table, &name, &value)?;
-        } else {
-          write
-            .execute(params![
-              name,
-              self.encrypt(table, &name, &value)?
-            ])
-            .map_err(sql_err)?;
-          changed = true;
-        }
-      }
-    }
-    for key_name in ENCRYPTED_SETTINGS {
-      let value: Option<String> = tx
-        .query_row(
-          "SELECT value FROM settings WHERE key = ?1",
-          [key_name],
-          |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql_err)?;
-      if let Some(value) = value {
-        if value.starts_with(ENCRYPTED) {
-          self.decrypt("settings", key_name, &value)?;
-        } else {
-          tx.execute(
-            "UPDATE settings SET value = ?2 WHERE key = ?1",
-            params![
-              key_name,
-              self.encrypt("settings", key_name, &value)?
-            ],
-          )
-          .map_err(sql_err)?;
-          changed = true;
-        }
-      }
-    }
-    for col in ADMIN_TOTP_COLUMNS {
-      let value: Option<Option<String>> = tx
-        .query_row(
-          &format!("SELECT {col} FROM admin WHERE id = 1"),
-          [],
-          |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql_err)?;
-      if let Some(Some(value)) = value {
-        if value.starts_with(ENCRYPTED) {
-          self.decrypt("admin", col, &value)?;
-        } else {
-          tx.execute(
-            &format!("UPDATE admin SET {col} = ?1 WHERE id = 1"),
-            [self.encrypt("admin", col, &value)?],
-          )
-          .map_err(sql_err)?;
-          changed = true;
-        }
-      }
-    }
-    tx.commit().map_err(sql_err)?;
-    Ok(changed)
-  }
-
-  pub fn setting(
-    &self,
-    conn: &Connection,
-    name: &str,
-  ) -> Result<Option<String>, ApiError> {
-    setting(conn, name)?
-      .map(|value| self.decrypt_compat("settings", name, &value))
-      .transpose()
-  }
-
-  pub fn set_setting(
-    &self,
-    conn: &Connection,
-    name: &str,
-    value: Option<&str>,
-  ) -> Result<(), ApiError> {
-    let encrypted = value
-      .map(|v| self.encrypt("settings", name, v))
-      .transpose()?;
-    set_setting(conn, name, encrypted.as_deref())
-  }
-
-  pub fn put_account(
-    &self,
-    conn: &Connection,
-    mut row: AccountRow,
-  ) -> Result<AccountRow, ApiError> {
-    let token = self.encrypt("accounts", &row.name, &row.token)?;
-    row.display_name = conn
-      .query_row(
-        "INSERT INTO accounts (name, kind, token, zones, warnings, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (name) DO UPDATE SET token = excluded.token,
-           zones = excluded.zones, warnings = excluded.warnings, updated_at = excluded.updated_at
-         WHERE accounts.kind = excluded.kind RETURNING display_name",
-        params![
-          row.name,
-          row.kind,
-          token,
-          serde_json::to_string(&row.zones).map_err(json_err)?,
-          serde_json::to_string(&row.warnings).map_err(json_err)?,
-          row.updated_at
-        ],
-        |r| r.get(0),
-      )
-      .optional()
-      .map_err(sql_err)?
-      .ok_or_else(|| {
-        ApiError::invalid("同名账号已属于其他厂商，请换一个名字")
-      })?;
-    Ok(row)
-  }
-
-  pub fn encrypt_admin_field(
-    &self,
-    field: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    self.encrypt("admin", field, value)
-  }
-
-  pub fn decrypt_admin_field(
-    &self,
-    field: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    self.decrypt_compat("admin", field, value)
-  }
-
-  pub fn secret(
-    &self,
-    conn: &Connection,
-    name: &str,
-  ) -> Result<Option<String>, ApiError> {
-    let value: Option<String> = conn
-      .query_row(
-        "SELECT value FROM secrets WHERE name = ?1",
-        [name],
-        |r| r.get(0),
-      )
-      .optional()
-      .map_err(sql_err)?;
-    value
-      .map(|value| self.decrypt("secrets", name, &value))
-      .transpose()
-  }
-
-  pub fn rotate_secret(
-    &self,
-    conn: &Connection,
-    name: &str,
-    value: &str,
-    now: i64,
-    keep_until: Option<i64>,
-    create: bool,
-  ) -> Result<(), ApiError> {
-    let tx = conn.unchecked_transaction().map_err(sql_err)?;
-    self
-      .rotate_secret_in(&tx, name, value, now, keep_until, create)?;
-    tx.commit().map_err(sql_err)
-  }
-
-  pub(crate) fn rotate_secret_in(
-    &self,
-    tx: &rusqlite::Transaction<'_>,
-    name: &str,
-    value: &str,
-    now: i64,
-    keep_until: Option<i64>,
-    create: bool,
-  ) -> Result<(), ApiError> {
-    match self.secret(tx, name)? {
-      None if create => {
-        self.put_secret(tx, name, value, now, false)?
-      }
-      None => return Err(secret_not_found(name)),
-      Some(old) if old != value => {
-        crate::pending::egress_secret_changed(tx, name, value)?;
-        let previous = keep_until
-          .map(|_| self.encrypt("secrets:prev", name, &old))
-          .transpose()?;
-        tx.execute(
-          "UPDATE secrets SET value = ?2, updated_at = ?3, prev_value = ?4,
-           prev_expires_at = ?5 WHERE name = ?1",
-          params![name, self.encrypt("secrets", name, value)?, now, previous, keep_until],
-        ).map_err(sql_err)?;
-      }
-      Some(_) if keep_until.is_none() => {
-        clear_secret_prev(tx, name)?;
-      }
-      Some(_) => {}
-    }
-    Ok(())
-  }
-
-  pub fn rollback_secret(
-    &self,
-    conn: &Connection,
-    name: &str,
-    now: i64,
-  ) -> Result<(), ApiError> {
-    let tx = conn.unchecked_transaction().map_err(sql_err)?;
-    let previous: Option<String> = tx
-      .query_row(
-        "SELECT CASE WHEN prev_expires_at > ?2 THEN prev_value END FROM secrets WHERE name = ?1",
-        params![name, now],
-        |row| row.get(0),
-      )
-      .optional()
-      .map_err(sql_err)?
-      .ok_or_else(|| secret_not_found(name))?;
-    clear_secret_prev(&tx, name)?;
-    if let Some(previous) = previous {
-      let value = self.decrypt("secrets:prev", name, &previous)?;
-      crate::pending::egress_secret_changed(&tx, name, &value)?;
-      self.put_secret(&tx, name, &value, now, true)?;
-      return tx.commit().map_err(sql_err);
-    }
-    tx.commit().map_err(sql_err)?;
-    Err(
-      ApiError::invalid(format!(
-        "密钥 {name} 没有可回退的旧值（未保留或已过期）"
-      ))
-      .with_hint("用 wharf secret set 重新写入需要的值"),
-    )
-  }
-
-  pub fn put_secret(
-    &self,
-    conn: &Connection,
-    name: &str,
-    value: &str,
-    now: i64,
-    replace: bool,
-  ) -> Result<(), ApiError> {
-    let value = self.encrypt("secrets", name, value)?;
-    conn.execute(
-      "INSERT INTO secrets (name, value, updated_at) VALUES (?1, ?2, ?3)
-       ON CONFLICT (name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE ?4",
-      params![name, value, now, replace],
-    ).map_err(sql_err)?;
-    Ok(())
-  }
-
-  pub fn app_password(
-    &self,
-    conn: &Connection,
-    name: &str,
-  ) -> Result<Option<String>, ApiError> {
-    let value: Option<String> = conn
-      .query_row(
-        "SELECT password FROM app_accounts WHERE name = ?1",
-        [name],
-        |r| r.get(0),
-      )
-      .optional()
-      .map_err(sql_err)?;
-    value
-      .map(|value| self.decrypt("app_accounts", name, &value))
-      .transpose()
-  }
-
-  pub fn encrypt_sso_user_totp(
-    &self,
-    username: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    self.encrypt("sso_users", username, value)
-  }
-
-  pub fn decrypt_sso_user_totp(
-    &self,
-    username: &str,
-    value: &str,
-  ) -> Result<String, ApiError> {
-    self.decrypt("sso_users", username, value)
-  }
-
-  pub fn put_app_account(
-    &self,
-    conn: &Connection,
-    name: &str,
-    username: &str,
-    password: &str,
-    note: Option<&str>,
-    now: i64,
-  ) -> Result<(), ApiError> {
-    let password = self.encrypt("app_accounts", name, password)?;
-    conn.execute(
-      "INSERT INTO app_accounts (name, username, password, note, updated_at) VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5)
-       ON CONFLICT (name) DO UPDATE SET username = excluded.username, password = excluded.password,
-       note = COALESCE(?4, app_accounts.note), updated_at = excluded.updated_at",
-      params![name, username, password, note, now],
-    ).map_err(sql_err)?;
-    Ok(())
-  }
-}
-
 pub const DEFAULT_SECRET_KEEP_DAYS: u16 = 7;
 
-fn secret_not_found(name: &str) -> ApiError {
+pub(super) fn secret_not_found(name: &str) -> ApiError {
   ApiError::not_found(format!("密钥 {name} 不存在"))
     .suggest(format!("wharf secret set {name}"))
 }
@@ -2023,7 +1469,11 @@ pub fn previous_secrets(
   rows
     .map(|row| {
       let (name, value) = row.map_err(sql_err)?;
-      let value = key.decrypt("secrets:prev", &name, &value)?;
+      let value = key.decrypt_slot(
+        EncryptedSlot::SecretPrevValue,
+        &name,
+        &value,
+      )?;
       Ok((name, value))
     })
     .collect()
@@ -2044,7 +1494,11 @@ pub fn secrets(
   rows
     .map(|row| {
       let (name, value) = row.map_err(sql_err)?;
-      let value = key.decrypt("secrets", &name, &value)?;
+      let value = key.decrypt_slot(
+        EncryptedSlot::SecretValue,
+        &name,
+        &value,
+      )?;
       Ok((name, value))
     })
     .collect()
@@ -2073,8 +1527,8 @@ pub fn service_values(
     if account_refs.is_none_or(|refs| refs.contains(&password)) {
       values.insert(
         password,
-        key.decrypt(
-          "app_accounts",
+        key.decrypt_slot(
+          EncryptedSlot::AppAccountPassword,
           &name,
           &row.get::<_, String>(2).map_err(sql_err)?,
         )?,
@@ -2346,7 +1800,11 @@ pub fn accounts(
       updated_at,
       display_name,
     ) = row.map_err(sql_err)?;
-    let token = key.decrypt_compat("accounts", &name, &token)?;
+    let token = key.decrypt_slot_compat(
+      EncryptedSlot::AccountToken,
+      &name,
+      &token,
+    )?;
     out.push(AccountRow {
       display_name,
       name,
@@ -3291,11 +2749,19 @@ mod tests {
 
   #[test]
   fn credentials_round_trip_and_reject_tampering() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let key = CredentialsKey::new(&[5; 32]);
-    let stored =
-      key.encrypt("secrets", "example", "fixture-value").unwrap();
+    let stored = key
+      .encrypt_slot(
+        EncryptedSlot::SecretValue,
+        "example",
+        "fixture-value",
+      )
+      .unwrap();
     assert_eq!(
-      key.decrypt("secrets", "example", &stored).unwrap(),
+      key
+        .decrypt_slot(EncryptedSlot::SecretValue, "example", &stored)
+        .unwrap(),
       "fixture-value"
     );
     let mut raw = STANDARD
@@ -3303,7 +2769,15 @@ mod tests {
       .unwrap();
     *raw.last_mut().unwrap() ^= 1;
     let tampered = format!("{ENCRYPTED}{}", STANDARD.encode(raw));
-    assert!(key.decrypt("secrets", "example", &tampered).is_err());
+    assert!(
+      key
+        .decrypt_slot(
+          EncryptedSlot::SecretValue,
+          "example",
+          &tampered
+        )
+        .is_err()
+    );
   }
 
   #[tokio::test]

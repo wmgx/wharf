@@ -10,9 +10,9 @@ use crate::{
 };
 
 // 从历史和当前配置两边反序列化成同一套类型。None 表示提交后资源不存在。
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Content {
+pub(crate) enum Content {
   Server(Box<spec::ServerSettings>),
   Service {
     spec: Box<spec::ServiceSpec>,
@@ -31,7 +31,10 @@ pub(super) enum Content {
   Dns(Box<spec::ManagedDnsSpec>),
 }
 
-fn content(world: &World, address: &str) -> Option<Content> {
+pub(crate) fn content(
+  world: &World,
+  address: &str,
+) -> Option<Content> {
   let (kind, name) = address.split_once('/')?;
   Some(match kind {
     KIND_SERVER => Content::Server(Box::new(
@@ -231,6 +234,12 @@ pub(crate) fn sync_deployment_pins(
     ).map_err(sql_err)?;
   }
   Ok(())
+}
+
+pub(crate) fn read_row(
+  row: &Row<'_>,
+) -> Result<UndoRecord, ApiError> {
+  read(row)
 }
 
 fn read(row: &Row<'_>) -> Result<UndoRecord, ApiError> {

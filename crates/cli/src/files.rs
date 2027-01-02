@@ -77,16 +77,63 @@ pub enum FilesCmd {
   },
 }
 
+#[derive(Clone, Copy)]
+pub enum FilesScope {
+  Service,
+  Task,
+}
+
+impl FilesScope {
+  fn base(self, name: &str) -> String {
+    match self {
+      Self::Service => format!("/api/services/{}/files", seg(name)),
+      Self::Task => format!("/api/tasks/{}/files", seg(name)),
+    }
+  }
+
+  fn download_url(self, name: &str, path: &str) -> String {
+    match self {
+      Self::Service => format!(
+        "/api/services/{}/files/download?path={}",
+        seg(name),
+        seg(path)
+      ),
+      Self::Task => format!(
+        "/api/tasks/{}/files/download?path={}",
+        seg(name),
+        seg(path)
+      ),
+    }
+  }
+
+  fn upload_hint(self) -> &'static str {
+    match self {
+      Self::Service => "大文件用 scp 传到服务器的 /srv/<服务>/ 下",
+      Self::Task => {
+        "大文件用 scp 传到服务器的 /srv/wharf-task-<任务>/data/ 下"
+      }
+    }
+  }
+}
+
 pub async fn run(
   c: &Client,
   cmd: FilesCmd,
   j: bool,
 ) -> CliResult<()> {
-  let base =
-    |name: &str| format!("/api/services/{}/files", seg(name));
+  run_for(c, FilesScope::Service, cmd, j).await
+}
+
+pub async fn run_for(
+  c: &Client,
+  scope: FilesScope,
+  cmd: FilesCmd,
+  j: bool,
+) -> CliResult<()> {
+  let base = |name: &str| scope.base(name);
   match cmd {
     FilesCmd::Ls { name, path } => {
-      return list(c, &name, &path, j).await;
+      return list_for(c, scope, &name, &path, j).await;
     }
     FilesCmd::Tail { name, path, lines } => {
       let r: FileTailResult = c
@@ -198,12 +245,18 @@ pub async fn list(
   path: &str,
   j: bool,
 ) -> CliResult<()> {
+  list_for(c, FilesScope::Service, name, path, j).await
+}
+
+pub async fn list_for(
+  c: &Client,
+  scope: FilesScope,
+  name: &str,
+  path: &str,
+  j: bool,
+) -> CliResult<()> {
   let v: Vec<FileEntry> = c
-    .get(&format!(
-      "/api/services/{}/files?path={}",
-      seg(name),
-      seg(path)
-    ))
+    .get(&format!("{}?path={}", scope.base(name), seg(path)))
     .await?;
   out(j, &v, |v| {
     if v.is_empty() {
@@ -321,12 +374,21 @@ pub async fn download(
   force: bool,
   j: bool,
 ) -> CliResult<()> {
+  download_for(c, FilesScope::Service, name, path, output, force, j)
+    .await
+}
+
+pub async fn download_for(
+  c: &Client,
+  scope: FilesScope,
+  name: &str,
+  path: &str,
+  output: Option<String>,
+  force: bool,
+  j: bool,
+) -> CliResult<()> {
   check_remote_file_path(path)?;
-  let url = format!(
-    "/api/services/{}/files/download?path={}",
-    seg(name),
-    seg(path)
-  );
+  let url = scope.download_url(name, path);
   if output.as_deref() == Some("-") {
     let mut stdout = std::io::stdout();
     c.download_with_progress(
@@ -444,7 +506,10 @@ pub(crate) async fn save_download(
   Ok(size)
 }
 
-fn read_upload_file(local: &Path) -> Result<Vec<u8>, ApiError> {
+fn read_upload_file(
+  local: &Path,
+  scope: FilesScope,
+) -> Result<Vec<u8>, ApiError> {
   let meta = std::fs::metadata(local).map_err(|e| {
     ApiError::invalid(format!("读不了 {}：{e}", local.display()))
   })?;
@@ -461,7 +526,7 @@ fn read_upload_file(local: &Path) -> Result<Vec<u8>, ApiError> {
         local.display(),
         human_size(meta.len())
       ))
-      .with_hint("大文件用 scp 传到服务器的 /srv/<服务>/ 下"),
+      .with_hint(scope.upload_hint()),
     );
   }
   let file = File::open(local).map_err(|e| {
@@ -490,7 +555,7 @@ fn read_upload_file(local: &Path) -> Result<Vec<u8>, ApiError> {
         "{} 超过 100M 的上传上限",
         local.display()
       ))
-      .with_hint("大文件用 scp 传到服务器的 /srv/<服务>/ 下"),
+      .with_hint(scope.upload_hint()),
     );
   }
   Ok(bytes)
@@ -503,15 +568,22 @@ pub async fn upload(
   path: &str,
   j: bool,
 ) -> CliResult<()> {
-  let bytes = read_upload_file(local)?;
+  upload_for(c, FilesScope::Service, name, local, path, j).await
+}
+
+pub async fn upload_for(
+  c: &Client,
+  scope: FilesScope,
+  name: &str,
+  local: &Path,
+  path: &str,
+  j: bool,
+) -> CliResult<()> {
+  let bytes = read_upload_file(local, scope)?;
   let size = bytes.len() as u64;
   let v: Value = c
     .put_bytes_with_progress(
-      &format!(
-        "/api/services/{}/files?path={}",
-        seg(name),
-        seg(path)
-      ),
+      &format!("{}?path={}", scope.base(name), seg(path)),
       bytes,
       Some("上传文件"),
     )
@@ -607,12 +679,16 @@ fn download_rejects_trailing_slash_and_protects_existing_file() {
 #[test]
 fn upload_rejects_directory_and_fifo() {
   let root = tempfile::tempdir().unwrap();
-  let err = read_upload_file(root.path()).unwrap_err();
+  let err =
+    read_upload_file(root.path(), FilesScope::Service).unwrap_err();
   assert_eq!(err.code, ErrorCode::InvalidInput);
 
   let file = root.path().join("ok.txt");
   std::fs::write(&file, b"hello").unwrap();
-  assert_eq!(read_upload_file(&file).unwrap(), b"hello");
+  assert_eq!(
+    read_upload_file(&file, FilesScope::Service).unwrap(),
+    b"hello"
+  );
 
   #[cfg(unix)]
   {
@@ -622,7 +698,8 @@ fn upload_rejects_directory_and_fifo() {
       std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     let rc = unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) };
     assert_eq!(rc, 0);
-    let err = read_upload_file(&fifo).unwrap_err();
+    let err =
+      read_upload_file(&fifo, FilesScope::Service).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
   }
 }

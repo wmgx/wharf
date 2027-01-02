@@ -21,7 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { ForceRemove } from "@/lib/planFlowState";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView, TaskView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView, TaskMovePlan, TaskRestorePlan, TaskView } from "@/types";
 import { writeAction } from "@/pages/tasks/model";
 import { Picker, Segmented, serverOptions } from "./fields";
 import { bytes } from "./metrics";
@@ -39,6 +39,8 @@ interface FlowRequest {
   protection?: ProtectionPlan["protection"];
   cloud?: CloudPlanAction;
   serviceAction?: ServiceAction;
+  taskMove?: TaskMovePlan;
+  taskRestore?: TaskRestorePlan;
   allowArmed?: boolean;
   /** 执行成功后跳转到这里。 */
   then?: string;
@@ -315,6 +317,8 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                   protection={open.protection}
                   cloud={open.cloud}
                   serviceAction={open.serviceAction}
+                  taskMove={open.taskMove}
+                  taskRestore={open.taskRestore}
                   runId={open.runId}
                   allowArmed={open.allowArmed}
                   onStarted={(runId) => setRunning({ runId, title: open.title, onApplied: open.onApplied, onSettled: open.onSettled })}

@@ -110,14 +110,14 @@ pub(super) fn build_tree(
       deps.extend(
         wharf_api_types::references::placeholders(text)
           .filter_map(wharf_api_types::references::parse_service_ref)
-          .map(|r| (r.service, "service_ref")),
+          .map(|r| (r.service, "service_ref", None)),
       );
     }
     deps.extend(row.spec.volumes.iter().filter_map(|v| {
       let (owner, _) =
         crate::shared_volumes::parse_ref(v.from_service.as_deref()?)
           .ok()?;
-      Some((owner, "shared_volume"))
+      Some((owner, "shared_volume", None))
     }));
     deps.extend(
       snap
@@ -127,14 +127,24 @@ pub(super) fn build_tree(
         .filter_map(|b| {
           let ps = snap.public_services.get(&b.provider)?;
           let provider_svc = ps.service_name()?;
-          (provider_svc != name)
-            .then_some((provider_svc, "public_service"))
+          (provider_svc != name).then_some((
+            provider_svc,
+            "public_service",
+            None,
+          ))
         }),
     );
+    deps.extend(row.spec.links.iter().map(|(target, remark)| {
+      (
+        target.as_str(),
+        "service_link",
+        (!remark.is_empty()).then_some(remark.as_str()),
+      )
+    }));
     let dependency_details = deps
       .into_iter()
-      .filter(|(n, _)| visible(scope, n))
-      .map(|(n, kind)| TreeDependency {
+      .filter(|(n, _, _)| visible(scope, n))
+      .map(|(n, kind, note)| TreeDependency {
         service: n.into(),
         server: scope
           .is_none()
@@ -143,13 +153,14 @@ pub(super) fn build_tree(
           })
           .flatten(),
         kind: kind.into(),
+        note: note.map(str::to_string),
       })
       .collect();
     Some(TreeServiceNode {
       name: name.into(),
       server: scope.is_none().then(|| row.spec.server.clone()),
       ports,
-      dependencies: crate::shared_volumes::uses(&row.spec)
+      dependencies: crate::service_links::uses(&row.spec)
         .into_iter()
         .filter(|n| visible(scope, n))
         .collect(),
