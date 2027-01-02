@@ -133,6 +133,13 @@ fn remote_ref(r: &RemoteRecord) -> RemoteRef {
   }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DnsCleanup {
+  All,
+  Scoped,
+  None,
+}
+
 pub(super) type DnsRemovals<'a> =
   BTreeMap<(String, String, String), &'a db::OwnedRecord>;
 
@@ -334,7 +341,7 @@ pub(crate) async fn plan_dns_for_hosts(
           net,
           None,
           Some(&hosts),
-          false,
+          DnsCleanup::None,
           target,
         )
         .await?;
@@ -386,7 +393,7 @@ pub(super) async fn dns_items(
   net: &Net,
   previous: Option<(&World, &Net)>,
   scope: Option<&BTreeSet<String>>,
-  include_cleanup: bool,
+  cleanup: DnsCleanup,
   target_gateway: Option<&str>,
 ) -> Result<(), ApiError> {
   let in_scope = |h: &str| scope.is_none_or(|s| s.contains(h));
@@ -412,7 +419,12 @@ pub(super) async fn dns_items(
     .owned
     .iter()
     .filter(|owned| {
-      include_cleanup
+      let cleanup_allowed = match cleanup {
+        DnsCleanup::All => true,
+        DnsCleanup::Scoped => in_scope(&owned.hostname),
+        DnsCleanup::None => false,
+      };
+      cleanup_allowed
         && !owned
           .route_id
           .starts_with(crate::dns_records::OWNER_PREFIX)

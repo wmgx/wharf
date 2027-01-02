@@ -1446,10 +1446,14 @@ pub(super) async fn migration_mounts(
   snap: &Snapshot,
   current: &World,
   desired: &World,
+  allowed_services: Option<&BTreeSet<String>>,
   warnings: &mut Vec<String>,
 ) -> BTreeMap<String, Vec<wharf_api_types::agent::ContainerMount>> {
   let mut by_server: BTreeMap<&str, Vec<String>> = BTreeMap::new();
   for (name, row) in &desired.services {
+    if allowed_services.is_some_and(|set| !set.contains(name)) {
+      continue;
+    }
     if let Some(from) =
       moved_from(snap, current, name, &row.spec.server)
     {

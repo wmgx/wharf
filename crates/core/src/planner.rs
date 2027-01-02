@@ -51,10 +51,12 @@ pub(crate) mod service_clone;
 pub(crate) mod service_rename;
 pub(crate) mod target;
 mod target_closure;
+mod target_closure_svc;
+mod target_guard;
 mod target_prune;
 mod types;
 
-use dns::{affected_hosts, dns_items, retiring_ports};
+use dns::{DnsCleanup, affected_hosts, dns_items, retiring_ports};
 pub(crate) use dns::{
   desired_record, desired_record_at, plan_dns_for_hosts,
 };
@@ -349,7 +351,7 @@ async fn make_plan_scoped(
       }
     }
   }
-  let target_ctx = target::TargetContext::prepare(
+  let mut target_ctx = target::TargetContext::prepare(
     &snap,
     &current,
     &mut desired,
@@ -357,6 +359,10 @@ async fn make_plan_scoped(
     &mut extra_secrets,
     &mut extra_sso_accounts,
   )?;
+  let mut frozen = frozen;
+  if let Some(ctx) = &target_ctx {
+    frozen.retain(|name, _| ctx.allows_service(name));
+  }
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
     && req.changes.iter().all(|change| {
@@ -378,6 +384,7 @@ async fn make_plan_scoped(
         &snap,
         &current,
         &desired,
+        &writes,
         &mut builder,
       )?;
     }
@@ -507,14 +514,26 @@ async fn make_plan_scoped(
     &mut desired,
     heartbeat_net.heartbeat_url.as_deref(),
   )?;
-  desired.allocate_ports_with(&retiring_ports(
-    &snap, &current, &desired,
-  ))?;
+  if let Err(err) = desired
+    .allocate_ports_with(&retiring_ports(&snap, &current, &desired))
+  {
+    return Err(match &target_ctx {
+      Some(ctx) => ctx.wrap_validation_error(&current, &desired, err),
+      None => err,
+    });
+  }
   crate::secret_policy::validate_restrictions(
     &desired,
     &snap.secret_restrictions,
   )?;
-  crate::variables::validate_removals(&current, &desired)?;
+  if let Err(err) =
+    crate::variables::validate_removals(&current, &desired)
+  {
+    return Err(match &target_ctx {
+      Some(ctx) => ctx.wrap_validation_error(&current, &desired, err),
+      None => err,
+    });
+  }
   crate::variables::validate_self_conflicts(
     &current,
     &desired,
@@ -540,7 +559,12 @@ async fn make_plan_scoped(
   for row in desired.egress_proxies.values() {
     crate::egress::proxy_credentials(&row.spec, &snap)?;
   }
-  desired.validate_against(&current)?;
+  if let Err(err) = desired.validate_against(&current) {
+    return Err(match &target_ctx {
+      Some(ctx) => ctx.wrap_validation_error(&current, &desired, err),
+      None => err,
+    });
+  }
   crate::egress::validate_api_via(
     &current,
     &desired,
@@ -688,8 +712,9 @@ async fn make_plan_scoped(
       };
       config_items(&mut b, &current, &desired, &writes);
       if let Some(ctx) = &target_ctx {
-        ctx
-          .finalize_config_only(&snap, &current, &desired, &mut b)?;
+        ctx.finalize_config_only(
+          &snap, &current, &desired, &writes, &mut b,
+        )?;
       }
       return Ok(finish_plan(
         &snap,
@@ -993,11 +1018,16 @@ async fn make_plan_scoped(
       );
     }
   }
+  let migration_scope = b
+    .service_targets
+    .clone()
+    .or_else(|| target_ctx.as_ref().map(|ctx| ctx.service_names()));
   b.migration_mounts = migration_mounts(
     state,
     &snap,
     &current,
     &desired,
+    migration_scope.as_ref(),
     &mut b.warnings,
   )
   .await;
@@ -1120,6 +1150,12 @@ async fn make_plan_scoped(
   }
   // 迁移要源机器把数据推到目标机器（design 2.10）。
   for (name, svc) in &desired.services {
+    if migration_scope
+      .as_ref()
+      .is_some_and(|scope| !scope.contains(name))
+    {
+      continue;
+    }
     let to = &svc.spec.server;
     let explicit = explicit_limits.get(name.as_str()).copied();
     if crate::migrate::requires_limit_support(explicit)
@@ -1207,7 +1243,13 @@ async fn make_plan_scoped(
   if b.service_targets.is_none() {
     pubsvc_revoke_items(&mut b, &snap, &current, &desired);
   }
-  if let Some(ctx) = &target_ctx {
+  if let Some(ctx) = &mut target_ctx {
+    ctx.discover_hash_changed_downstreams(
+      &snap,
+      &current,
+      &desired,
+      (&before_net, &net),
+    );
     ctx.prune_service_phase(&mut b);
   }
   check_missing_uploads(state, &desired, &status, &mut b).await;
@@ -1354,7 +1396,11 @@ async fn make_plan_scoped(
       &net,
       Some((&current, &before_net)),
       scope.as_ref(),
-      true,
+      if target_ctx.is_some() {
+        DnsCleanup::Scoped
+      } else {
+        DnsCleanup::All
+      },
       None,
     )
     .await?;
@@ -1385,7 +1431,6 @@ async fn make_plan_scoped(
       true,
     )
     .await?;
-    crate::dns_records::observe_deletions(&mut b, &snap).await?;
     mark("DNS");
     crate::edge_plan::edge_items(
       state, &mut b, &snap, &current, &desired,
@@ -1396,11 +1441,14 @@ async fn make_plan_scoped(
   if let Some(ctx) = &target_ctx {
     ctx.finalize(
       &snap,
-      &current,
-      &desired,
+      (&current, &desired),
       (&before_net, &net),
+      &writes,
       &mut b,
     )?;
+  }
+  if b.service_targets.is_none() {
+    crate::dns_records::observe_deletions(&mut b, &snap).await?;
   }
   crate::token_scope::record_dns_routes(
     &mut b.route_effects,
@@ -2141,6 +2189,9 @@ fn plaintext_hop(
   warnings
 }
 
+#[cfg(test)]
+#[path = "planner/target_rework_tests.rs"]
+mod target_rework_tests;
 #[cfg(test)]
 #[path = "planner/target_tests.rs"]
 mod target_tests;

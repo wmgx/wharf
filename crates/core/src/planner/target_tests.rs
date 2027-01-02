@@ -23,14 +23,14 @@ use crate::{
   world::{GatewayRow, RouteRow, ServerRow, ServiceRow, World},
 };
 
-fn expect_err<T>(res: Result<T, ApiError>) -> ApiError {
+pub(super) fn expect_err<T>(res: Result<T, ApiError>) -> ApiError {
   match res {
     Ok(_) => panic!("预期返回错误，实际返回了 Ok"),
     Err(err) => err,
   }
 }
 
-fn admin_auth() -> Auth {
+pub(super) fn admin_auth() -> Auth {
   Auth {
     name: "admin".into(),
     perms: Perm::ALL.into_iter().collect(),
@@ -52,7 +52,7 @@ fn apply_req(plan_id: &str, confirm: &[&str]) -> ApplyRequest {
   }
 }
 
-fn server_row(
+pub(super) fn server_row(
   private_ip: Option<&str>,
   public_ip: Option<&str>,
 ) -> ServerRow {
@@ -82,7 +82,7 @@ fn caddy_gw(server: &str) -> GatewayRow {
   }
 }
 
-fn service_row(
+pub(super) fn service_row(
   name: &str,
   spec: serde_json::Value,
   host_ports: &[(&str, u16)],
@@ -107,14 +107,17 @@ fn service_row(
   }
 }
 
-fn running_project(name: &str, hash: &str) -> serde_json::Value {
+pub(super) fn running_project(
+  name: &str,
+  hash: &str,
+) -> serde_json::Value {
   json!({
     "project": name, "hash": hash,
     "containers": [{ "service": name, "name": format!("{name}-1"), "state": "running", "status": "Up", "image": "fixture:1" }]
   })
 }
 
-async fn seed_world(state: &AppState, world: &World) {
+pub(super) async fn seed_world(state: &AppState, world: &World) {
   let writes = world.writes_from(&World::default());
   state
     .db
@@ -158,7 +161,7 @@ async fn bump_service_env(
     .unwrap();
 }
 
-async fn wait_run(
+pub(super) async fn wait_run(
   state: &Arc<AppState>,
   run_id: &str,
 ) -> wharf_api_types::plan::Run {
@@ -175,7 +178,7 @@ async fn wait_run(
   .unwrap()
 }
 
-fn service_hash(snap: &Snapshot, svc: &str) -> String {
+pub(super) fn service_hash(snap: &Snapshot, svc: &str) -> String {
   snapshot::service_hash(
     &snap.world,
     &snap.net(&snap.world),
@@ -232,7 +235,7 @@ async fn target_dependency_closure_marks_reasons_and_prunes_unrelated_fleet()
       "app": {
         "server": "s1", "source": { "image": "fixture:1" },
         "ports": [{ "name": "http", "container": 8080, "host": 20102 }],
-        "env": { "DB_ADDR": "[[@db:pg]]", "MODE": "[[var:APP_ENV]]" },
+        "env": { "DB_ADDR": "[[@db.pg]]", "MODE": "[[var:APP_ENV]]" },
         "links": { "db": "声明关联" }
       },
       "unrelated": { "server": "s1", "source": { "image": "fixture:1" } }
@@ -337,8 +340,13 @@ async fn target_not_found_not_in_plan_and_scope_errors_return_hints()
 
   for (target, code, needle) in [
     ("service/ghost", ErrorCode::NotFound, ""),
-    ("service/idle", ErrorCode::InvalidInput, "不在本次计划"),
+    ("Service/idle", ErrorCode::InvalidInput, "不在本次计划"),
     ("just-a-name", ErrorCode::InvalidInput, ""),
+    (
+      "route/app.example.test:443",
+      ErrorCode::InvalidInput,
+      "端口",
+    ),
   ] {
     let err = expect_err(
       planner::make_plan(
@@ -613,7 +621,7 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
       &[("pg", 20201)],
     ),
   );
-  // app 同时通过声明关联、[[@db:pg]] 自动引用、硬编码源机内网 IP 三种途径关联 db，测试去重。
+  // app 同时通过声明关联、[[@db.pg]] 自动引用、硬编码源机内网 IP 三种途径关联 db，测试去重。
   world.services.insert(
     "app".into(),
     service_row(
@@ -622,7 +630,7 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
         "server": "s1",
         "source": { "image": "fixture:1" },
         "env": {
-          "DB_URL": "[[@db:pg]]",
+          "DB_URL": "[[@db.pg]]",
           "LEGACY": "http://100.64.0.1:20201"
         },
         "links": { "db": "主业务库" }
@@ -714,7 +722,7 @@ async fn impact_scope_deduplicates_reuses_a3_links_and_keeps_compat()
   assert!(noop_json.get("targets").is_none());
   assert!(noop_json.get("impact_scope").is_none());
 
-  // 2. 迁移 db（s1 -> s2）：db 迁机且 app 因 [[@db:pg]] 地址变化需重建，影响范围统一去重。
+  // 2. 迁移 db（s1 -> s2）：db 迁机且 app 因 [[@db.pg]] 地址变化需重建，影响范围统一去重。
   let mut moved = snap.world.services["db"].spec.clone();
   moved.server = "s2".into();
   let mut plan = planner::make_plan(

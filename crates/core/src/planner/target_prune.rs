@@ -8,6 +8,7 @@ use wharf_api_types::{
 };
 
 use crate::{
+  db::Write,
   render::Net,
   snapshot::{self, Snapshot},
   world::{
@@ -20,8 +21,9 @@ use crate::{
 use super::{
   Builder,
   dns::affected_hosts,
-  target::{TargetAddr, TargetContext, TargetKind},
+  target::{TargetAddr, TargetContext, TargetKind, parse_kind_name},
   target_closure::route_points_to,
+  target_guard::RuntimeAllowed,
 };
 
 impl TargetContext {
@@ -51,12 +53,13 @@ impl TargetContext {
     retain_and_renumber(b, &keep_ids);
   }
 
-  /// 仅配置改动的快路收尾：标明自动带入原因并校验每个显式目标都在计划中。
+  /// 仅配置改动的快路收尾：标明自动带入原因、校验显式目标与总一致性。
   pub(crate) fn finalize_config_only(
     &self,
     snap: &Snapshot,
     current: &World,
     desired: &World,
+    writes: &[Write],
     b: &mut Builder,
   ) -> Result<(), ApiError> {
     for item in &mut b.items {
@@ -65,18 +68,25 @@ impl TargetContext {
       }
     }
     self.ensure_targets_present(snap, current, desired, &b.items)?;
+    self.verify_pruned_invariants(
+      snap,
+      (current, desired),
+      writes,
+      b,
+      &RuntimeAllowed::default(),
+    )?;
     b.targets =
       self.explicit.iter().map(TargetAddr::address).collect();
     Ok(())
   }
 
-  /// 计划条目与步骤全部收集后，按依赖闭包与必需运行时联动裁剪无关漂移、重排编号并校验目标存在。
+  /// 计划条目与步骤全部收集后，按依赖闭包与必需运行时联动裁剪无关漂移、重排编号并做总一致性校验。
   pub(crate) fn finalize(
     &self,
     snap: &Snapshot,
-    current: &World,
-    desired: &World,
+    (current, desired): (&World, &World),
     nets: (&Net, &Net),
+    writes: &[Write],
     b: &mut Builder,
   ) -> Result<(), ApiError> {
     let (before_net, net) = nets;
@@ -119,10 +129,9 @@ impl TargetContext {
         .map(|p| ((p.server, p.project), (p.hash, p.gateway)))
         .collect();
     let egress_servers: BTreeSet<String> = self
-      .closure
-      .keys()
-      .filter(|addr| addr.kind == TargetKind::Service)
-      .filter_map(|addr| desired.services.get(&addr.name))
+      .service_names()
+      .into_iter()
+      .filter_map(|svc| desired.services.get(&svc))
       .filter(|row| row.spec.use_egress)
       .map(|row| row.spec.server.clone())
       .collect();
@@ -140,8 +149,11 @@ impl TargetContext {
     };
     let mut keep_ids = BTreeSet::new();
     let mut reasons = BTreeMap::<u32, Option<String>>::new();
+    let mut runtime = RuntimeAllowed::default();
     for item in &b.items {
-      if let Some(keep) = classify_item(self, item, &ctx) {
+      if let Some(keep) =
+        classify_item(self, item, &ctx, &mut runtime)
+      {
         keep_ids.insert(item.id);
         let reason = match keep {
           KeepItem::Explicit => None,
@@ -157,13 +169,20 @@ impl TargetContext {
     }
     retain_and_renumber(b, &keep_ids);
     self.ensure_targets_present(snap, current, desired, &b.items)?;
+    self.verify_pruned_invariants(
+      snap,
+      (current, desired),
+      writes,
+      b,
+      &runtime,
+    )?;
     b.targets =
       self.explicit.iter().map(TargetAddr::address).collect();
     Ok(())
   }
 }
 
-type LinkKey = (String, String);
+pub(super) type LinkKey = (String, String);
 
 enum KeepItem {
   Explicit,
@@ -193,10 +212,22 @@ fn classify_item(
   ctx: &TargetContext,
   item: &PlanItem,
   f: &FinalizeContext<'_>,
+  runtime: &mut RuntimeAllowed,
 ) -> Option<KeepItem> {
   let (kind, rest) = item.address.split_once('/')?;
   match kind {
-    KIND_SERVER | KIND_SERVICE | KIND_BOOKMARK | KIND_ACTION_SET
+    KIND_SERVICE => {
+      let addr = TargetAddr::new(TargetKind::Service, rest);
+      if ctx.closure.contains_key(&addr) {
+        Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
+      } else {
+        ctx
+          .auto_downstream
+          .get(rest)
+          .map(|reason| KeepItem::Auto(reason.clone()))
+      }
+    }
+    KIND_SERVER | KIND_BOOKMARK | KIND_ACTION_SET
     | KIND_EGRESS_PROXY | KIND_VAR | KIND_EDGE => {
       let addr = parse_item_resource(&item.address)?;
       ctx
@@ -208,10 +239,11 @@ fn classify_item(
       let addr = TargetAddr::new(TargetKind::Gateway, rest);
       if ctx.closure.contains_key(&addr) {
         Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
+      } else if let Some(reason) = f.changed_gateways.get(rest) {
+        runtime.gateways.insert(rest.to_string());
+        Some(KeepItem::Auto(reason.clone()))
       } else {
-        f.changed_gateways
-          .get(rest)
-          .map(|reason| KeepItem::Auto(reason.clone()))
+        None
       }
     }
     KIND_ROUTE => {
@@ -219,12 +251,14 @@ fn classify_item(
       if ctx.closure.contains_key(&addr) {
         Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
       } else if let Some(edge_app) = f.kept_edge_domains.get(rest) {
+        runtime.routes.insert(rest.to_string());
         Some(KeepItem::Auto(format!(
           "因 edge/{edge_app} 绑定此域名而自动包含"
         )))
       } else if matches!(item.layer, Layer::Dns | Layer::Edge)
         && f.dns_affected.contains(rest)
       {
+        runtime.routes.insert(rest.to_string());
         Some(KeepItem::Auto(
           "因关联网关或边缘应用变更需同步解析而自动包含".into(),
         ))
@@ -242,16 +276,21 @@ fn classify_item(
     "pubsvc" => {
       let (_, svc) = rest.split_once('/')?;
       let addr = TargetAddr::new(TargetKind::Service, svc);
-      ctx
-        .closure
-        .contains_key(&addr)
-        .then(|| KeepItem::from_closure(ctx.closure_reason(&addr)))
+      if ctx.closure.contains_key(&addr) {
+        Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
+      } else {
+        ctx
+          .auto_downstream
+          .get(svc)
+          .map(|reason| KeepItem::Auto(reason.clone()))
+      }
     }
     KIND_DNS => {
       let addr = TargetAddr::new(TargetKind::Dns, rest);
       if ctx.closure.contains_key(&addr) {
         Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
       } else if f.dns_record_affected.contains(rest) {
+        runtime.dns_records.insert(rest.to_string());
         Some(KeepItem::Auto(
           "因引用服务器地址变更需同步 DNS 记录而自动包含".into(),
         ))
@@ -264,6 +303,7 @@ fn classify_item(
       if ctx.closure.contains_key(&addr) {
         Some(KeepItem::from_closure(ctx.closure_reason(&addr)))
       } else if f.egress_servers.contains(rest) {
+        runtime.egress_servers.insert(rest.to_string());
         Some(KeepItem::Auto(format!(
           "因 {rest} 上的目标服务启用了出口代理而自动包含"
         )))
@@ -304,9 +344,14 @@ fn classify_item(
           .contains_key(&TargetAddr::new(TargetKind::Gateway, gw))
           || f.changed_gateways.contains_key(gw)
       });
-      (changed || gateway_kept).then(|| {
-        KeepItem::Auto("因网关或跨机服务链路变更而自动包含".into())
-      })
+      if changed || gateway_kept {
+        runtime.links.insert(key);
+        Some(KeepItem::Auto(
+          "因网关或跨机服务链路变更而自动包含".into(),
+        ))
+      } else {
+        None
+      }
     }
     _ => None,
   }
@@ -394,20 +439,7 @@ fn kept_edge_domain_map(
 
 fn parse_item_resource(address: &str) -> Option<TargetAddr> {
   let (kind, name) = address.split_once('/')?;
-  let kind = match kind {
-    KIND_SERVER => TargetKind::Server,
-    KIND_SERVICE => TargetKind::Service,
-    KIND_GATEWAY => TargetKind::Gateway,
-    KIND_ROUTE => TargetKind::Route,
-    KIND_EDGE => TargetKind::Edge,
-    KIND_BOOKMARK => TargetKind::Bookmark,
-    KIND_ACTION_SET => TargetKind::ActionSet,
-    KIND_EGRESS_PROXY => TargetKind::EgressProxy,
-    KIND_VAR => TargetKind::Var,
-    KIND_DNS => TargetKind::Dns,
-    _ => return None,
-  };
-  Some(TargetAddr::new(kind, name))
+  parse_kind_name(kind, name)
 }
 
 pub(super) fn item_matches_target(
@@ -425,6 +457,7 @@ pub(super) fn item_matches_target(
         || item.address == format!("docker/{}", target.name)
         || item.address
           == format!("network/{}/tailscale", target.name)
+        || item.address.starts_with(&format!("link/{}/", target.name))
     }
     TargetKind::Service => {
       item.address == format!("{KIND_SERVICE}/{}", target.name)

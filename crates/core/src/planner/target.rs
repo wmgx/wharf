@@ -21,10 +21,7 @@ use crate::{
   },
 };
 
-use super::{
-  dns::affected_hosts,
-  target_closure::{build_pruned_desired, compute_closure},
-};
+use super::{dns::affected_hosts, target_closure::compute_closure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TargetKind {
@@ -103,7 +100,8 @@ pub(crate) fn parse_target(
         .with_hint("格式应为 <类型>/<名称>，例如 service/app"),
     );
   }
-  let kind = match kind_raw.trim() {
+  let kind_key = kind_raw.trim().to_ascii_lowercase();
+  let kind = match kind_key.as_str() {
     "server" | "srv" => TargetKind::Server,
     "service" | "svc" => TargetKind::Service,
     "gateway" | "gw" => TargetKind::Gateway,
@@ -125,9 +123,34 @@ pub(crate) fn parse_target(
   };
   let normalized = match kind {
     TargetKind::Route => {
-      crate::world::normalize_route_hostname(name)?
+      if name.contains(':') {
+        return Err(
+          ApiError::invalid(format!("路由目标不能包含端口：{name}"))
+            .with_hint(
+              "请只填写域名本身，例如 --target route/app.example.test",
+            ),
+        );
+      }
+      crate::world::normalize_route_hostname(name).map_err(|err| {
+        ApiError::invalid(format!(
+          "路由目标域名不合法：{name}（{}）",
+          err.message
+        ))
+        .with_hint(
+          "请填写不含协议、路径和端口的域名，例如 --target route/app.example.test",
+        )
+      })?
     }
-    TargetKind::Dns => crate::dns_records::normalize_id(name)?,
+    TargetKind::Dns => crate::dns_records::normalize_id(name)
+      .map_err(|err| {
+        if err.hint.is_some() {
+          err
+        } else {
+          err.with_hint(
+            "请检查纯 DNS 记录 ID，例如 --target dns/my-record",
+          )
+        }
+      })?,
     TargetKind::Server
     | TargetKind::Service
     | TargetKind::Gateway
@@ -138,6 +161,26 @@ pub(crate) fn parse_target(
     | TargetKind::Var => name.to_string(),
   };
   Ok(TargetAddr::new(kind, normalized))
+}
+
+pub(super) fn parse_kind_name(
+  kind: &str,
+  name: &str,
+) -> Option<TargetAddr> {
+  let kind = match kind {
+    KIND_SERVER => TargetKind::Server,
+    KIND_SERVICE => TargetKind::Service,
+    KIND_GATEWAY => TargetKind::Gateway,
+    KIND_ROUTE => TargetKind::Route,
+    KIND_EDGE => TargetKind::Edge,
+    KIND_BOOKMARK => TargetKind::Bookmark,
+    KIND_ACTION_SET => TargetKind::ActionSet,
+    KIND_EGRESS_PROXY => TargetKind::EgressProxy,
+    KIND_VAR => TargetKind::Var,
+    KIND_DNS => TargetKind::Dns,
+    _ => return None,
+  };
+  Some(TargetAddr::new(kind, name))
 }
 
 /// 穷尽匹配每一种 `Change`，返回它对应的规范目标地址。
@@ -206,6 +249,10 @@ pub(crate) struct TargetContext {
   pub(super) explicit_set: BTreeSet<TargetAddr>,
   /// 闭包内所有对象 -> 自动带入原因列表（显式目标为空列表）。
   pub(super) closure: BTreeMap<TargetAddr, Vec<String>>,
+  /// `desired_full` 相对 `current` 有改动、但未进闭包的对象，用于校验失败兜底提示。
+  pub(super) omitted_changes: BTreeSet<TargetAddr>,
+  /// 因目标变更导致渲染哈希变化而自动带入的下游服务 -> 原因。
+  pub(super) auto_downstream: BTreeMap<String, String>,
 }
 
 impl TargetContext {
@@ -244,6 +291,8 @@ impl TargetContext {
       }
     }
     let closure = compute_closure(current, desired, &explicit);
+    let omitted_changes =
+      collect_omitted_changes(current, desired, &closure);
     *desired = build_pruned_desired(current, desired, &closure);
 
     // 过滤随 changes 附带的副作用信息，防止未选中对象的 purge/refresh/secret 泄漏。
@@ -272,6 +321,8 @@ impl TargetContext {
       explicit,
       explicit_set,
       closure,
+      omitted_changes,
+      auto_downstream: BTreeMap::new(),
     }))
   }
 
@@ -281,6 +332,7 @@ impl TargetContext {
       .keys()
       .filter(|addr| addr.kind == TargetKind::Service)
       .map(|addr| addr.name.clone())
+      .chain(self.auto_downstream.keys().cloned())
       .collect()
   }
 
@@ -288,6 +340,7 @@ impl TargetContext {
     self
       .closure
       .contains_key(&TargetAddr::new(TargetKind::Service, name))
+      || self.auto_downstream.contains_key(name)
   }
 
   pub(crate) fn dns_hosts(
@@ -477,4 +530,167 @@ fn target_exists(
         })
     }
   }
+}
+
+fn diff_kind<V: PartialEq>(
+  kind: TargetKind,
+  current: &BTreeMap<String, V>,
+  desired: &BTreeMap<String, V>,
+  closure: &BTreeMap<TargetAddr, Vec<String>>,
+  out: &mut BTreeSet<TargetAddr>,
+) {
+  for name in current.keys().chain(desired.keys()) {
+    if current.get(name) != desired.get(name) {
+      let addr = TargetAddr::new(kind, name);
+      if !closure.contains_key(&addr) {
+        out.insert(addr);
+      }
+    }
+  }
+}
+
+fn collect_omitted_changes(
+  current: &World,
+  desired_full: &World,
+  closure: &BTreeMap<TargetAddr, Vec<String>>,
+) -> BTreeSet<TargetAddr> {
+  let mut out = BTreeSet::new();
+  diff_kind(
+    TargetKind::Server,
+    &current.servers,
+    &desired_full.servers,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Service,
+    &current.services,
+    &desired_full.services,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Gateway,
+    &current.gateways,
+    &desired_full.gateways,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Route,
+    &current.routes,
+    &desired_full.routes,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Edge,
+    &current.edge_apps,
+    &desired_full.edge_apps,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Bookmark,
+    &current.bookmarks,
+    &desired_full.bookmarks,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::ActionSet,
+    &current.action_sets,
+    &desired_full.action_sets,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::EgressProxy,
+    &current.egress_proxies,
+    &desired_full.egress_proxies,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Var,
+    &current.vars,
+    &desired_full.vars,
+    closure,
+    &mut out,
+  );
+  diff_kind(
+    TargetKind::Dns,
+    &current.dns_records,
+    &desired_full.dns_records,
+    closure,
+    &mut out,
+  );
+  out
+}
+
+fn sync_map<V: Clone>(
+  dst: &mut BTreeMap<String, V>,
+  src: &BTreeMap<String, V>,
+  name: &str,
+) {
+  match src.get(name) {
+    Some(row) => {
+      dst.insert(name.to_string(), row.clone());
+    }
+    None => {
+      dst.remove(name);
+    }
+  }
+}
+
+fn build_pruned_desired(
+  current: &World,
+  desired_full: &World,
+  closure: &BTreeMap<TargetAddr, Vec<String>>,
+) -> World {
+  let mut out = current.clone();
+  for addr in closure.keys() {
+    let name = addr.name.as_str();
+    match addr.kind {
+      TargetKind::Server => {
+        if let Some(row) = desired_full.servers.get(name) {
+          out.servers.insert(name.to_string(), row.clone());
+        }
+      }
+      TargetKind::Service => {
+        sync_map(&mut out.services, &desired_full.services, name)
+      }
+      TargetKind::Gateway => {
+        sync_map(&mut out.gateways, &desired_full.gateways, name)
+      }
+      TargetKind::Route => {
+        sync_map(&mut out.routes, &desired_full.routes, name)
+      }
+      TargetKind::Edge => {
+        sync_map(&mut out.edge_apps, &desired_full.edge_apps, name)
+      }
+      TargetKind::Bookmark => {
+        sync_map(&mut out.bookmarks, &desired_full.bookmarks, name)
+      }
+      TargetKind::ActionSet => sync_map(
+        &mut out.action_sets,
+        &desired_full.action_sets,
+        name,
+      ),
+      TargetKind::EgressProxy => sync_map(
+        &mut out.egress_proxies,
+        &desired_full.egress_proxies,
+        name,
+      ),
+      TargetKind::Var => {
+        sync_map(&mut out.vars, &desired_full.vars, name)
+      }
+      TargetKind::Dns => sync_map(
+        &mut out.dns_records,
+        &desired_full.dns_records,
+        name,
+      ),
+    }
+  }
+  out
 }
