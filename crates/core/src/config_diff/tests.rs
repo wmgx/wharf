@@ -451,7 +451,7 @@ async fn scoped_token_diff_hides_out_of_scope_links() {
   let text = serde_json::to_string(&scoped.items).unwrap();
   assert!(!text.contains("secret-svc"), "{text}");
   assert!(!text.contains("内部备注"), "{text}");
-  let full = view(admin.clone()).await.unwrap().0;
+  let full = view(admin).await.unwrap().0;
   let text = serde_json::to_string(&full.items).unwrap();
   assert!(text.contains("links"), "{text}");
 }
