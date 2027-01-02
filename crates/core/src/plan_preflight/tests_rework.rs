@@ -99,7 +99,7 @@ async fn if_missing_local_image_and_compose_never_skip_remote_check()
 #[tokio::test]
 async fn unauthenticated_private_registry_404_warns_without_blocking()
 {
-  let empty = PullPolicy::default();
+  let empty = empty_pull_policy();
   assert!(
     !is_definitive_image_not_found(
       "registry.example.test/team/app:bad",
@@ -121,7 +121,7 @@ async fn unauthenticated_private_registry_404_warns_without_blocking()
     "registry-1.docker.io：HTTP 404 Not Found (manifest unknown)",
     &empty,
   ));
-  let mut authed = PullPolicy::default();
+  let mut authed = empty_pull_policy();
   authed.creds.insert(
     "registry.example.test".into(),
     RegistryCred {
@@ -141,7 +141,7 @@ async fn unauthenticated_private_registry_404_warns_without_blocking()
   ));
   let mut mirror_only = PullPolicy {
     mirrors_only: true,
-    ..Default::default()
+    ..empty_pull_policy()
   };
   mirror_only
     .mirrors
@@ -530,4 +530,16 @@ async fn container_port_attribution_failure_marks_port_unchecked() {
     wait_run(&state, &resp.run_id).await,
     RunStatus::Succeeded
   );
+}
+
+fn empty_pull_policy() -> PullPolicy {
+  PullPolicy {
+    mirrors: Default::default(),
+    mirrors_only: false,
+    attempt_timeout_secs: 60,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: Default::default(),
+  }
 }

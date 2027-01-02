@@ -386,7 +386,7 @@ async fn registry_timeout_and_rate_limit_warn_without_blocking_apply()
   let (level, _, _) = classify_image_error(
     "nginx:1",
     "mirror.example：连接失败；registry-1.docker.io：HTTP 429 Too Many Requests",
-    Some(&PullPolicy::default()),
+    Some(&empty_pull_policy()),
   );
   assert_eq!(level, PreflightLevel::MayFail);
 }
@@ -677,4 +677,16 @@ async fn overall_timeout_returns_completed_servers_and_redacts_secrets()
       && f.level == PreflightLevel::Unchecked
       && f.message.contains("超时")
   }));
+}
+
+fn empty_pull_policy() -> PullPolicy {
+  PullPolicy {
+    mirrors: Default::default(),
+    mirrors_only: false,
+    attempt_timeout_secs: 60,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: Default::default(),
+  }
 }
