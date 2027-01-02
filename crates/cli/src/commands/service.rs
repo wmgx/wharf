@@ -246,7 +246,7 @@ pub(super) async fn service(
       inspect::render(c, cmd, j).await
     }
     cmd @ ServiceCmd::Logs { follow: true, .. } => {
-      inspect::logs_follow(c, cmd, j).await
+      inspect::logs_follow(c, cmd).await
     }
     cmd @ ServiceCmd::Discover { .. } => {
       inspect::discover(c, cmd, j).await

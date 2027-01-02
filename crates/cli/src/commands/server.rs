@@ -76,7 +76,7 @@ pub(super) async fn server(
       Box::pin(inspect::exposure(c, cmd, j)).await
     }
     ServerCmd::Cloud(cmd) => cloud(c, cmd, j).await,
-    cmd @ ServerCmd::Power { .. } => ops::power(c, cmd, j).await,
+    cmd @ ServerCmd::Power { .. } => ops::power(c, cmd).await,
     ServerCmd::Firewall { server, command } => {
       firewall(c, server, command).await
     }

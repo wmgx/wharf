@@ -345,7 +345,6 @@ pub(super) async fn render(
 pub(super) async fn logs_follow(
   c: &Client,
   cmd: ServiceCmd,
-  j: bool,
 ) -> CliResult<()> {
   let ServiceCmd::Logs {
     names,

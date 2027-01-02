@@ -20,7 +20,6 @@ use wharf_api_types::view::ServerView;
 pub(super) async fn power(
   c: &Client,
   cmd: ServerCmd,
-  j: bool,
 ) -> CliResult<()> {
   let ServerCmd::Power { server, command } = cmd else {
     unreachable!()

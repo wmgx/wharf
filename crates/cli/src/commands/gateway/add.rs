@@ -17,7 +17,7 @@ use wharf_api_types::view::GatewayView;
 
 pub(super) async fn add(
   c: &Client,
-  args: GatewayAddArgs,
+  args: Box<GatewayAddArgs>,
   j: bool,
 ) -> CliResult<()> {
   let GatewayAddArgs {
