@@ -1,11 +1,25 @@
 //! 仅生成 Cloud Shell 命令。任何写入前先核对已有资源的归属。
-use super::{aliyun::Level, connect::validate_issuer};
-use wharf_api_types::ApiError;
+use super::connect::validate_issuer;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use wharf_api_types::{ApiError, cloud::CloudPoint};
+
+fn policy_doc(actions: &[&str]) -> String {
+  let actions =
+    serde_json::to_string(actions).expect("valid aliyun actions");
+  format!(
+    r#"{{"Statement":[{{"Action":{actions},"Effect":"Allow","Resource":["*"]}}],"Version":"1"}}"#
+  )
+}
+
+fn policy_hash(actions: &[&str]) -> String {
+  hex::encode(Sha256::digest(policy_doc(actions).as_bytes()))
+}
 
 pub(super) fn generate(
   account: &str,
   issuer: &str,
-  target: Option<Level>,
+  target: Option<&[CloudPoint]>,
 ) -> Result<String, ApiError> {
   if !(1..=32).contains(&account.len())
     || !account.bytes().all(|b| b.is_ascii_digit())
@@ -13,32 +27,153 @@ pub(super) fn generate(
     return Err(ApiError::invalid("阿里云账号 ID 不正确"));
   }
   validate_issuer(issuer)?;
-  let (purpose, script) = match target {
-    Some(Level::Read) => (
-      "授权 Wharf 查看阿里云服务器，移除管理权限",
-      format!("{CONNECT}{CLEANUP}remove_manage\n"),
-    ),
-    Some(Level::Manage) => (
-      "授权 Wharf 管理入方向规则和开关机",
-      format!("{CONNECT}{MANAGE}"),
-    ),
-    None => (
-      "撤销 Wharf 授权，删除专用角色、策略和身份提供商",
-      format!("{CLEANUP}{REVOKE}"),
-    ),
+  let selected: BTreeSet<CloudPoint> = match target {
+    Some(points) => {
+      let unsupported: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|p| !p.supported_by("aliyun"))
+        .map(|p| p.id())
+        .collect();
+      if !unsupported.is_empty() {
+        let supported = CloudPoint::ALIYUN
+          .iter()
+          .map(|p| p.id())
+          .collect::<Vec<_>>()
+          .join("、");
+        return Err(ApiError::invalid(format!(
+          "阿里云不支持点位 {}，仅支持 {}",
+          unsupported.join("、"),
+          supported
+        )));
+      }
+      points.iter().copied().collect()
+    }
+    None => BTreeSet::new(),
   };
+
+  let mut known_policies = vec![
+    "\"System:AliyunECSReadOnlyAccess\"".to_string(),
+    "\"Custom:wharf-cloud-self\"".to_string(),
+    format!("\"Custom:{}\"", CloudPoint::ALIYUN_LEGACY_MANAGE_POLICY),
+  ];
+  for point in CloudPoint::ALIYUN {
+    if let Some(name) = point.aliyun_policy() {
+      known_policies.push(format!("\"Custom:{name}\""));
+    }
+  }
+  let extra_expr = format!(
+    "extra=$(jq -c '. - [{}]' <<<\"$bound\")\n",
+    known_policies.join(",")
+  );
+
+  // 所有待挂载与待清理的策略都在任何写入前完成内容与 AttachmentCount 核对。
+  let mut inspect_policies = String::new();
+  if !selected.is_empty() {
+    inspect_policies.push_str(CHECK_POLICY_DOC);
+  }
+  inspect_policies.push_str(CHECK_POLICY_HASH);
+  inspect_policies.push_str(&format!(
+    "check_policy_hash '{}' '{}'\nexists_manage=$pol_exists\n",
+    CloudPoint::ALIYUN_LEGACY_MANAGE_POLICY,
+    policy_hash(CloudPoint::ALIYUN_LEGACY_MANAGE_ACTIONS)
+  ));
+  for &point in CloudPoint::ALIYUN {
+    let id = point.id();
+    let name = point.aliyun_policy().expect("aliyun point policy");
+    if target.is_some() && selected.contains(&point) {
+      let doc = policy_doc(point.aliyun_actions());
+      inspect_policies.push_str(&format!(
+        "doc_{id}='{doc}'\ncheck_policy_doc '{name}' \"$doc_{id}\"\nexists_{id}=$pol_exists\n"
+      ));
+    } else {
+      let hash = policy_hash(point.aliyun_actions());
+      inspect_policies.push_str(&format!(
+        "check_policy_hash '{name}' '{hash}'\nexists_{id}=$pol_exists\n"
+      ));
+    }
+  }
+
+  let (purpose, body) = match target {
+    Some(_) => {
+      let purpose = if selected.is_empty() {
+        "授权 Wharf 查看阿里云服务器，收回多余操作权限".to_string()
+      } else {
+        let labels = selected
+          .iter()
+          .map(|p| p.label())
+          .collect::<Vec<_>>()
+          .join("、");
+        format!("授权 Wharf 查看、{labels}")
+      };
+      let mut script = String::from(CONNECT);
+      // 先挂新策略，再解绑并删除旧的 wharf-cloud-manage 和取消勾选的点位策略。
+      for &point in &selected {
+        let id = point.id();
+        let name =
+          point.aliyun_policy().expect("aliyun point policy");
+        script.push_str(&format!(
+          "ensure_policy '{name}' \"$doc_{id}\" \"$exists_{id}\"\n"
+        ));
+      }
+      script.push_str(CLEANUP);
+      script.push_str(&format!(
+        "remove_policy '{}' \"$exists_manage\"\n",
+        CloudPoint::ALIYUN_LEGACY_MANAGE_POLICY
+      ));
+      for &point in CloudPoint::ALIYUN {
+        if !selected.contains(&point) {
+          let id = point.id();
+          let name =
+            point.aliyun_policy().expect("aliyun point policy");
+          script.push_str(&format!(
+            "remove_policy '{name}' \"$exists_{id}\"\n"
+          ));
+        }
+      }
+      (purpose, script)
+    }
+    None => {
+      let mut script = String::from(CLEANUP);
+      let mut empty_cond = String::from(
+        "[[ -z $existing && -z $custom && $exists_manage == 0",
+      );
+      let mut removals = format!(
+        "remove_policy '{}' \"$exists_manage\"\n",
+        CloudPoint::ALIYUN_LEGACY_MANAGE_POLICY
+      );
+      for &point in CloudPoint::ALIYUN {
+        let id = point.id();
+        let name =
+          point.aliyun_policy().expect("aliyun point policy");
+        empty_cond.push_str(&format!(" && $exists_{id} == 0"));
+        removals.push_str(&format!(
+          "remove_policy '{name}' \"$exists_{id}\"\n"
+        ));
+      }
+      empty_cond.push_str(" ]]");
+      script
+        .push_str(&REVOKE_HEAD.replace("{EMPTY_COND}", &empty_cond));
+      script.push_str(&removals);
+      script.push_str(REVOKE_TAIL);
+      (
+        "撤销 Wharf 授权，删除专用角色、策略和身份提供商".to_string(),
+        script,
+      )
+    }
+  };
+
   Ok(format!(
-    "# {purpose}\nbash -s -- '{account}' '{issuer}' <<'WHARF'\n{INSPECT}{script}echo 'Wharf 已完成设置'\nWHARF\n"
+    "# {purpose}\nbash -s -- '{account}' '{issuer}' <<'WHARF'\n{INSPECT_HEAD}{extra_expr}{INSPECT_SELF}{inspect_policies}{body}echo 'Wharf 已完成设置'\nWHARF\n"
   ))
 }
 
-const INSPECT: &str = r#"set -euo pipefail
+const INSPECT_HEAD: &str = r#"set -euo pipefail
 account=$1
 issuer=$2
 arn="acs:ram::$account:oidc-provider/wharf"
 role=wharf-cloud
 policy=wharf-cloud-self
-manage=wharf-cloud-manage
 for tool in aliyun jq openssl timeout; do
   command -v "$tool" >/dev/null || { echo "未安装 ${tool}，请在阿里云 Cloud Shell 中运行" >&2; exit 1; }
 done
@@ -123,8 +258,9 @@ if [[ -n $existing ]]; then
   result=$(cloud ram ListPoliciesForRole --RoleName "$role")
   bound=$(items Policies Policy <<<"$result" | jq -ce 'map(.PolicyType + ":" + .PolicyName)')
 fi
-extra=$(jq -c '. - ["System:AliyunECSReadOnlyAccess","Custom:wharf-cloud-self","Custom:wharf-cloud-manage"]' <<<"$bound")
-if [[ $extra != '[]' ]]; then
+"#;
+
+const INSPECT_SELF: &str = r#"if [[ $extra != '[]' ]]; then
   echo "提醒：角色还挂有其他策略，将保留这些策略 $extra" >&2
 fi
 attached() { jq -e --arg key "$1:$2" 'index($key) != null' <<<"$bound" >/dev/null; }
@@ -136,23 +272,48 @@ custom=$(lookup GetPolicy --PolicyType Custom --PolicyName "$policy")
 if [[ -n $custom ]]; then
   jq -e --argjson doc "$doc" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$custom" >/dev/null
 fi
-step=核对同名管理策略的动作
-# 角色只能操作本账号资源。新增和修改规则的接口不支持按资源授权，只能写 *。
-manage_doc=$(jq -cn '
-  {Version:"1",Statement:[{Effect:"Allow",Action:["ecs:AuthorizeSecurityGroup","ecs:RevokeSecurityGroup",
-    "ecs:ModifySecurityGroupRule","ecs:StartInstance","ecs:StopInstance","ecs:RebootInstance"],Resource:["*"]}]}')
-managed=$(lookup GetPolicy --PolicyType Custom --PolicyName "$manage")
-if [[ -n $managed ]]; then
-  jq -e --argjson doc "$manage_doc" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$managed" >/dev/null ||
-    { echo "同名策略 $manage 内容不符，已停止" >&2; exit 1; }
-  step=确认管理策略未被其他身份使用
-  count=0
-  if attached Custom "$manage"; then count=1; fi
-  jq -e --argjson count "$count" '.Policy.AttachmentCount == $count' <<<"$managed" >/dev/null
-elif attached Custom "$manage"; then
-  echo '管理策略状态不一致，请稍后重试' >&2
-  exit 1
-fi
+pol_exists=0
+"#;
+
+const CHECK_POLICY_DOC: &str = r#"check_policy_doc() {
+  local name=$1 expected=$2 pol count
+  pol_exists=0
+  step="核对同名策略 $name 的动作"
+  pol=$(lookup GetPolicy --PolicyType Custom --PolicyName "$name")
+  if [[ -n $pol ]]; then
+    jq -e --argjson doc "$expected" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$pol" >/dev/null ||
+      { echo "同名策略 $name 内容不符，已停止" >&2; exit 1; }
+    step="确认策略 $name 未被其他身份使用"
+    count=0
+    if attached Custom "$name"; then count=1; fi
+    jq -e --argjson count "$count" '.Policy.AttachmentCount == $count' <<<"$pol" >/dev/null
+    pol_exists=1
+  elif attached Custom "$name"; then
+    echo "策略 $name 状态不一致，请稍后重试" >&2
+    exit 1
+  fi
+}
+"#;
+
+const CHECK_POLICY_HASH: &str = r#"check_policy_hash() {
+  local name=$1 expected=$2 pol actual count
+  pol_exists=0
+  step="核对同名策略 $name 的动作"
+  pol=$(lookup GetPolicy --PolicyType Custom --PolicyName "$name")
+  if [[ -n $pol ]]; then
+    actual=$(jq -cS '.DefaultPolicyVersion.PolicyDocument | fromjson' <<<"$pol" | tr -d '\n' | openssl dgst -sha256 | awk '{print $NF}' | tr 'A-F' 'a-f')
+    [[ $actual == "$expected" ]] ||
+      { echo "同名策略 $name 内容不符，已停止" >&2; exit 1; }
+    step="确认策略 $name 未被其他身份使用"
+    count=0
+    if attached Custom "$name"; then count=1; fi
+    jq -e --argjson count "$count" '.Policy.AttachmentCount == $count' <<<"$pol" >/dev/null
+    pol_exists=1
+  elif attached Custom "$name"; then
+    echo "策略 $name 状态不一致，请稍后重试" >&2
+    exit 1
+  fi
+}
 "#;
 
 const CONNECT: &str = r#"step=验证签发者证书和主机名并读取证书链最后一张的指纹
@@ -213,15 +374,16 @@ attach() {
     cloud ram AttachPolicyToRole --RoleName "$role" --PolicyType "$1" --PolicyName "$2" >/dev/null
   fi
 }
+ensure_policy() {
+  local name=$1 policy_doc=$2 exists=$3
+  if [[ $exists == 0 ]]; then
+    step="创建策略 $name"
+    cloud ram CreatePolicy --PolicyName "$name" --PolicyDocument "$policy_doc" >/dev/null
+  fi
+  attach Custom "$name"
+}
 attach System AliyunECSReadOnlyAccess
 attach Custom "$policy"
-"#;
-
-const MANAGE: &str = r#"step=创建管理策略
-if [[ -z $managed ]]; then
-  cloud ram CreatePolicy --PolicyName "$manage" --PolicyDocument "$manage_doc" >/dev/null
-fi
-attach Custom "$manage"
 "#;
 
 const CLEANUP: &str = r#"detach() {
@@ -244,17 +406,18 @@ delete_policy() {
   step="删除策略 $policy"
   cloud ram DeletePolicy --PolicyName "$policy" >/dev/null
 }
-remove_manage() {
-  if [[ -n $managed ]]; then
-    detach Custom "$manage"
-    delete_policy "$manage"
+remove_policy() {
+  local name=$1 exists=$2
+  if [[ $exists == 1 ]]; then
+    detach Custom "$name"
+    delete_policy "$name"
   fi
 }
 "#;
 
-const REVOKE: &str = r#"step=确认身份提供商缺失时没有遗留角色或策略
+const REVOKE_HEAD: &str = r#"step=确认身份提供商缺失时没有遗留角色或策略
 if [[ $provider == '{}' ]]; then
-  [[ -z $existing && -z $custom && -z $managed ]]
+  {EMPTY_COND}
   echo '没有需要撤销的授权'
   exit 0
 fi
@@ -266,8 +429,9 @@ if [[ -n $custom ]]; then
   if attached Custom "$policy"; then count=1; fi
   jq -e --argjson count "$count" '.Policy.AttachmentCount == $count' <<<"$custom" >/dev/null
 fi
-remove_manage
-if [[ -n $existing ]]; then
+"#;
+
+const REVOKE_TAIL: &str = r#"if [[ -n $existing ]]; then
   detach System AliyunECSReadOnlyAccess
   detach Custom "$policy"
   step=删除专用角色
@@ -288,8 +452,8 @@ mod tests {
   const ISSUER: &str = "https://s1.example.com";
 
   #[test]
-  fn verify_ownership_and_claims_before_granting() {
-    let command = |target| {
+  fn verify_point_policies_order_and_cleanup() {
+    let command = |target: Option<&[CloudPoint]>| {
       let cmd = generate(ACCOUNT, ISSUER, target).unwrap();
       #[cfg(target_os = "linux")]
       for script in [
@@ -325,6 +489,7 @@ mod tests {
         ".Principal == {Federated:$arn}",
         "GetPolicy",
         "ListPoliciesForRole",
+        ".Policy.AttachmentCount == $count",
       ] {
         assert!(cmd.contains(check), "{check}");
       }
@@ -335,51 +500,52 @@ mod tests {
         cmd = cmd.split_once(step).expect(step).1;
       }
     };
-    let grant = command(Some(Level::Manage));
-    assert!(!grant.contains("DetachPolicyFromRole"));
+
+    // 只选 firewall：不含 StartInstance，先挂新策略再清旧策略。
+    let fw = command(Some(&[CloudPoint::Firewall]));
+    assert!(!fw.contains("StartInstance"));
+    assert!(!fw.contains("StopInstance"));
+    assert!(!fw.contains("RebootInstance"));
+    assert!(fw.contains("ecs:AuthorizeSecurityGroup"));
+    assert!(fw.contains("ecs:RevokeSecurityGroup"));
+    assert!(fw.contains("ecs:ModifySecurityGroupRule"));
     in_order(
-      &grant,
+      &fw,
       &[
-        "--force --version 2019-08-15",
-        "openssl s_client -showcerts -verify_return_error",
-        "-verify_hostname",
-        "openssl x509 -noout -fingerprint -sha1",
-        "wharf-aliyun-$account",
-        r#"[{"Name":"wharf_use","Format":"string"}]"#,
-        "--CustomConditionClaims",
-        "CreateOIDCProvider",
-        "UpdateOIDCProvider",
-        "GetOIDCProvider",
-        "(.CustomConditionClaims | fromjson) == $claims",
-        "AddFingerprintToOIDCProvider",
-        "RemoveFingerprintFromOIDCProvider",
-        r#"StringEquals:{"oidc:iss":[$iss],"oidc:aud":[$aud]"#,
-        r#""oidc:sub":["wharf-cloud"],"oidc:customclaim/wharf_use":["aliyun"]"#,
-        "CreateRole",
-        "--MaxSessionDuration 3600",
-        "UpdateRole",
-        "--NewMaxSessionDuration 3600",
-        "CreatePolicy",
-        "AttachPolicyToRole",
         "attach System AliyunECSReadOnlyAccess",
         r#"attach Custom "$policy""#,
-        r#"attach Custom "$manage""#,
+        r#"ensure_policy 'wharf-cloud-firewall' "$doc_firewall" "$exists_firewall""#,
+        r#"remove_policy 'wharf-cloud-manage' "$exists_manage""#,
+        r#"remove_policy 'wharf-cloud-power' "$exists_power""#,
       ],
     );
-    let read = command(Some(Level::Read));
-    assert!(read.contains("\nremove_manage\n"));
-    assert!(!read.contains(r#"attach Custom "$manage""#));
+
+    // 不选点位：只留查看并清理旧管理策略和全部点位策略。
+    let view_only = command(Some(&[]));
+    assert!(!view_only.contains("StartInstance"));
+    assert!(!view_only.contains("AuthorizeSecurityGroup"));
+    assert!(view_only.contains(
+      r#"remove_policy 'wharf-cloud-manage' "$exists_manage""#
+    ));
+    assert!(view_only.contains(
+      r#"remove_policy 'wharf-cloud-power' "$exists_power""#
+    ));
+    assert!(view_only.contains(
+      r#"remove_policy 'wharf-cloud-firewall' "$exists_firewall""#
+    ));
+
+    // 撤销：全部清理。
+    let revoke = command(None);
     in_order(
-      &command(None),
+      &revoke,
       &[
-        ".Policy.AttachmentCount == $count",
         "DetachPolicyFromRole",
         "ListPolicyVersions",
-        "items PolicyVersions PolicyVersion",
-        ".IsDefaultVersion == false",
         "DeletePolicyVersion",
         "DeletePolicy ",
-        "\nremove_manage\n",
+        r#"remove_policy 'wharf-cloud-manage' "$exists_manage""#,
+        r#"remove_policy 'wharf-cloud-power' "$exists_power""#,
+        r#"remove_policy 'wharf-cloud-firewall' "$exists_firewall""#,
         "if [[ -n $existing ]]; then\n  detach System AliyunECSReadOnlyAccess",
         "DeleteRole",
         r#"delete_policy "$policy""#,
@@ -389,10 +555,13 @@ mod tests {
   }
 
   #[test]
-  fn rejects_shell_input() {
-    assert!(
-      generate("1'\nWHARF", ISSUER, Some(Level::Read)).is_err()
-    );
+  fn rejects_unsupported_points_and_shell_input() {
+    let err =
+      generate(ACCOUNT, ISSUER, Some(&[CloudPoint::Ip])).unwrap_err();
+    assert!(err.message.contains("ip"));
+    assert!(err.message.contains("power"));
+    assert!(err.message.contains("firewall"));
+    assert!(generate("1'\nWHARF", ISSUER, Some(&[])).is_err());
     let bad = "https://s1.example.com$(id)";
     assert!(generate(ACCOUNT, bad, None).is_err());
   }

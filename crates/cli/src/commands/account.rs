@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use wharf_api_types::{
   ApiError, ErrorCode,
+  cloud::{CloudPermissions, CloudPoint},
   view::{AccountView, AppAccountView, SsoStepResult, SsoTestResult},
 };
 
@@ -54,12 +55,22 @@ pub(crate) struct CloudShellCommand {
   shell_url: String,
 }
 
+fn default_true() -> bool {
+  true
+}
+
 #[derive(
   serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
 pub(crate) struct CloudConnectCommand {
   project: String,
-  level: String,
+  allow: Vec<CloudPoint>,
+  #[serde(default = "default_true")]
+  current_known: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  added: Vec<CloudPoint>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  removed: Vec<CloudPoint>,
   #[serde(flatten)]
   shell: CloudShellCommand,
 }
@@ -69,7 +80,13 @@ pub(crate) struct CloudConnectCommand {
 )]
 pub(crate) struct AliyunConnectCommand {
   account_id: String,
-  level: String,
+  allow: Vec<CloudPoint>,
+  #[serde(default = "default_true")]
+  current_known: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  added: Vec<CloudPoint>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  removed: Vec<CloudPoint>,
   #[serde(flatten)]
   shell: CloudShellCommand,
 }
@@ -77,17 +94,10 @@ pub(crate) struct AliyunConnectCommand {
 #[derive(
   serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
-pub(crate) struct CloudLevel {
-  level: String,
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  extra_policies: Vec<String>,
-}
-
-#[derive(
-  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
-)]
 pub(crate) struct CloudCheck {
-  level: String,
+  granted: Vec<CloudPoint>,
+  #[serde(default)]
+  available: Vec<CloudPoint>,
   instances: usize,
   servers: Vec<String>,
   #[serde(default)]
@@ -101,10 +111,84 @@ pub(crate) struct CloudConnected {
   #[serde(flatten)]
   account: AccountView,
   connected: bool,
-  level: String,
+  granted: Vec<CloudPoint>,
   linked: usize,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   extra_policies: Vec<String>,
+}
+
+fn format_points_detail(points: &[CloudPoint]) -> String {
+  points
+    .iter()
+    .map(|p| format!("{}（{}）", p.label(), p.id()))
+    .collect::<Vec<_>>()
+    .join("、")
+}
+
+fn format_granted_text(points: &[CloudPoint]) -> String {
+  if points.is_empty() {
+    "查看".into()
+  } else {
+    format!("查看、{}", format_points_detail(points))
+  }
+}
+
+fn connect_summary_lines(
+  allow: &[CloudPoint],
+  current_known: bool,
+  added: &[CloudPoint],
+  removed: &[CloudPoint],
+) -> Vec<String> {
+  let mut lines =
+    vec![format!("将具备点位：{}", format_granted_text(allow))];
+  if current_known {
+    let added_text = if added.is_empty() {
+      "无".into()
+    } else {
+      format_points_detail(added)
+    };
+    let removed_text = if removed.is_empty() {
+      "无".into()
+    } else {
+      format_points_detail(removed)
+    };
+    lines.push(format!("新增点位：{added_text}"));
+    lines.push(format!("收回点位：{removed_text}"));
+  } else {
+    lines.push("新增/收回：未知，没选的点位会被收回".into());
+  }
+  lines
+}
+
+fn print_connect_summary(
+  allow: &[CloudPoint],
+  current_known: bool,
+  added: &[CloudPoint],
+  removed: &[CloudPoint],
+  to_stderr: bool,
+) {
+  for line in
+    connect_summary_lines(allow, current_known, added, removed)
+  {
+    if to_stderr {
+      eprintln!("{line}");
+    } else {
+      println!("{line}");
+    }
+  }
+}
+
+fn connect_url(
+  base: &str,
+  server: &str,
+  allow: Option<&[String]>,
+) -> String {
+  let mut url = format!("{base}?server={}", seg(server));
+  if let Some(items) = allow {
+    url.push_str("&allow=");
+    url.push_str(&items.join(","));
+  }
+  url
 }
 
 fn print_extra_policies(policies: &[String]) {
@@ -116,26 +200,39 @@ fn print_extra_policies(policies: &[String]) {
 async fn connect_aliyun(
   c: &Client,
   server: &str,
-  level: &str,
+  allow: Option<&[String]>,
   wait: bool,
   j: bool,
 ) -> CliResult<()> {
   let command: AliyunConnectCommand = c
-    .get(&format!(
-      "/api/cloud/aliyun/connect?server={}&level={level}",
-      seg(server)
-    ))
+    .get(&connect_url("/api/cloud/aliyun/connect", server, allow))
     .await?;
   if !wait {
-    out(j, &command, |v| println!("{}", v.shell.command));
+    out(j, &command, |v| {
+      print_connect_summary(
+        &v.allow,
+        v.current_known,
+        &v.added,
+        &v.removed,
+        false,
+      );
+      println!("{}", v.shell.command);
+    });
     return Ok(());
   }
+  print_connect_summary(
+    &command.allow,
+    command.current_known,
+    &command.added,
+    &command.removed,
+    true,
+  );
   wait_for_cloud(
     c,
     "阿里云",
     &command.shell,
     "/api/cloud/aliyun/connect",
-    json!({"server":server, "level":level}),
+    json!({"server": server, "allow": command.allow}),
     j,
   )
   .await
@@ -144,7 +241,7 @@ async fn connect_aliyun(
 async fn connect_gcp(
   c: &Client,
   server: &str,
-  level: &str,
+  allow: Option<&[String]>,
   wait: bool,
   refresh: bool,
   j: bool,
@@ -160,21 +257,34 @@ async fn connect_gcp(
     return Err(e.into());
   }
   let command: CloudConnectCommand = c
-    .get(&format!(
-      "/api/cloud/gcp/connect?server={}&level={level}",
-      seg(server)
-    ))
+    .get(&connect_url("/api/cloud/gcp/connect", server, allow))
     .await?;
   if !wait {
-    out(j, &command, |v| println!("{}", v.shell.command));
+    out(j, &command, |v| {
+      print_connect_summary(
+        &v.allow,
+        v.current_known,
+        &v.added,
+        &v.removed,
+        false,
+      );
+      println!("{}", v.shell.command);
+    });
     return Ok(());
   }
+  print_connect_summary(
+    &command.allow,
+    command.current_known,
+    &command.added,
+    &command.removed,
+    true,
+  );
   wait_for_cloud(
     c,
     "Google",
     &command.shell,
     "/api/cloud/gcp/connect",
-    json!({"server":server, "level":level}),
+    json!({"server": server, "allow": command.allow}),
     j,
   )
   .await
@@ -222,12 +332,8 @@ async fn wait_for_cloud(
         .map_err(|_| ApiError::internal("无法读取云账号关联结果"))?;
       out(j, &result, |v| {
         println!(
-          "{label} 已连接，当前权限“{}”，关联 {} 台服务器",
-          if v.level == "manage" {
-            "管理"
-          } else {
-            "只读"
-          },
+          "{label} 已连接，当前权限：{}，关联 {} 台服务器",
+          format_granted_text(&v.granted),
           v.linked
         );
         print_extra_policies(&v.extra_policies);
@@ -269,15 +375,34 @@ pub(super) async fn account(
     }
     AccountCmd::Connect(crate::AccountConnectCmd::Aliyun {
       server,
-      level,
+      allow,
       wait,
-    }) => connect_aliyun(c, &server, &level, wait, j).await,
+    }) => {
+      connect_aliyun(
+        c,
+        &server,
+        allow.as_ref().map(|a| a.0.as_slice()),
+        wait,
+        j,
+      )
+      .await
+    }
     AccountCmd::Connect(crate::AccountConnectCmd::Gcp {
       server,
-      level,
+      allow,
       wait,
       refresh,
-    }) => connect_gcp(c, &server, &level, wait, refresh, j).await,
+    }) => {
+      connect_gcp(
+        c,
+        &server,
+        allow.as_ref().map(|a| a.0.as_slice()),
+        wait,
+        refresh,
+        j,
+      )
+      .await
+    }
     AccountCmd::Check { name } => {
       let v: CloudCheck = c
         .get_timeout(
@@ -288,7 +413,7 @@ pub(super) async fn account(
       out(j, &v, |v| {
         println!(
           "权限 {}，地域内 {} 台实例，关联服务器 {}",
-          v.level,
+          format_granted_text(&v.granted),
           v.instances,
           if v.servers.is_empty() {
             "无".into()
@@ -300,15 +425,29 @@ pub(super) async fn account(
       });
       Ok(())
     }
-    AccountCmd::Level { name } => {
-      let v: CloudLevel = c
+    AccountCmd::Permissions { name } => {
+      let v: CloudPermissions = c
         .get_timeout(
-          &format!("/api/accounts/{}/level", seg(&name)),
+          &format!("/api/accounts/{}/permissions", seg(&name)),
           Duration::from_secs(120),
         )
         .await?;
       out(j, &v, |v| {
-        println!("{}", v.level);
+        let missing: Vec<_> = v
+          .available
+          .iter()
+          .copied()
+          .filter(|p| !v.granted.contains(p))
+          .collect();
+        println!("已有权限：{}", format_granted_text(&v.granted));
+        println!(
+          "未授予：{}",
+          if missing.is_empty() {
+            "无".into()
+          } else {
+            format_points_detail(&missing)
+          }
+        );
         print_extra_policies(&v.extra_policies);
       });
       Ok(())
@@ -615,3 +754,7 @@ pub(super) async fn app_account(
   }
   Ok(())
 }
+
+#[cfg(test)]
+#[path = "account_tests.rs"]
+mod tests;

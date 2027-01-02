@@ -112,7 +112,7 @@ async fn inventory(
   let watches = watch::active(s, &InstanceId::Aliyun(id)).await?;
   Ok(json!({
     "server":server, "account":account, "groups":items,
-    "level":if client.manage {"manage"}else{"read"}, "observations":watches
+    "granted":client.granted, "observations":watches
   }))
 }
 
@@ -528,8 +528,12 @@ pub(super) async fn plan(
         account,
         revision,
       } => {
-        if !client.manage {
-          return Err(manage_error(&server_name));
+        if !client.has_point(CloudPoint::Firewall) {
+          return Err(points::aliyun_point_denied(
+            Some(&client.granted),
+            &server_name,
+            CloudPoint::Firewall,
+          ));
         }
         (client, id, account, revision)
       }

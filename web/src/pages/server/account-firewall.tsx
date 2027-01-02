@@ -11,7 +11,7 @@ import { Retry, useCloudQuery } from "./cloud";
 import { api } from "@/api";
 import { Button } from "@/components/ui/button";
 import { useExposures } from "@/lib/exposure";
-import type { UnusedFirewallRule } from "@/types.gen";
+import type { CloudPoint, UnusedFirewallRule } from "@/types.gen";
 
 type Rule = UnusedFirewallRule & { used: number; idle: string[]; unknown: string[] };
 const ruleKey = (r: UnusedFirewallRule) => JSON.stringify([r.rule, r.proto, r.ports, r.source]);
@@ -91,8 +91,7 @@ type Group = { name: string; choice: string; readonly?: boolean; rules: Ingress[
 type IngressList = {
   server: string;
   account: string;
-  level: "read" | "manage";
-  write_blocked?: string;
+  granted: CloudPoint[];
   priority_min?: number;
   priority_max?: number;
   priority_default?: number;
@@ -109,7 +108,7 @@ function portMatches(spec: string, port: number) {
 }
 
 export function ServerFirewall({ account, servers, upgrade }: {
-  account: string; servers: string[]; upgrade: () => void;
+  account: string; servers: string[]; upgrade: (granted: CloudPoint[]) => void;
 }) {
   const [chosen, choose] = useState("");
   const server = servers.includes(chosen) ? chosen : servers[0];
@@ -122,7 +121,7 @@ export function ServerFirewall({ account, servers, upgrade }: {
   </div>;
 }
 
-function IngressGroups({ account, server, upgrade }: { account: string; server: string; upgrade: () => void }) {
+function IngressGroups({ account, server, upgrade }: { account: string; server: string; upgrade: (granted: CloudPoint[]) => void }) {
   const actions = useActions();
   const list = useCloudQuery<IngressList>(`/api/servers/${encodeURIComponent(server)}/firewall`);
   const { views, refresh } = useExposures([server]);
@@ -139,11 +138,12 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
   };
   if (list.error) return <Retry {...list} />;
   if (!list.data) return <p>正在读取入站规则…</p>;
-  if (list.data.account !== account) return <p>关联已变化，请重新打开账号。</p>;
-  const minPriority = list.data.priority_min ?? 1;
-  const maxPriority = list.data.priority_max ?? 100;
-  const defaultPriority = list.data.priority_default ?? 100;
-  const manage = list.data.level === "manage" && !list.data.write_blocked;
+  const data = list.data;
+  if (data.account !== account) return <p>关联已变化，请重新打开账号。</p>;
+  const minPriority = data.priority_min ?? 1;
+  const maxPriority = data.priority_max ?? 100;
+  const defaultPriority = data.priority_default ?? 100;
+  const canWrite = data.granted.includes("firewall");
   const preview = (group: Group, rule?: Ingress, value?: FirewallRule) => {
     const previous = draft;
     edit(undefined);
@@ -163,18 +163,16 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
     <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="text-meta text-muted-foreground">入站规则 · {server}</span>
       <div className="flex flex-wrap items-center gap-2">
-        {list.data.write_blocked ? (
-          <span className="text-meta text-muted-foreground">{list.data.write_blocked}</span>
-        ) : !manage && <Button size="xs" onClick={upgrade}>升级权限</Button>}
+        {!canWrite && <Button size="xs" onClick={() => upgrade(data.granted)}>添加权限</Button>}
         <Button variant="outline" size="xs" disabled={busy} onClick={recheck}>{busy ? "核对中…" : "重新核对"}</Button>
       </div>
     </div>
-    {list.data.groups.map((group) => {
-      const watch = list.data?.observations.find((o) => o.group === group.choice);
+    {data.groups.map((group) => {
+      const watch = data.observations.find((o) => o.group === group.choice);
       return <section key={group.choice} className="min-w-0 divide-y">
         <div className="flex flex-wrap items-center justify-between gap-2 py-2">
           <h4 className="font-medium">{group.name}</h4>
-          {manage && !watch && !group.readonly && <Button size="xs" onClick={() => begin(group)}>新增规则</Button>}
+          {canWrite && !watch && !group.readonly && <Button size="xs" onClick={() => begin(group)}>新增规则</Button>}
         </div>
         {watch && <FirewallWatch runId={watch.run_id} onEnd={reload} />}
         {!group.rules.length && <p className="py-3 text-muted-foreground">没有入站规则</p>}
@@ -194,12 +192,12 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
             {r.description && <p className="text-muted-foreground">{r.description}</p>}
             <div className="flex flex-wrap items-center gap-2">
               {r.policy === "allow" && !r.disabled && ported && <span className="mr-auto text-meta">{usage}</span>}
-              {manage && !watch && !group.readonly && !r.readonly && <>
+              {canWrite && !watch && !group.readonly && !r.readonly && <>
                 {!r.edit_error && <Button size="xs" variant="outline" onClick={() => begin(group, r)}>修改</Button>}
                 {!r.remove_error && <Button size="xs" variant="outline" className="text-destructive" onClick={() => preview(group, r)}>删除</Button>}
               </>}
             </div>
-            {manage && !group.readonly && (r.remove_error || r.edit_error) && <p className="text-meta text-muted-foreground">{r.remove_error || r.edit_error}</p>}
+            {canWrite && !group.readonly && (r.remove_error || r.edit_error) && <p className="text-meta text-muted-foreground">{r.remove_error || r.edit_error}</p>}
           </div>;
         })}
       </section>;

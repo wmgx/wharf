@@ -95,6 +95,7 @@ pub(super) async fn exchange(
   .await?;
   Ok(Session {
     project,
+    federation: true,
     bearer: field(&account, "accessToken")?.to_owned(),
     http,
     api_base: None,

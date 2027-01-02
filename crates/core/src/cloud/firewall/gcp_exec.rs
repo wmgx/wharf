@@ -1,13 +1,13 @@
 //! Google Cloud VPC 防火墙写入、异步 globalOperation 轮询、回读确认与回滚。
 use super::{gcp_rules, rules};
 use crate::{
-  cloud::{provider, read, request_id, unknown_result},
+  cloud::{points, provider, read, request_id, unknown_result},
   hub::ProgressFn,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use wharf_api_types::{ApiError, ErrorCode};
+use wharf_api_types::{ApiError, ErrorCode, cloud::CloudPoint};
 use wharf_providers::{
   ProviderError,
   error::code,
@@ -416,8 +416,59 @@ pub(super) async fn inspect_state(
   }
 }
 
+async fn rollback_write_err(
+  client: &Session,
+  server: &str,
+  e: ProviderError,
+) -> ApiError {
+  if e.code == code::AUTH_FAILED {
+    let mut err = points::gcp_point_denied(
+      client,
+      Some(server),
+      CloudPoint::Firewall,
+    )
+    .await;
+    if let Some(d) = err.details.as_mut() {
+      d["provider_code"] = json!(e.code);
+    }
+    err
+  } else {
+    provider(e)
+  }
+}
+
+async fn finish_rollback_write(
+  client: &Session,
+  server: &str,
+  res: Result<Value, ProviderError>,
+  progress: &ProgressFn,
+) -> Result<(), ApiError> {
+  let op = match res {
+    Ok(op) => op,
+    Err(e) => {
+      return Err(rollback_write_err(client, server, e).await);
+    }
+  };
+  let op_name =
+    gcp::operation_name(&op).map_err(provider)?.to_owned();
+  if let Err(e) = client
+    .wait_operation(
+      "global",
+      &op_name,
+      Some(op),
+      OP_TIMEOUT,
+      progress.as_ref(),
+    )
+    .await
+  {
+    return Err(rollback_write_err(client, server, e).await);
+  }
+  Ok(())
+}
+
 pub(super) async fn rollback_mutation(
   client: &Session,
+  server: &str,
   m: &rules::Mutation,
   seed: &str,
   progress: &ProgressFn,
@@ -442,26 +493,19 @@ pub(super) async fn rollback_mutation(
       {
         return Err(conflict());
       }
-      let op = client
-        .patch_firewall(
-          old_name,
-          &gcp_rules::patch_body(&restore),
-          &request_id(seed, "undo-edit"),
-        )
-        .await
-        .map_err(provider)?;
-      let op_name =
-        gcp::operation_name(&op).map_err(provider)?.to_owned();
-      client
-        .wait_operation(
-          "global",
-          &op_name,
-          Some(op),
-          OP_TIMEOUT,
-          progress.as_ref(),
-        )
-        .await
-        .map_err(provider)?;
+      finish_rollback_write(
+        client,
+        server,
+        client
+          .patch_firewall(
+            old_name,
+            &gcp_rules::patch_body(&restore),
+            &request_id(seed, "undo-edit"),
+          )
+          .await,
+        progress,
+      )
+      .await?;
       let live = read(client.get_firewall(old_name))
         .await?
         .ok_or_else(conflict)?;
@@ -476,25 +520,18 @@ pub(super) async fn rollback_mutation(
         }
         Some(_) => return Err(conflict()),
         None => {
-          let op = client
-            .create_firewall(
-              &restore,
-              &request_id(seed, "undo-remove"),
-            )
-            .await
-            .map_err(provider)?;
-          let op_name =
-            gcp::operation_name(&op).map_err(provider)?.to_owned();
-          client
-            .wait_operation(
-              "global",
-              &op_name,
-              Some(op),
-              OP_TIMEOUT,
-              progress.as_ref(),
-            )
-            .await
-            .map_err(provider)?;
+          finish_rollback_write(
+            client,
+            server,
+            client
+              .create_firewall(
+                &restore,
+                &request_id(seed, "undo-remove"),
+              )
+              .await,
+            progress,
+          )
+          .await?;
           let live = read(client.get_firewall(old_name))
             .await?
             .ok_or_else(conflict)?;
@@ -515,22 +552,15 @@ pub(super) async fn rollback_mutation(
     if !gcp_rules::same_content(&live_new, new, project) {
       return Err(conflict());
     }
-    let op = client
-      .delete_firewall(new_name, &request_id(seed, "undo-add"))
-      .await
-      .map_err(provider)?;
-    let op_name =
-      gcp::operation_name(&op).map_err(provider)?.to_owned();
-    client
-      .wait_operation(
-        "global",
-        &op_name,
-        Some(op),
-        OP_TIMEOUT,
-        progress.as_ref(),
-      )
-      .await
-      .map_err(provider)?;
+    finish_rollback_write(
+      client,
+      server,
+      client
+        .delete_firewall(new_name, &request_id(seed, "undo-add"))
+        .await,
+      progress,
+    )
+    .await?;
     if read(client.get_firewall(new_name)).await?.is_some() {
       return Err(conflict());
     }

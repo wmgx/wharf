@@ -56,7 +56,7 @@ pub(crate) mod waste;
 use account::account;
 pub(crate) use account::{
   AliyunConnectCommand, CloudCheck, CloudConnectCommand,
-  CloudConnected, CloudLevel, CloudShellCommand, print_sso_test,
+  CloudConnected, CloudShellCommand, print_sso_test,
 };
 use auth::login;
 use backup::backup;

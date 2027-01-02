@@ -38,7 +38,10 @@ async fn gcp_power_stop_cancel_keeps_hold_on_old_ip_and_reject_clears_hold()
   let reject_srv = reject_op.clone();
   let (base, handle) = serve_fake(move |method, path, _| {
     if path.contains(":testIamPermissions") {
-      return (200, json!({"permissions": connect::GCP_POWER_PERMS}));
+      return (
+        200,
+        json!({"permissions": CloudPoint::Power.gcp_check_permissions()}),
+      );
     }
     if method == "GET" && path.contains("/regions/us-west1/addresses")
     {

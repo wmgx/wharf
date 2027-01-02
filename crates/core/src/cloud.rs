@@ -8,6 +8,7 @@ pub(crate) mod firewall;
 #[cfg(test)]
 pub(super) mod gcp_test_support;
 mod ip;
+mod points;
 pub(crate) mod power;
 
 use crate::{
@@ -33,7 +34,7 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   cloud::{
     CloudAction, CloudInstance, CloudInventory, CloudOptions,
-    CloudPlan, GcpIdentity,
+    CloudPermissions, CloudPlan, CloudPoint, GcpIdentity,
   },
   plan::{Action, Impact, Layer},
   view::Perm,
@@ -61,8 +62,11 @@ fn stale() -> ApiError {
 }
 
 fn provider(e: ProviderError) -> ApiError {
-  ApiError::new(ErrorCode::Provider, e.message)
-    .with_details(json!({"provider_code": e.code}))
+  let mut details = json!({"provider_code": e.code});
+  if wharf_providers::aliyun::is_cert_changed(&e) {
+    details["cert_changed"] = json!(true);
+  }
+  ApiError::new(ErrorCode::Provider, e.message).with_details(details)
 }
 
 // 写请求的结果不明时可以回读目标资源，不能依据名称重发请求。
@@ -107,11 +111,6 @@ async fn account_row(
         .ok_or_else(|| ApiError::not_found("找不到对应的云账号"))
     })
     .await
-}
-
-fn manage_error(server: &str) -> ApiError {
-  ApiError::new(ErrorCode::Forbidden, "阿里云账号缺少“管理”权限")
-    .with_hint(format!("在账号中升级权限，或运行 wharf ops account connect aliyun --server {server} --level manage --wait"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,7 +218,7 @@ async fn machine(
   state: &AppState,
   snap: &Snapshot,
   server: &str,
-  manage: bool,
+  required: Option<CloudPoint>,
 ) -> Result<
   (
     wharf_providers::aliyun::Session,
@@ -250,8 +249,14 @@ async fn machine(
   )
   .await
   .map_err(provider)?;
-  if manage && !client.manage {
-    return Err(manage_error(server));
+  if let Some(point) = required
+    && !client.has_point(point)
+  {
+    return Err(points::aliyun_point_denied(
+      Some(&client.granted),
+      server,
+      point,
+    ));
   }
   Ok((client, id, name, row.updated_at))
 }
@@ -494,7 +499,15 @@ pub(crate) async fn plan(
   };
   let (client, revision) = session(state, &account).await?;
   let snap = snapshot::load(&state.db).await?;
-  connect::require_manage(&client, &snap).await?;
+  let required = match &req.cloud {
+    CloudAction::Create { .. } => CloudPoint::Create,
+    CloudAction::RotateIp { .. } => CloudPoint::Ip,
+    CloudAction::Firewall { .. } | CloudAction::Power { .. } => {
+      unreachable!()
+    }
+  };
+  let hint_server = points::gcp_hint_server(&snap, &client.project);
+  points::require_gcp_point(&client, hint_server, required).await?;
   let mut b = Builder::default();
   b.full_baseline = true;
   let seed = crate::world::new_id("cloud");
@@ -650,9 +663,29 @@ pub(crate) async fn execute(
   match &operation.change {
     Change::Firewall(_) | Change::Power(_) => unreachable!(),
     Change::Create(p) => {
+      cancellable(
+        cancel,
+        points::require_gcp_point(
+          &session,
+          points::gcp_hint_server(snap, &session.project),
+          CloudPoint::Create,
+        ),
+      )
+      .await?;
       cancellable(cancel, create::run(&ctx, snap, p)).await
     }
-    Change::RotateIp(r) => ip::run(&ctx, snap, r).await,
+    Change::RotateIp(r) => {
+      cancellable(
+        cancel,
+        points::require_gcp_point(
+          &session,
+          Some(&r.server),
+          CloudPoint::Ip,
+        ),
+      )
+      .await?;
+      ip::run(&ctx, snap, r).await
+    }
   }
 }
 

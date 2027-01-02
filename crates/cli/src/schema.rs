@@ -242,7 +242,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("edge", schema_for!(view::EdgeAppView)),
     ("edge_quota", schema_for!(view::EdgeQuotaView)),
     ("account", schema_for!(view::AccountView)),
-    ("cloud_level", schema_for!(crate::commands::CloudLevel)),
+    (
+      "cloud_permissions",
+      schema_for!(wharf_api_types::cloud::CloudPermissions),
+    ),
     ("cloud_check", schema_for!(crate::commands::CloudCheck)),
     (
       "aliyun_connect_command",

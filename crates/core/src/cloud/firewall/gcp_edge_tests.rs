@@ -16,7 +16,8 @@ async fn gcp_firewall_partial_deny_intended_close_and_source_range_rollback()
     "targetTags": ["web"]
   }));
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    connect::GCP_FIREWALL_WRITE_PERMS
+    CloudPoint::Firewall
+      .gcp_check_permissions()
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),
@@ -156,9 +157,15 @@ async fn gcp_firewall_partial_deny_intended_close_and_source_range_rollback()
     gce_defaults(m.after.clone().unwrap()),
   );
   let progress: crate::hub::ProgressFn = Arc::new(|_| {});
-  gcp_exec::rollback_mutation(&client, &m, "seed_legacy", &progress)
-    .await
-    .unwrap();
+  gcp_exec::rollback_mutation(
+    &client,
+    "s1",
+    &m,
+    "seed_legacy",
+    &progress,
+  )
+  .await
+  .unwrap();
   {
     let g = store.lock().unwrap();
     let (_, patch) = g
@@ -181,7 +188,8 @@ async fn gcp_firewall_uncertain_write_and_unconfirmed_op_never_report_rolled_bac
  {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    connect::GCP_FIREWALL_WRITE_PERMS
+    CloudPoint::Firewall
+      .gcp_check_permissions()
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),
@@ -424,7 +432,8 @@ async fn gcp_firewall_unconfirmed_lifecycle_through_real_apply_and_decide()
  {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    connect::GCP_FIREWALL_WRITE_PERMS
+    CloudPoint::Firewall
+      .gcp_check_permissions()
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),
@@ -560,7 +569,8 @@ async fn gcp_firewall_cancel_after_submit_reverts_or_marks_unconfirmed()
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let notify = Arc::new(tokio::sync::Notify::new());
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    connect::GCP_FIREWALL_WRITE_PERMS
+    CloudPoint::Firewall
+      .gcp_check_permissions()
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),
@@ -646,7 +656,8 @@ async fn gcp_firewall_confirm_unverified_when_denied_without_writes()
 {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let store = Arc::new(Mutex::new(FakeGcpState::new(
-    connect::GCP_FIREWALL_WRITE_PERMS
+    CloudPoint::Firewall
+      .gcp_check_permissions()
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),

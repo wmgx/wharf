@@ -1,7 +1,7 @@
 import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { Button } from "@/components/ui/button";
-import type { Level } from "./cloud";
+import type { CloudPoint } from "@/types.gen";
 
 export const powerStates: Record<string, string> = {
   Running: "运行中",
@@ -22,7 +22,7 @@ export const powerStates: Record<string, string> = {
 
 export type PowerView = {
   status: string;
-  level: Level;
+  granted: CloudPoint[];
   core: boolean;
   api_via: boolean;
   ephemeral_ip?: boolean;
@@ -51,7 +51,7 @@ export function PowerActions({
 }: {
   server: string;
   vm: PowerView | null | undefined;
-  onUpgrade: () => void;
+  onUpgrade: (granted: CloudPoint[]) => void;
   onSettled: () => void;
 }) {
   const actions = useActions();
@@ -66,7 +66,7 @@ export function PowerActions({
   };
   const running = vm.status === "Running" || vm.status === "RUNNING";
   const stopped = vm.status === "Stopped" || vm.status === "TERMINATED" || vm.status === "STOPPED";
-  if (vm.level === "manage") {
+  if (vm.granted.includes("power")) {
     return (
       <div className="flex flex-wrap gap-2 pt-2">
         {stopped && <Button size="xs" onClick={() => plan("start")}>开机</Button>}
@@ -81,8 +81,5 @@ export function PowerActions({
       </div>
     );
   }
-  if (vm.level === "read") {
-    return <Button size="xs" variant="outline" onClick={onUpgrade}>升级权限</Button>;
-  }
-  return null;
+  return <Button size="xs" variant="outline" onClick={() => onUpgrade(vm.granted)}>添加权限</Button>;
 }

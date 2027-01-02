@@ -12,37 +12,20 @@ const LIMIT: Duration = Duration::from_secs(90);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Request {
+pub(crate) struct ConnectQuery {
   server: String,
   #[serde(default)]
-  level: Option<Level>,
+  allow: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectBody {
+  server: String,
+  #[serde(default)]
+  allow: Option<Vec<String>>,
   #[serde(default)]
   name: Option<String>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Level {
-  Read,
-  Manage,
-}
-
-impl Level {
-  fn name(self) -> &'static str {
-    match self {
-      Self::Read => "read",
-      Self::Manage => "manage",
-    }
-  }
-}
-
-pub(super) fn level(inventory: &Inventory) -> &'static str {
-  if inventory.manage {
-    Level::Manage
-  } else {
-    Level::Read
-  }
-  .name()
 }
 
 async fn identity(
@@ -121,25 +104,95 @@ pub(crate) async fn inspect(
   .map_err(|_| timeout())?
 }
 
+async fn find_account(
+  s: &AppState,
+  account_id: &str,
+) -> Result<Option<db::AccountRow>, ApiError> {
+  let account_id = account_id.to_owned();
+  s.db
+    .call_credentials(move |c, key| {
+      let accounts = db::accounts(c, key)?;
+      Ok(accounts.into_iter().find(|a| {
+        a.kind == "aliyun"
+          && account(&a.token).is_ok_and(|(n, _)| n == account_id)
+      }))
+    })
+    .await
+}
+
+pub(super) async fn open_cloud(
+  s: &AppState,
+  token: &str,
+) -> Result<wharf_providers::aliyun::Session, ApiError> {
+  let (account, region) = account(token)?;
+  tokio::time::timeout(LIMIT, async {
+    let subject = subject(s, &account).await?;
+    wharf_providers::aliyun::open(&account, &region, &subject)
+      .await
+      .map_err(provider)
+  })
+  .await
+  .map_err(|_| timeout())?
+}
+
+async fn resolve_command_allow(
+  s: &AppState,
+  account_id: &str,
+  requested: Option<BTreeSet<CloudPoint>>,
+) -> Result<(Vec<CloudPoint>, Option<Vec<CloudPoint>>), ApiError> {
+  let existing = find_account(s, account_id).await?;
+  match (existing, requested) {
+    (None, None) => Ok((Vec::new(), Some(Vec::new()))),
+    (None, Some(wanted)) => {
+      Ok((wanted.into_iter().collect(), Some(Vec::new())))
+    }
+    (Some(row), None) => {
+      let session = open_cloud(s, &row.token).await.map_err(|e| {
+        e.with_hint(
+          "无法读取云端现有点位，请显式传 --allow 指定所需点位",
+        )
+      })?;
+      Ok((session.granted.clone(), Some(session.granted)))
+    }
+    (Some(row), Some(wanted)) => {
+      let cur =
+        open_cloud(s, &row.token).await.ok().map(|c| c.granted);
+      Ok((wanted.into_iter().collect(), cur))
+    }
+  }
+}
+
 pub(crate) async fn command(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Extension(audit): Extension<AuditSlot>,
-  Query(req): Query<Request>,
+  Query(req): Query<ConnectQuery>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
+  let requested =
+    points::parse_allow_query(req.allow.as_deref(), "aliyun")?;
   let id = identity(&s, &req.server).await?;
+  let (target, cur) =
+    resolve_command_allow(&s, &id.account_id, requested).await?;
   let issuer = connect::public_issuer(&s).await?;
-  let target = req.level.unwrap_or(Level::Read);
   let command =
-    aliyun_command::generate(&id.account_id, &issuer, Some(target))?;
+    aliyun_command::generate(&id.account_id, &issuer, Some(&target))?;
+  let current_known = cur.is_some();
+  let (added, removed) =
+    points::compute_diff(&target, cur.as_deref());
   audit.require_record(format!(
     "生成阿里云授权命令 {} {}",
     id.account_id,
-    target.name()
+    points::format_points_audit(&target)
   ));
   Ok(Json(json!({
-    "account_id":id.account_id, "level":target.name(), "command":command, "shell_url":SHELL
+    "account_id": id.account_id,
+    "allow": target,
+    "current_known": current_known,
+    "added": added,
+    "removed": removed,
+    "command": command,
+    "shell_url": SHELL,
   })))
 }
 
@@ -205,14 +258,17 @@ pub(crate) async fn check(
     .collect::<Vec<_>>();
   servers.sort();
   Ok(Json(json!({
-    "level":level(&inventory), "instances":inventory.instances.len(), "servers":servers,
-    "extra_policies":inventory.extra_policies
+    "granted": inventory.granted,
+    "available": CloudPoint::ALIYUN,
+    "instances": inventory.instances.len(),
+    "servers": servers,
+    "extra_policies": inventory.extra_policies,
   })))
 }
 
 async fn save(
   s: &AppState,
-  req: Request,
+  req: ConnectBody,
   id: AliyunIdentity,
   token: String,
   matches: &BTreeMap<String, String>,
@@ -270,15 +326,24 @@ pub(crate) async fn connect(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Extension(audit): Extension<AuditSlot>,
-  Json(req): Json<Request>,
+  Json(req): Json<ConnectBody>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
   if let Some(name) = &req.name {
     wharf_api_types::validate_name("账号", name)?;
   }
+  let requested =
+    points::parse_allow_list(req.allow.as_deref(), "aliyun")?;
   let deadline = tokio::time::Instant::now() + LIMIT;
   tokio::time::timeout_at(deadline, async {
     let id = identity(&s, &req.server).await?;
+    let target = match requested {
+      Some(wanted) => Some(wanted),
+      None => {
+        let exists = find_account(&s, &id.account_id).await?.is_some();
+        (!exists).then(BTreeSet::new)
+      }
+    };
     audit.set_detail(format!("检测阿里云授权 {}", id.account_id));
     let token = json!({
       "type":"wharf_federation", "account_id":id.account_id, "region":id.region
@@ -292,24 +357,23 @@ pub(crate) async fn connect(
         return Ok(wait);
       }
     };
-    let current = level(&inventory);
-    if let Some(target) = req.level
-      && current != target.name()
+    if let Err(e) =
+      points::check_target_points(&inventory.granted, target.as_ref())
     {
-      let reason = match target {
-        Level::Manage => "正在等待“管理”权限生效",
-        Level::Read => "正在等待撤销“管理”权限",
-      };
-      return Ok(Json(json!({"connected":false, "reason":reason})));
+      return connect::waiting(e);
     }
     let matches = linked(
       &s, &id.account_id, &id.region, &inventory.instances,
     ).await?;
     let row = save(&s, req, id, token, &matches, deadline).await?;
-    audit.set_detail(format!("关联阿里云账号 {} {current}", row.name));
+    audit.set_detail(format!(
+      "关联阿里云账号 {} {}",
+      row.name,
+      points::format_points_audit(&inventory.granted)
+    ));
     let mut result = json!(account_view(&row));
     result["connected"] = json!(true);
-    result["level"] = json!(current);
+    result["granted"] = json!(inventory.granted);
     result["linked"] = json!(matches.len());
     result["extra_policies"] = json!(inventory.extra_policies);
     tokio::spawn(async move {
@@ -403,9 +467,9 @@ mod tests {
       region: "cn-test2".into(),
       instance_id: "i-s1".into(),
     };
-    let req = Request {
+    let req = ConnectBody {
       server: "s1".into(),
-      level: None,
+      allow: None,
       name: None,
     };
     let next = json!({"type":"wharf_federation","account_id":ID,"region":id.region}).to_string();

@@ -75,6 +75,8 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::ServerView>();
   let _ = generator.subschema_for::<crate::cloud::CloudInventory>();
   let _ = generator.subschema_for::<crate::cloud::CloudOptions>();
+  let _ = generator.subschema_for::<crate::cloud::CloudPoint>();
+  let _ = generator.subschema_for::<crate::cloud::CloudPermissions>();
   let _ = generator.subschema_for::<crate::resources::UsageRow>();
   let _ = generator.subschema_for::<crate::resources::ImagesView>();
   let _ = generator.subschema_for::<spec::BuildSource>();
