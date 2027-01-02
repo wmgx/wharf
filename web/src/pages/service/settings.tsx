@@ -84,22 +84,7 @@ import type {
 import { ConfigFiles, filePathOk } from "./config-files";
 import { Repack } from "./repack";
 import { importText } from "./status-text";
-
-type EnvRow = { key: string; value: string };
-
-const envRowsFrom = (env?: Record<string, string>): EnvRow[] =>
-  Object.entries(env ?? {}).map(([key, value]) => ({ key, value }));
-
-const envObjFrom = (rows: EnvRow[]): Record<string, string> => {
-  const out: Record<string, string> = {};
-  for (const r of rows) {
-    const k = r.key.trim();
-    if (k) out[k] = r.value;
-  }
-  return out;
-};
-
-const portNum = (v: string) => (v === "" ? undefined : Number(v));
+import { envObjFrom, envRowsFrom, parsedNum, portNum, type EnvRow } from "./settings/helpers";
 
 export function ServiceSettingsTab({
   svc,
@@ -312,7 +297,6 @@ function SettingsFields({
     if (!renderView) void loadRender();
   };
 
-  const parsedNum = (v: string) => (v.trim() ? Number(v) : undefined);
   const updateLimits = (
     field: "memory" | "cpu" | "pids",
     value: string,
