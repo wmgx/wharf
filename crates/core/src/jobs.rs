@@ -221,6 +221,12 @@ pub fn spawn(state: Arc<AppState>) {
             last_err = Some(e.to_string());
           }
         }
+        if let Err(e) =
+          crate::core_rekey::cleanup_expired_prev(&state).await
+        {
+          tracing::warn!("清理过期主密钥旧副本失败：{e}");
+          last_err = Some(e.to_string());
+        }
         if let Err(e) = state
           .db
           .call(|c| {

@@ -4932,3 +4932,94 @@ pub struct OriginCertResponse {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub plan: Option<crate::plan::Plan>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreRekeyStatusView {
+  pub key_fingerprint: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_rotated_at: Option<DateTime<Utc>>,
+  pub has_previous_key: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_key_fingerprint: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_expires_at: Option<DateTime<Utc>>,
+  pub old_key_snapshots: usize,
+  pub backup_configured: bool,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreRekeyRequest {
+  #[serde(default)]
+  pub confirm: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub password: Option<crate::agent::OneTimeSecret>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub skip_snapshot: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub keep_prev_hours: Option<u16>,
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct CoreRekeyCounts {
+  pub secrets: usize,
+  pub secrets_prev: usize,
+  pub app_accounts: usize,
+  pub accounts: usize,
+  pub settings: usize,
+  pub admin_totp: usize,
+  pub sso_users_totp: usize,
+}
+
+impl CoreRekeyCounts {
+  pub fn total(&self) -> usize {
+    self.secrets
+      + self.secrets_prev
+      + self.app_accounts
+      + self.accounts
+      + self.settings
+      + self.admin_totp
+      + self.sso_users_totp
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreRekeyResult {
+  pub old_key_fingerprint: String,
+  pub new_key_fingerprint: String,
+  pub rotated_at: DateTime<Utc>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub snapshot_id: Option<String>,
+  pub reencrypted: CoreRekeyCounts,
+  pub total_reencrypted: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prev_expires_at: Option<DateTime<Utc>>,
+  pub backup_configured: bool,
+  pub next_steps: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreRekeyPurgeRequest {
+  #[serde(default)]
+  pub confirm: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub prune_old_snapshots: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreRekeyPurgeResult {
+  pub removed_prev_key: bool,
+  pub removed_snapshots: Vec<String>,
+}

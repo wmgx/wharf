@@ -186,7 +186,14 @@ pub async fn run(cli: Cli) -> CliResult<()> {
     command => {
       let pinned = matches!(&command, Command::Core(cmd) if !matches!(
         cmd,
-        crate::CoreCmd::Status | crate::CoreCmd::Key | crate::CoreCmd::Addresses | crate::CoreCmd::Logs(_)
+        crate::CoreCmd::Status
+          | crate::CoreCmd::Key
+          | crate::CoreCmd::Addresses
+          | crate::CoreCmd::Logs(_)
+          | crate::CoreCmd::Rekey(crate::core_rekey::RekeyArgs {
+            status: true,
+            ..
+          })
       ));
       let c = if pinned {
         // 操作控制面实例时须区分持有同一公钥的源端与目标端。
@@ -796,6 +803,9 @@ async fn dispatch_command(
     }) => {
       rotate_core_key(c, window_hours, force, commit, rollback, j)
         .await
+    }
+    Command::Core(crate::CoreCmd::Rekey(args)) => {
+      crate::core_rekey::run(c, args, j).await
     }
     Command::Core(crate::CoreCmd::Addresses) => {
       let view: wharf_api_types::view::CoreAddresses =

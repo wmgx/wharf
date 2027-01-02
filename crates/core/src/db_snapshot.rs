@@ -51,6 +51,7 @@ pub enum Trigger {
   CleanupLegacy,
   PreRestore,
   Manual,
+  Rekey,
 }
 
 impl Trigger {
@@ -62,6 +63,7 @@ impl Trigger {
       Self::CleanupLegacy => "cleanup_legacy",
       Self::PreRestore => "pre_restore",
       Self::Manual => "manual",
+      Self::Rekey => "rekey",
     }
   }
 }
@@ -448,6 +450,7 @@ pub(crate) fn hash(path: &Path) -> Result<String, ApiError> {
 }
 
 fn fingerprint(data_dir: &Path) -> Result<String, ApiError> {
+  crate::core_rekey::reject_if_pending_rekey(data_dir)?;
   let path = data_dir.join(db::CREDENTIALS_KEY_FILE);
   let key = fs::read(path).map_err(io_error)?;
   if key.len() != 32 {
@@ -565,6 +568,65 @@ pub(crate) fn schema_version(
 ) -> Result<usize, ApiError> {
   c.pragma_query_value(None, "user_version", |r| r.get(0))
     .map_err(|_| conflict("读取 SQLite schema 版本失败"))
+}
+
+pub(crate) fn write_snapshot_on_conn(
+  c: &Connection,
+  data_dir: &Path,
+  trigger: Trigger,
+  reason: String,
+) -> Result<DbSnapshotInfo, ApiError> {
+  let dir = directory(data_dir)?;
+  let started = Instant::now();
+  let info = write_snapshot(
+    c,
+    data_dir,
+    &dir,
+    info(trigger, reason),
+    None,
+    move || started.elapsed() >= TIMEOUT,
+  )?;
+  prune_after_create(&dir, &info.id);
+  Ok(info)
+}
+
+pub(crate) fn count_mismatched_key_snapshots(
+  data_dir: &Path,
+  current_fp: &str,
+) -> Result<usize, ApiError> {
+  let dir = data_dir.join("snapshots");
+  if metadata(&dir, true)?.is_none() {
+    return Ok(0);
+  }
+  Ok(
+    entries(&dir)?
+      .into_iter()
+      .filter(|e| {
+        !e.key_fingerprint.is_empty()
+          && e.key_fingerprint != current_fp
+      })
+      .count(),
+  )
+}
+
+pub(crate) fn prune_mismatched_key_snapshots(
+  data_dir: &Path,
+  current_fp: &str,
+) -> Result<Vec<String>, ApiError> {
+  let dir = data_dir.join("snapshots");
+  if metadata(&dir, true)?.is_none() {
+    return Ok(Vec::new());
+  }
+  let mut removed = Vec::new();
+  for entry in entries(&dir)? {
+    if !entry.key_fingerprint.is_empty()
+      && entry.key_fingerprint != current_fp
+    {
+      remove(&dir, &entry.id)?;
+      removed.push(entry.id);
+    }
+  }
+  Ok(removed)
 }
 
 async fn create(

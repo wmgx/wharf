@@ -47,6 +47,7 @@ mod core_backup;
 mod core_export;
 mod core_move;
 mod core_node;
+mod core_rekey;
 mod core_restore;
 mod core_status;
 mod crash_guard;
