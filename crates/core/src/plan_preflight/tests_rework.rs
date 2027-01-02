@@ -15,7 +15,9 @@ use wharf_api_types::{
 };
 
 use super::{
-  eval::{evaluate_ports, is_definitive_image_not_found},
+  eval::{
+    evaluate_ports, is_definitive_image_not_found, split_image_ref,
+  },
   eval_host::classify_compose_error,
   targets::{ExpectedBind, PortTarget, compose_skip_reason},
   tests::{
@@ -92,6 +94,19 @@ async fn if_missing_local_image_and_compose_never_skip_remote_check()
   assert!(
     crate::pins::digest_images(&compose_never, Some("amd64"))
       .is_empty()
+  );
+}
+
+/// `镜像:标签@摘要` 的标签不能混进仓库名。
+#[test]
+fn tagged_digest_reference_keeps_plain_repository() {
+  assert_eq!(
+    split_image_ref("localhost:5000/team/app:1.2@sha256:abc"),
+    ("localhost:5000".into(), "team/app".into())
+  );
+  assert_eq!(
+    split_image_ref("nginx:1.27@sha256:abc"),
+    ("docker.io".into(), "library/nginx".into())
   );
 }
 
