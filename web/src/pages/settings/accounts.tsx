@@ -117,7 +117,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
   const adding = addingNow || addParam === "account" || initialKind !== "cloudflare";
   const [removing, setRemoving] = useState<AccountView | null>(null);
   const [linking, setLinking] = useState<AliyunGroup>();
-  const [connectPoints, setConnectPoints] = useState<CloudPoint[]>();
+  const [connect, setConnect] = useState<{ initial: CloudPoint[]; current?: CloudPoint[] }>();
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<AccountView | null>(null);
 
@@ -333,7 +333,10 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                   key={active.updated_at}
                   account={active.name}
                   permission={permission}
-                  onUpgrade={(granted) => setConnectPoints(addPoint(permission.granted ?? granted, "firewall", gcpPoints))}
+                  onUpgrade={(granted) => {
+                    const current = permission.granted ?? granted;
+                    setConnect({ initial: addPoint(current, "firewall", gcpPoints), current });
+                  }}
                 />
               )}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
@@ -342,7 +345,15 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                     <Button asChild size="sm">
                       <Link to={cloudLink(active.name)}><PlusIcon />新建云服务器</Link>
                     </Button>
-                    <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setConnectPoints(permission.granted ?? [])}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={permission.loading || !permission.granted}
+                      onClick={() => permission.granted && setConnect({
+                        initial: permission.granted,
+                        current: permission.granted,
+                      })}
+                    >
                       更改权限
                     </Button>
                   </>
@@ -383,13 +394,15 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
         <AliyunDialog accountId={linking.account_id} server={linking.servers[0]} onClose={() => setLinking(undefined)}
           onConnected={(a) => { setLinking(undefined); select({ account: a.name }); refresh(); }} />
       )}
-      {connectPoints !== undefined && active?.kind === "gcp" && (
+      {connect && active?.kind === "gcp" && (
         <GoogleDialog
           account={active}
-          currentPoints={permission.granted}
-          initialPoints={connectPoints}
-          onClose={() => setConnectPoints(undefined)}
-          onConnected={() => { setConnectPoints(undefined); void permission.refresh(); refresh(); }}
+          currentPoints={permission.granted ?? connect.current}
+          initialPoints={connect.initial}
+          permissionsError={permission.error}
+          onRetryPermissions={() => void permission.refresh()}
+          onClose={() => setConnect(undefined)}
+          onConnected={() => { setConnect(undefined); void permission.refresh(); refresh(); }}
         />
       )}
       {adding && (
@@ -577,7 +590,7 @@ function AddAccount({
             />
           </Field>}
           {kind === "aliyun" ? (
-            <AliyunConnect onConnected={onAdded} />
+            <AliyunConnect accounts={accounts} onConnected={onAdded} />
           ) : connecting ? (
             <Button variant="link" size="sm" className="justify-self-start px-0" onClick={() => setFile(true)}>其他方式</Button>
           ) : kind === "cloudflare" ? (

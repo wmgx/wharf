@@ -29,7 +29,7 @@ pub struct Session {
   account: String,
   credentials: Value,
   pub granted: Vec<CloudPoint>,
-  extra_policies: Vec<String>,
+  pub extra_policies: Vec<String>,
 }
 
 pub struct Inventory {
@@ -97,6 +97,10 @@ const FINGERPRINT: &str =
 pub fn authorization_failed(e: &Error) -> bool {
   e.code == code::AUTH_FAILED
     || e.detail.as_deref() == Some(FINGERPRINT)
+}
+
+pub fn is_cert_changed(e: &Error) -> bool {
+  e.detail.as_deref() == Some(FINGERPRINT)
 }
 
 async fn post(

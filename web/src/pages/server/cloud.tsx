@@ -199,6 +199,8 @@ export function GoogleConnect({
   accounts,
   currentPoints,
   initialPoints = [],
+  permissionsError,
+  onRetryPermissions,
   onConnected,
 }: {
   project?: string;
@@ -207,15 +209,22 @@ export function GoogleConnect({
   accounts?: AccountView[];
   currentPoints?: CloudPoint[];
   initialPoints?: CloudPoint[];
+  permissionsError?: unknown;
+  onRetryPermissions?: () => void;
   onConnected: (a: AccountView) => void;
 }) {
   const { status } = useStatus();
   const actions = useActions();
-  const route = useCloudQuery("/api/cloud/gcp/preflight", "/api/cloud/gcp/preflight?refresh=true");
+  const unknownExisting = Boolean(account) && currentPoints === undefined;
+  const route = useCloudQuery(
+    unknownExisting ? null : "/api/cloud/gcp/preflight",
+    unknownExisting ? null : "/api/cloud/gcp/preflight?refresh=true",
+  );
   const blocked = route.error instanceof ApiError && route.error.body.code === "EgressBlocked" ? route.error.body : null;
   const fix = blocked?.details;
   const exit = status?.servers.find((s) => s.name === fix?.server);
-  const [selected, setSelected] = useState<CloudPoint[]>(() => normalizePoints(initialPoints, gcpPoints));
+  const [draft, setDraft] = useState<CloudPoint[]>();
+  const selected = draft ?? normalizePoints(initialPoints.length ? initialPoints : (currentPoints ?? []), gcpPoints);
   const [picked, setPicked] = useState("");
   const [deadline] = useState(() => Date.now() + 15 * 60 * 1000);
   const existing = account?.federation ? account.name : undefined;
@@ -232,7 +241,7 @@ export function GoogleConnect({
   if (existing) params.set("account", existing);
   else if (machine) params.set("server", machine);
   const query = useCloudQuery<ShellCommand & { project: string }>(
-    !route.loading && !blocked && (existing || machine) ? `/api/cloud/gcp/connect?${params}` : null,
+    !unknownExisting && !route.loading && !blocked && (existing || machine) ? `/api/cloud/gcp/connect?${params}` : null,
   );
 
   return (
@@ -245,7 +254,13 @@ export function GoogleConnect({
       ) : target ? <span className="text-xs text-muted-foreground">项目 {target}</span> : null}
       {number && <span className="text-xs text-muted-foreground">项目编号 {number}</span>}
       {account && !existing && <Notice kind="warn">关联成功后会替换本地的 JSON 密钥，保留账号名。</Notice>}
-      {!existing && !machine ? (
+      {unknownExisting ? (
+        onRetryPermissions ? (
+          <Retry error={permissionsError ?? new Error("无法读取当前权限")} refresh={onRetryPermissions} />
+        ) : (
+          <Notice kind="warn">无法读取当前权限，请关闭后重试。</Notice>
+        )
+      ) : !existing && !machine ? (
         <Notice>{!status ? "正在读取服务器…" : target ? "未识别到该项目的服务器" : "没有待关联的 Google Cloud 项目"}</Notice>
       ) : route.loading ? (
         <span role="status" className="text-meta text-muted-foreground">正在检查 Google Cloud 线路…</span>
@@ -272,7 +287,7 @@ export function GoogleConnect({
             selected={selected}
             current={currentPoints}
             viewDescription="查看服务器、公网地址和防火墙规则。"
-            onChange={setSelected}
+            onChange={setDraft}
           />
           {query.loading && <Skeleton className="h-16" />}
           {query.error != null && <Retry {...query} />}
@@ -302,6 +317,8 @@ export function GoogleDialog({
   project,
   currentPoints,
   initialPoints,
+  permissionsError,
+  onRetryPermissions,
   onClose,
   onConnected,
 }: {
@@ -310,6 +327,8 @@ export function GoogleDialog({
   project?: string;
   currentPoints?: CloudPoint[];
   initialPoints: CloudPoint[];
+  permissionsError?: unknown;
+  onRetryPermissions?: () => void;
   onClose: () => void;
   onConnected: (a: AccountView) => void;
 }) {
@@ -323,6 +342,8 @@ export function GoogleDialog({
           project={project}
           currentPoints={currentPoints}
           initialPoints={initialPoints}
+          permissionsError={permissionsError}
+          onRetryPermissions={onRetryPermissions}
           onConnected={onConnected}
         />
         {!account && (
@@ -342,7 +363,7 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
   const power = useServerPower(server.name, Boolean(account));
   const powerVm = account && !power.error ? power.data : null;
   const [rotate, setRotate] = useState<string>();
-  const [connectPoints, setConnectPoints] = useState<CloudPoint[]>();
+  const [connect, setConnect] = useState<{ initial: CloudPoint[]; current?: CloudPoint[] }>();
   const permission = useCloudPermissions(account);
   const data = inventory.data;
   const instance = data?.project === identity.project
@@ -377,14 +398,26 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
           <PowerActions
             server={server.name}
             vm={powerVm}
-            onUpgrade={(granted) => setConnectPoints(addPoint(permission.granted ?? granted, "power", gcpPoints))}
+            onUpgrade={(granted) => {
+              const current = permission.granted ?? granted;
+              setConnect({ initial: addPoint(current, "power", gcpPoints), current });
+            }}
             onSettled={refreshAll}
           />
         </div>
         {issue ? (
           <span className="max-w-[48%] text-meta text-right text-muted-foreground">{issue}</span>
         ) : instance?.ip && permission.granted && !permission.has("ip") ? (
-          <Button size="sm" variant="outline" onClick={() => setConnectPoints(addPoint(permission.granted, "ip", gcpPoints))}>添加权限</Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => permission.granted && setConnect({
+              initial: addPoint(permission.granted, "ip", gcpPoints),
+              current: permission.granted,
+            })}
+          >
+            添加权限
+          </Button>
         ) : instance?.ip && permission.has("ip") && (
           <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setRotate("")}>
             <ArrowRightLeftIcon />更换 IP
@@ -405,18 +438,20 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
             <ChevronRightIcon className="size-3.5 shrink-0" />
           </Link>
         ) : accounts.data && (
-          <Button variant="link" size="xs" onClick={() => setConnectPoints([])}><ProviderIcon kind="gcp" />Google Cloud · 关联账号</Button>
+          <Button variant="link" size="xs" onClick={() => setConnect({ initial: [] })}><ProviderIcon kind="gcp" />Google Cloud · 关联账号</Button>
         )}
       </div>
-      {connectPoints !== undefined && (
+      {connect && (
         <GoogleDialog
           account={account}
           project={identity.project}
           server={server.name}
-          currentPoints={account ? (permission.granted ?? powerVm?.granted) : undefined}
-          initialPoints={connectPoints}
-          onClose={() => setConnectPoints(undefined)}
-          onConnected={() => { setConnectPoints(undefined); void permission.refresh(); accounts.refresh(); refreshAll(); }}
+          currentPoints={account ? (permission.granted ?? connect.current) : undefined}
+          initialPoints={connect.initial}
+          permissionsError={permission.error}
+          onRetryPermissions={() => void permission.refresh()}
+          onClose={() => setConnect(undefined)}
+          onConnected={() => { setConnect(undefined); void permission.refresh(); accounts.refresh(); refreshAll(); }}
         />
       )}
       {rotate != null && account && data && instance && !issue && (
@@ -517,7 +552,7 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
     : choices.find((a) => a.project === current?.project) ?? choices[0];
   const preview = !choices.length;
   const permission = useCloudPermissions(selected);
-  const [upgrading, setUpgrading] = useState(false);
+  const [upgrade, setUpgrade] = useState<{ initial: CloudPoint[]; current: CloudPoint[] }>();
   const [name, setName] = useState(draft?.name ?? "");
   const [zoneChoice, setZone] = useState(draft?.zone);
   const requestedRegion = params.get("region");
@@ -636,18 +671,27 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
             </Link>
           </Button>
         ) : permission.granted && !permission.has("create") ? (
-          <Button onClick={() => setUpgrading(true)}>添加权限</Button>
+          <Button
+            onClick={() => permission.granted && setUpgrade({
+              initial: addPoint(permission.granted, "create", gcpPoints),
+              current: permission.granted,
+            })}
+          >
+            添加权限
+          </Button>
         ) : (
           <Button disabled={!canSubmit || permission.loading} onClick={submit}>预览计划</Button>
         )}
       </SheetFooter>
-      {upgrading && selected && (
+      {upgrade && selected && (
         <GoogleDialog
           account={selected}
-          currentPoints={permission.granted}
-          initialPoints={addPoint(permission.granted, "create", gcpPoints)}
-          onClose={() => setUpgrading(false)}
-          onConnected={() => { setUpgrading(false); void permission.refresh(); accounts.refresh(); catalog.refresh(); }}
+          currentPoints={permission.granted ?? upgrade.current}
+          initialPoints={upgrade.initial}
+          permissionsError={permission.error}
+          onRetryPermissions={() => void permission.refresh()}
+          onClose={() => setUpgrade(undefined)}
+          onConnected={() => { setUpgrade(undefined); void permission.refresh(); accounts.refresh(); catalog.refresh(); }}
         />
       )}
     </>

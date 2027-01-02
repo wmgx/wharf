@@ -2909,6 +2909,67 @@ pub enum CloudCmd {
   },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowPoints(pub Vec<String>);
+
+#[derive(Clone)]
+struct AllowPointsParser(&'static [&'static str]);
+
+impl clap::builder::TypedValueParser for AllowPointsParser {
+  type Value = AllowPoints;
+
+  fn parse_ref(
+    &self,
+    cmd: &clap::Command,
+    arg: Option<&clap::Arg>,
+    value: &std::ffi::OsStr,
+  ) -> Result<Self::Value, clap::Error> {
+    let invalid = |v: &std::ffi::OsStr| {
+      let parser = clap::builder::PossibleValuesParser::new(
+        self.0.iter().copied(),
+      );
+      match clap::builder::TypedValueParser::parse_ref(
+        &parser, cmd, arg, v,
+      ) {
+        Err(e) => e,
+        Ok(_) => unreachable!(),
+      }
+    };
+    let Some(raw) = value.to_str() else {
+      return Err(invalid(value));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      return Ok(AllowPoints(Vec::new()));
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+      let item = part.trim();
+      if !self.0.contains(&item) {
+        return Err(invalid(std::ffi::OsStr::new(item)));
+      }
+      if !out.iter().any(|p| p == item) {
+        out.push(item.to_owned());
+      }
+    }
+    Ok(AllowPoints(out))
+  }
+
+  fn possible_values(
+    &self,
+  ) -> Option<
+    Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>,
+  > {
+    Some(Box::new(
+      self
+        .0
+        .iter()
+        .copied()
+        .map(clap::builder::PossibleValue::new),
+    ))
+  }
+}
+
 #[derive(Subcommand)]
 pub enum AccountConnectCmd {
   /// 打印阿里云 Cloud Shell 授权命令。
@@ -2916,9 +2977,14 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的阿里云服务器。
     #[arg(long)]
     server: String,
-    /// 允许的操作点位（逗号分隔）：power（开关机）、firewall（改防火墙）；不带值只保留查看，省略则保持现有权限。
-    #[arg(long, value_delimiter = ',', num_args = 0.., value_parser = ["power", "firewall"])]
-    allow: Option<Vec<String>>,
+    /// 允许的操作点位（逗号分隔）：power（开关机）、firewall（改防火墙）；不带值或空值只保留查看，省略则保持现有权限。
+    #[arg(
+      long,
+      num_args = 0..=1,
+      default_missing_value = "",
+      value_parser = clap::builder::ValueParser::new(AllowPointsParser(&["power", "firewall"]))
+    )]
+    allow: Option<AllowPoints>,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
     #[arg(long)]
     wait: bool,
@@ -2928,9 +2994,14 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的 Google Cloud 服务器。
     #[arg(long)]
     server: String,
-    /// 允许的操作点位（逗号分隔）：power（开关机）、firewall（改防火墙）、ip（换公网 IP）、create（买机器）；不带值只保留查看，省略则保持现有权限。
-    #[arg(long, value_delimiter = ',', num_args = 0.., value_parser = ["power", "firewall", "ip", "create"])]
-    allow: Option<Vec<String>>,
+    /// 允许的操作点位（逗号分隔）：power（开关机）、firewall（改防火墙）、ip（换公网 IP）、create（买机器）；不带值或空值只保留查看，省略则保持现有权限。
+    #[arg(
+      long,
+      num_args = 0..=1,
+      default_missing_value = "",
+      value_parser = clap::builder::ValueParser::new(AllowPointsParser(&["power", "firewall", "ip", "create"]))
+    )]
+    allow: Option<AllowPoints>,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
     #[arg(long)]
     wait: bool,

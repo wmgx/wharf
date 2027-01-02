@@ -418,7 +418,7 @@ pub(super) async fn decide_inner(
     }
   }
   if d.rollback {
-    if let Err(e) = gcp_exec::rollback_checked(
+    if let Err(e) = gcp_exec::rollback_mutation(
       &client,
       &r.update.server,
       &r.update.mutation,
@@ -556,15 +556,19 @@ fn lost(
   results: &[Option<bool>],
   expired: bool,
 ) -> Option<String> {
-  probes.iter().zip(results).find_map(|(p, ok)| {
-    if (!p.intended_close || p.core)
-      && (*ok == Some(false) || expired && ok.is_none())
-    {
-      Some(format!("{} 无法新建到 {} 的连接", p.peer, p.addr))
-    } else {
-      None
-    }
-  })
+  let active = |p: &Probe| !p.intended_close || p.core;
+  if let Some(p) = probes.iter().zip(results).find_map(|(p, ok)| {
+    (active(p) && *ok == Some(false)).then_some(p)
+  }) {
+    return Some(format!("{} 无法新建到 {} 的连接", p.peer, p.addr));
+  }
+  if expired {
+    return probes.iter().zip(results).find_map(|(p, ok)| {
+      (active(p) && ok.is_none())
+        .then(|| format!("{} 失联，无法确认连通性", p.peer))
+    });
+  }
+  None
 }
 
 async fn inspect(
@@ -855,13 +859,10 @@ async fn rollback(
             Some(c) => c,
             None => aliyun_client.insert(direct(s, r).await?),
           };
-          points::require_aliyun_point(
-            client,
-            &u.server,
-            CloudPoint::Firewall,
-          )?;
           u.mutation
-            .rollback(client, &id.region, &u.group, &r.seed)
+            .rollback(
+              client, &u.server, &id.region, &u.group, &r.seed,
+            )
             .await
         }
         InstanceId::Google(_) => {
@@ -871,7 +872,7 @@ async fn rollback(
               gcp_client.insert(open_gcp_for_record(s, r).await?)
             }
           };
-          gcp_exec::rollback_checked(
+          gcp_exec::rollback_mutation(
             client,
             &u.server,
             &u.mutation,
@@ -1066,6 +1067,7 @@ pub(in crate::cloud) async fn run(
       let result = m
         .apply(
           &client,
+          &u.server,
           &expected.region,
           &u.group,
           &op.seed,
@@ -1094,18 +1096,14 @@ pub(in crate::cloud) async fn run(
             &u.server,
             CloudPoint::Firewall,
           );
-          if let Err(failure) = rollback(
+          let _ = rollback(
             s,
             &mut r,
             &err.message,
             &progress,
             Some(RollbackClient::Aliyun(client)),
           )
-          .await
-            && failure.code != ErrorCode::Conflict
-          {
-            return Err(failure);
-          }
+          .await;
           return Err(err);
         }
         Err(e) => Stage::Revert(e.message),
@@ -1268,18 +1266,14 @@ async fn run_gcp(
         CloudPoint::Firewall,
       )
       .await;
-      if let Err(failure) = rollback(
+      let _ = rollback(
         s,
         &mut r,
         &err.message,
         &progress,
         Some(RollbackClient::Google(client)),
       )
-      .await
-        && failure.code != ErrorCode::Conflict
-      {
-        return Err(failure);
-      }
+      .await;
       return Err(err);
     }
     Err(gcp_exec::ApplyErr::Failed(e)) => {
@@ -1488,7 +1482,28 @@ mod tests {
 
     // Agent 长连接仍在线，新连接失败。控制面入口不豁免有意关闭。
     r.probes[0].core = true;
-    assert!(lost(&r.probes, &[Some(false)], true).is_some());
+    assert_eq!(
+      lost(&r.probes, &[Some(false)], true).as_deref(),
+      Some("s2 无法新建到 s1:22 的连接")
+    );
+    assert_eq!(lost(&r.probes, &[None], false), None);
+    assert_eq!(
+      lost(&r.probes, &[None], true).as_deref(),
+      Some("s2 失联，无法确认连通性")
+    );
+    let pair = [
+      r.probes[0].clone(),
+      Probe {
+        peer: "s3".into(),
+        addr: "s1:443".into(),
+        core: true,
+        intended_close: false,
+      },
+    ];
+    assert_eq!(
+      lost(&pair, &[None, Some(false)], true).as_deref(),
+      Some("s3 无法新建到 s1:443 的连接")
+    );
     r.probes[0].core = false;
     r.probes[0].intended_close = false;
     store(&state, r.clone()).await.unwrap();

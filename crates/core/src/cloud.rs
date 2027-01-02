@@ -62,8 +62,11 @@ fn stale() -> ApiError {
 }
 
 fn provider(e: ProviderError) -> ApiError {
-  ApiError::new(ErrorCode::Provider, e.message)
-    .with_details(json!({"provider_code": e.code}))
+  let mut details = json!({"provider_code": e.code});
+  if wharf_providers::aliyun::is_cert_changed(&e) {
+    details["cert_changed"] = json!(true);
+  }
+  ApiError::new(ErrorCode::Provider, e.message).with_details(details)
 }
 
 // 写请求的结果不明时可以回读目标资源，不能依据名称重发请求。

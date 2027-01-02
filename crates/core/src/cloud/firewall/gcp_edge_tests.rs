@@ -157,9 +157,15 @@ async fn gcp_firewall_partial_deny_intended_close_and_source_range_rollback()
     gce_defaults(m.after.clone().unwrap()),
   );
   let progress: crate::hub::ProgressFn = Arc::new(|_| {});
-  gcp_exec::rollback_mutation(&client, &m, "seed_legacy", &progress)
-    .await
-    .unwrap();
+  gcp_exec::rollback_mutation(
+    &client,
+    "s1",
+    &m,
+    "seed_legacy",
+    &progress,
+  )
+  .await
+  .unwrap();
   {
     let g = store.lock().unwrap();
     let (_, patch) = g

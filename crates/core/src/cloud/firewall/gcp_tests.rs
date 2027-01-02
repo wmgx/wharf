@@ -35,6 +35,7 @@ struct FakeGcpState {
   post_delay_polls: usize,
   post_op_404: bool,
   force_403: bool,
+  force_write_403: bool,
   force_503: bool,
 }
 
@@ -57,6 +58,7 @@ impl FakeGcpState {
       post_delay_polls: 0,
       post_op_404: false,
       force_403: false,
+      force_write_403: false,
       force_503: false,
     }
   }
@@ -288,6 +290,12 @@ async fn start_fake_gcp(
           };
         }
         ("POST", None) => {
+          if g.force_write_403 {
+            return (
+              403,
+              json!({"error": {"message": "permission denied"}}),
+            );
+          }
           let name = body["name"].as_str().unwrap().to_owned();
           let stored = gce_defaults(body);
           g.writes.push(("POST".into(), name.clone()));
@@ -327,6 +335,12 @@ async fn start_fake_gcp(
           );
         }
         ("PATCH", Some(name)) => {
+          if g.force_write_403 {
+            return (
+              403,
+              json!({"error": {"message": "permission denied"}}),
+            );
+          }
           g.writes.push(("PATCH".into(), name.into()));
           g.patch_bodies.push((name.into(), body.clone()));
           if let Some(existing) = g.rules.get_mut(name)
@@ -343,6 +357,12 @@ async fn start_fake_gcp(
           );
         }
         ("DELETE", Some(name)) => {
+          if g.force_write_403 {
+            return (
+              403,
+              json!({"error": {"message": "permission denied"}}),
+            );
+          }
           g.writes.push(("DELETE".into(), name.into()));
           g.rules.remove(name);
           return (
@@ -665,3 +685,6 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
 
 #[path = "gcp_edge_tests.rs"]
 mod edge_tests;
+
+#[path = "gcp_perm_tests.rs"]
+mod perm_tests;

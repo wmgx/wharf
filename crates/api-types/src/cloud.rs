@@ -304,6 +304,7 @@ impl CloudPoint {
         "compute.firewalls.create",
         "compute.firewalls.update",
         "compute.firewalls.delete",
+        "compute.firewalls.get",
         "compute.networks.updatePolicy",
         "compute.globalOperations.get",
       ],

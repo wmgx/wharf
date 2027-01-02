@@ -1,6 +1,7 @@
 import { ChevronRightIcon, RefreshCwIcon } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { ApiError } from "@/api";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, Notice } from "@/components/common";
 import { Field } from "@/components/fields";
@@ -66,33 +67,61 @@ function policyNote(policies?: string[]) {
   return policies?.length ? `角色还挂有其他策略：${policies.join("、")}` : "";
 }
 
+function isAliyunCertChanged(error: unknown) {
+  if (!(error instanceof ApiError)) return false;
+  return error.body.details?.cert_changed === true
+    || error.body.message.includes("证书签发机构变了");
+}
+
 type ConnectProps = {
   accountId?: string;
   server?: string;
+  accounts?: AccountView[];
   existing?: boolean;
   currentPoints?: CloudPoint[];
   initialPoints?: CloudPoint[];
+  allowUnknownReconnect?: boolean;
+  permissionsError?: unknown;
+  onRetryPermissions?: () => void;
   onConnected: (account: AccountView) => void;
 };
 
 export function AliyunConnect({
   accountId,
   server,
+  accounts,
+  existing,
   currentPoints,
   initialPoints = [],
+  allowUnknownReconnect,
+  permissionsError,
+  onRetryPermissions,
   onConnected,
 }: ConnectProps) {
   const { status } = useStatus();
-  const [selected, setSelected] = useState<CloudPoint[]>(() => normalizePoints(initialPoints, aliyunPoints));
+  const [draft, setDraft] = useState<CloudPoint[]>();
+  const selected = draft ?? normalizePoints(initialPoints.length ? initialPoints : (currentPoints ?? []), aliyunPoints);
+  const [confirmed, setConfirmed] = useState(false);
   const [picked, setPicked] = useState("");
   const [deadline] = useState(() => Date.now() + 15 * 60 * 1000);
-  const groups = aliyunGroups(status?.servers ?? []);
+  const allGroups = aliyunGroups(status?.servers ?? []);
+  const groups = accountId
+    ? allGroups
+    : new Map(
+        [...allGroups].filter(
+          ([id]) => !accounts?.some((a) => a.kind === "aliyun" && a.account_id === id),
+        ),
+      );
   const multiple = !accountId && groups.size > 1;
   const target = accountId ?? (multiple ? picked : groups.keys().next().value);
   const machine = server ?? (target && groups.get(target)?.servers[0]);
+  const unknownExisting = Boolean(existing) && currentPoints === undefined;
+  const certReconnect = unknownExisting && Boolean(allowUnknownReconnect);
+  const blockedUnknown = unknownExisting && !allowUnknownReconnect;
   const allowParam = selected.join(",");
+  const canFetch = !blockedUnknown && (!certReconnect || confirmed);
   const query = useCloudQuery<ShellCommand & { account_id: string }>(
-    machine ? `${connectPath}?server=${encodeURIComponent(machine)}&allow=${allowParam}` : null,
+    canFetch && machine ? `${connectPath}?server=${encodeURIComponent(machine)}&allow=${allowParam}` : null,
   );
 
   return (
@@ -103,31 +132,48 @@ export function AliyunConnect({
             placeholder="选择账号" options={Array.from(groups, ([value, group]) => ({ value, label: value, hint: group.servers[0] }))} />
         </Field>
       ) : target && <span className="text-xs text-muted-foreground">账号 ID {target}</span>}
-      {!machine ? (
-        !multiple && <Notice>{!status ? "正在读取服务器…" : "没有识别到阿里云服务器"}</Notice>
+      {blockedUnknown ? (
+        onRetryPermissions ? (
+          <Retry error={permissionsError ?? new Error("无法读取当前权限")} refresh={onRetryPermissions} />
+        ) : (
+          <Notice kind="warn">无法读取当前权限，请关闭后重试。</Notice>
+        )
+      ) : !machine ? (
+        !multiple && <Notice>{!status ? "正在读取服务器…" : accountId ? "没有识别到该账号的阿里云服务器" : "没有待关联的阿里云账号"}</Notice>
       ) : (
         <>
+          {certReconnect && (
+            <Notice kind="warn">读不到当前权限，没勾选的会被收回</Notice>
+          )}
           <PointPicker
             available={aliyunPoints}
             selected={selected}
             current={currentPoints}
             viewDescription="查看服务器和安全组。"
-            onChange={setSelected}
+            onChange={setDraft}
           />
-          {query.loading && <Skeleton className="h-16" />}
-          {query.error != null && <Retry {...query} />}
-          {query.data && query.data.account_id !== target && <Notice kind="warn">服务器所属账号已变化，请重新打开。</Notice>}
-          {query.data && query.data.account_id === target && (
+          {certReconnect && !confirmed ? (
+            <div>
+              <Button type="button" onClick={() => setConfirmed(true)}>生成命令</Button>
+            </div>
+          ) : (
             <>
-              <CloudShell data={query.data} link="打开阿里云 Cloud Shell" />
-              <CheckConnection
-                key={`${machine}/${allowParam}`}
-                path={connectPath}
-                body={{ server: machine, allow: selected }}
-                success={(a) => [`阿里云已连接，当前权限「${formatGranted(a.granted)}」，关联 ${a.linked} 台服务器`, policyNote(a.extra_policies)].filter(Boolean).join("。")}
-                deadline={deadline}
-                onConnected={onConnected}
-              />
+              {query.loading && <Skeleton className="h-16" />}
+              {query.error != null && <Retry {...query} />}
+              {query.data && query.data.account_id !== target && <Notice kind="warn">服务器所属账号已变化，请重新打开。</Notice>}
+              {query.data && query.data.account_id === target && (
+                <>
+                  <CloudShell data={query.data} link="打开阿里云 Cloud Shell" />
+                  <CheckConnection
+                    key={`${machine}/${allowParam}`}
+                    path={connectPath}
+                    body={{ server: machine, allow: selected }}
+                    success={(a) => [`阿里云已连接，当前权限「${formatGranted(a.granted)}」，关联 ${a.linked} 台服务器`, policyNote(a.extra_policies)].filter(Boolean).join("。")}
+                    deadline={deadline}
+                    onConnected={onConnected}
+                  />
+                </>
+              )}
             </>
           )}
         </>
@@ -152,7 +198,7 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
   const account = accounts.data?.find((a) => a.kind === "aliyun" && a.account_id === identity.account_id);
   const power = useServerPower(server.name, Boolean(account));
   const vm = account && !power.error ? power.data : null;
-  const [connectPoints, setConnectPoints] = useState<CloudPoint[]>();
+  const [connect, setConnect] = useState<{ initial: CloudPoint[]; current?: CloudPoint[] }>();
   const ip = server.public_ip ?? server.report?.public_ip;
   return (
     <Card className="overflow-hidden">
@@ -168,7 +214,10 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
           <PowerActions
             server={server.name}
             vm={vm}
-            onUpgrade={(granted) => setConnectPoints(addPoint(granted, "power", aliyunPoints))}
+            onUpgrade={(granted) => setConnect({
+              initial: addPoint(granted, "power", aliyunPoints),
+              current: granted,
+            })}
             onSettled={() => void power.refresh()}
           />
         </div>
@@ -185,18 +234,20 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
             <ChevronRightIcon className="size-3.5 shrink-0" />
           </Link>
         ) : accounts.data && (
-          <Button variant="link" size="xs" onClick={() => setConnectPoints([])}><ProviderIcon kind="aliyun" />阿里云 · 关联账号</Button>
+          <Button variant="link" size="xs" onClick={() => setConnect({ initial: [] })}><ProviderIcon kind="aliyun" />阿里云 · 关联账号</Button>
         )}
       </div>
-      {connectPoints !== undefined && (
+      {connect && (
         <AliyunDialog
           accountId={identity.account_id}
           server={server.name}
           existing={Boolean(account)}
-          currentPoints={account ? vm?.granted : undefined}
-          initialPoints={connectPoints}
-          onClose={() => setConnectPoints(undefined)}
-          onConnected={() => { setConnectPoints(undefined); accounts.refresh(); void power.refresh(); }}
+          currentPoints={account ? (vm?.granted ?? connect.current) : undefined}
+          initialPoints={connect.initial}
+          permissionsError={power.error}
+          onRetryPermissions={() => void power.refresh()}
+          onClose={() => setConnect(undefined)}
+          onConnected={() => { setConnect(undefined); accounts.refresh(); void power.refresh(); }}
         />
       )}
     </Card>
@@ -207,12 +258,17 @@ type AccountCheck = { granted: CloudPoint[]; available?: CloudPoint[]; instances
 
 export function AliyunDetails({ account, refresh }: { account: AccountView; refresh: () => void }) {
   const { status } = useStatus();
-  const [connectPoints, setConnectPoints] = useState<CloudPoint[]>();
+  const [connect, setConnect] = useState<{
+    initial: CloudPoint[];
+    current?: CloudPoint[];
+    allowUnknownReconnect?: boolean;
+  }>();
   const check = useCloudQuery<AccountCheck>(`/api/accounts/${encodeURIComponent(account.name)}/check`);
   const servers = status?.servers.filter((s) => account.account_id && s.report?.aliyun?.account_id === account.account_id) ?? [];
   const server = check.data?.servers.find(Boolean)
     ?? servers.find((s) => s.report?.aliyun?.region === account.region)?.name ?? servers[0]?.name;
   const note = policyNote(check.data?.extra_policies);
+  const certChanged = !check.data && isAliyunCertChanged(check.error);
   return (
     <>
       <Facts className="wrap-anywhere" items={[
@@ -239,8 +295,19 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
               <RefreshCwIcon />重新核对
             </Button>
             {!check.loading && (
-              <Button size="sm" variant="outline" disabled={!server} onClick={() => setConnectPoints(check.data?.granted ?? [])}>
-                {check.data ? "更改权限" : "重新运行授权命令"}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!server || (!check.data && !certChanged)}
+                onClick={() => {
+                  if (check.data) {
+                    setConnect({ initial: check.data.granted, current: check.data.granted });
+                  } else if (certChanged) {
+                    setConnect({ initial: [], allowUnknownReconnect: true });
+                  }
+                }}
+              >
+                {certChanged ? "重新运行授权命令" : "更改权限"}
               </Button>
             )}
           </div>
@@ -249,21 +316,27 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
         <TabsContent value="firewall">
           <ServerFirewall
             key={account.updated_at}
-            upgrade={(granted) => setConnectPoints(addPoint(check.data?.granted ?? granted, "firewall", aliyunPoints))}
+            upgrade={(granted) => {
+              const current = check.data?.granted ?? granted;
+              setConnect({ initial: addPoint(current, "firewall", aliyunPoints), current });
+            }}
             account={account.name}
             servers={servers.map((s) => s.name)}
           />
         </TabsContent>
       </Tabs>
-      {connectPoints !== undefined && server && (
+      {connect && server && (
         <AliyunDialog
           accountId={account.account_id ?? undefined}
           server={server}
           existing
-          currentPoints={check.data?.granted}
-          initialPoints={connectPoints}
-          onClose={() => setConnectPoints(undefined)}
-          onConnected={() => { setConnectPoints(undefined); refresh(); check.refresh(); }}
+          currentPoints={check.data?.granted ?? connect.current}
+          initialPoints={connect.initial}
+          allowUnknownReconnect={connect.allowUnknownReconnect}
+          permissionsError={check.error}
+          onRetryPermissions={check.refresh}
+          onClose={() => setConnect(undefined)}
+          onConnected={() => { setConnect(undefined); refresh(); check.refresh(); }}
         />
       )}
     </>

@@ -55,12 +55,18 @@ pub(crate) struct CloudShellCommand {
   shell_url: String,
 }
 
+fn default_true() -> bool {
+  true
+}
+
 #[derive(
   serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
 pub(crate) struct CloudConnectCommand {
   project: String,
   allow: Vec<CloudPoint>,
+  #[serde(default = "default_true")]
+  current_known: bool,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   added: Vec<CloudPoint>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -75,6 +81,8 @@ pub(crate) struct CloudConnectCommand {
 pub(crate) struct AliyunConnectCommand {
   account_id: String,
   allow: Vec<CloudPoint>,
+  #[serde(default = "default_true")]
+  current_known: bool,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   added: Vec<CloudPoint>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -125,28 +133,43 @@ fn format_granted_text(points: &[CloudPoint]) -> String {
   }
 }
 
+fn connect_summary_lines(
+  allow: &[CloudPoint],
+  current_known: bool,
+  added: &[CloudPoint],
+  removed: &[CloudPoint],
+) -> Vec<String> {
+  let mut lines =
+    vec![format!("将具备点位：{}", format_granted_text(allow))];
+  if current_known {
+    let added_text = if added.is_empty() {
+      "无".into()
+    } else {
+      format_points_detail(added)
+    };
+    let removed_text = if removed.is_empty() {
+      "无".into()
+    } else {
+      format_points_detail(removed)
+    };
+    lines.push(format!("新增点位：{added_text}"));
+    lines.push(format!("收回点位：{removed_text}"));
+  } else {
+    lines.push("新增/收回：未知，没选的点位会被收回".into());
+  }
+  lines
+}
+
 fn print_connect_summary(
   allow: &[CloudPoint],
+  current_known: bool,
   added: &[CloudPoint],
   removed: &[CloudPoint],
   to_stderr: bool,
 ) {
-  let added_text = if added.is_empty() {
-    "无".into()
-  } else {
-    format_points_detail(added)
-  };
-  let removed_text = if removed.is_empty() {
-    "无".into()
-  } else {
-    format_points_detail(removed)
-  };
-  let lines = [
-    format!("将具备点位：{}", format_granted_text(allow)),
-    format!("新增点位：{added_text}"),
-    format!("收回点位：{removed_text}"),
-  ];
-  for line in lines {
+  for line in
+    connect_summary_lines(allow, current_known, added, removed)
+  {
     if to_stderr {
       eprintln!("{line}");
     } else {
@@ -186,13 +209,20 @@ async fn connect_aliyun(
     .await?;
   if !wait {
     out(j, &command, |v| {
-      print_connect_summary(&v.allow, &v.added, &v.removed, false);
+      print_connect_summary(
+        &v.allow,
+        v.current_known,
+        &v.added,
+        &v.removed,
+        false,
+      );
       println!("{}", v.shell.command);
     });
     return Ok(());
   }
   print_connect_summary(
     &command.allow,
+    command.current_known,
     &command.added,
     &command.removed,
     true,
@@ -231,13 +261,20 @@ async fn connect_gcp(
     .await?;
   if !wait {
     out(j, &command, |v| {
-      print_connect_summary(&v.allow, &v.added, &v.removed, false);
+      print_connect_summary(
+        &v.allow,
+        v.current_known,
+        &v.added,
+        &v.removed,
+        false,
+      );
       println!("{}", v.shell.command);
     });
     return Ok(());
   }
   print_connect_summary(
     &command.allow,
+    command.current_known,
     &command.added,
     &command.removed,
     true,
@@ -340,15 +377,31 @@ pub(super) async fn account(
       server,
       allow,
       wait,
-    }) => connect_aliyun(c, &server, allow.as_deref(), wait, j).await,
+    }) => {
+      connect_aliyun(
+        c,
+        &server,
+        allow.as_ref().map(|a| a.0.as_slice()),
+        wait,
+        j,
+      )
+      .await
+    }
     AccountCmd::Connect(crate::AccountConnectCmd::Gcp {
       server,
       allow,
       wait,
       refresh,
     }) => {
-      connect_gcp(c, &server, allow.as_deref(), wait, refresh, j)
-        .await
+      connect_gcp(
+        c,
+        &server,
+        allow.as_ref().map(|a| a.0.as_slice()),
+        wait,
+        refresh,
+        j,
+      )
+      .await
     }
     AccountCmd::Check { name } => {
       let v: CloudCheck = c
@@ -703,94 +756,5 @@ pub(super) async fn app_account(
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-  use crate::{Command, command_paths};
-
-  #[test]
-  fn connect_allow_and_permissions_cli_validation() {
-    let app = command_paths::app();
-    let parse = |args: &[&str]| command_paths::parse(&app, args);
-
-    let (cli, _) = parse(&[
-      "wharf",
-      "ops",
-      "account",
-      "connect",
-      "gcp",
-      "--server",
-      "s1",
-      "--allow",
-      "power,firewall",
-      "--wait",
-    ])
-    .unwrap();
-    match cli.command {
-      Command::Account(AccountCmd::Connect(
-        crate::AccountConnectCmd::Gcp {
-          server,
-          allow,
-          wait,
-          ..
-        },
-      )) => {
-        assert_eq!(server, "s1");
-        assert_eq!(
-          allow,
-          Some(vec!["power".into(), "firewall".into()])
-        );
-        assert!(wait);
-      }
-      _ => panic!("expected gcp connect"),
-    }
-
-    let (omitted, _) = parse(&[
-      "wharf", "ops", "account", "connect", "aliyun", "--server",
-      "s1",
-    ])
-    .unwrap();
-    match omitted.command {
-      Command::Account(AccountCmd::Connect(
-        crate::AccountConnectCmd::Aliyun { allow, .. },
-      )) => assert_eq!(allow, None),
-      _ => panic!("expected aliyun connect"),
-    }
-
-    let (empty, _) = parse(&[
-      "wharf", "ops", "account", "connect", "gcp", "--server", "s1",
-      "--allow", "--wait",
-    ])
-    .unwrap();
-    match empty.command {
-      Command::Account(AccountCmd::Connect(
-        crate::AccountConnectCmd::Gcp { allow, wait, .. },
-      )) => {
-        assert_eq!(allow, Some(vec![]));
-        assert!(wait);
-      }
-      _ => panic!("expected gcp connect"),
-    }
-
-    assert!(
-      parse(&[
-        "wharf", "ops", "account", "connect", "gcp", "--server",
-        "s1", "--level", "manage",
-      ])
-      .is_err()
-    );
-    assert!(
-      parse(&[
-        "wharf", "ops", "account", "connect", "aliyun", "--server",
-        "s1", "--allow", "ip",
-      ])
-      .is_err()
-    );
-    assert!(
-      parse(&["wharf", "ops", "account", "permissions", "acc1"])
-        .is_ok()
-    );
-    assert!(
-      parse(&["wharf", "ops", "account", "level", "acc1"]).is_err()
-    );
-  }
-}
+#[path = "account_tests.rs"]
+mod tests;

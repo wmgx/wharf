@@ -380,6 +380,7 @@ pub(crate) async fn command(
     &issuer,
     Some(&target),
   )?;
+  let current_known = cur.is_some();
   let (added, removed) =
     points::compute_diff(&target, cur.as_deref());
   audit.require_record(format!(
@@ -389,6 +390,7 @@ pub(crate) async fn command(
   Ok(Json(json!({
     "project": project,
     "allow": target,
+    "current_known": current_known,
     "added": added,
     "removed": removed,
     "command": command,
@@ -431,11 +433,11 @@ pub(crate) async fn permissions(
   let row = account_row(&s, &name).await?;
   if row.kind == "aliyun" {
     audit.require_record(format!("核对阿里云权限 {name}"));
-    let inventory = aliyun::inspect(&s, &row.token).await?;
+    let session = aliyun::open_cloud(&s, &row.token).await?;
     return Ok(Json(CloudPermissions {
-      granted: inventory.granted,
+      granted: session.granted,
       available: CloudPoint::ALIYUN.to_vec(),
-      extra_policies: inventory.extra_policies,
+      extra_policies: session.extra_policies,
     }));
   }
   audit.require_record(format!("核对 Google Cloud 权限 {name}"));

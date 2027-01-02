@@ -114,6 +114,14 @@ role_err=''
 step=核对项目编号
 trap 'rc=$?; if (( rc )); then echo "Wharf 失败：$step" >&2; fi; if [[ -n $empty ]]; then rm -f -- "$empty"; fi; if [[ -n $role_err ]]; then rm -f -- "$role_err"; fi' EXIT
 gc() { timeout -k 10 180 gcloud --project="$project" --quiet "$@" </dev/null; }
+retry() {
+  local i
+  for i in 1 2 3 4 5; do
+    if gc "$@" >/dev/null; then return 0; fi
+    if (( i < 5 )); then sleep 5; fi
+  done
+  return 1
+}
 actual=$(gc projects describe "$project" --format='value(projectNumber)')
 [[ $actual == "$number" ]] || { echo '项目编号不匹配，已停止' >&2; exit 1; }
 "#;
@@ -167,14 +175,6 @@ if [[ -z $account ]]; then
 else
   gc iam service-accounts enable "$email"
 fi
-retry() {
-  local i
-  for i in 1 2 3 4 5; do
-    if gc "$@" >/dev/null; then return 0; fi
-    if (( i < 5 )); then sleep 5; fi
-  done
-  return 1
-}
 step=允许本机使用服务账号
 retry iam service-accounts add-iam-policy-binding "$email" --condition=None --role=roles/iam.workloadIdentityUser --member="principal://iam.googleapis.com/$pool/subject/wharf-cloud"
 grant() {
@@ -219,7 +219,7 @@ bound=$(gc projects get-iam-policy "$project" --format=json |
 remove() {
   step="收回项目角色 $1"
   if grep -Fxq "$1" <<<"$bound"; then
-    gc projects remove-iam-policy-binding "$project" --condition=None --member="$member" --role="$1" >/dev/null
+    retry projects remove-iam-policy-binding "$project" --condition=None --member="$member" --role="$1"
   fi
 }
 "#;
@@ -344,6 +344,10 @@ mod tests {
     assert!(revoke.contains("service-accounts delete"));
     assert!(revoke.contains("providers delete wharf"));
     assert!(revoke.contains("delete wharf-pool"));
+    assert!(pf.contains("retry projects remove-iam-policy-binding"));
+    assert!(
+      revoke.contains("retry projects remove-iam-policy-binding")
+    );
     assert!(revoke.contains("未绑定的空壳角色"));
   }
 

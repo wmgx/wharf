@@ -438,6 +438,7 @@ fn restore(rule: &Value) -> Result<Fields, ApiError> {
 
 struct Group<'a> {
   client: &'a Session,
+  server: &'a str,
   region: &'a str,
   group: &'a str,
   seed: &'a str,
@@ -499,7 +500,7 @@ impl Group<'_> {
       if e.code == wharf_providers::error::code::AUTH_FAILED {
         let mut err = crate::cloud::points::aliyun_point_denied(
           Some(&self.client.granted),
-          "<服务器名>",
+          self.server,
           CloudPoint::Firewall,
         );
         if let Some(d) = err.details.as_mut() {
@@ -597,6 +598,7 @@ impl Mutation {
   pub(super) async fn apply<F>(
     &mut self,
     client: &Session,
+    server: &str,
     region: &str,
     group: &str,
     seed: &str,
@@ -607,6 +609,7 @@ impl Mutation {
   {
     let ecs = Group {
       client,
+      server,
       region,
       group,
       seed,
@@ -656,12 +659,14 @@ impl Mutation {
   pub(super) async fn rollback(
     &self,
     client: &Session,
+    server: &str,
     region: &str,
     group: &str,
     seed: &str,
   ) -> Result<(), ApiError> {
     let ecs = Group {
       client,
+      server,
       region,
       group,
       seed,

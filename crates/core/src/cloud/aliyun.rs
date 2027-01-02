@@ -120,7 +120,7 @@ async fn find_account(
     .await
 }
 
-async fn open_cloud(
+pub(super) async fn open_cloud(
   s: &AppState,
   token: &str,
 ) -> Result<wharf_providers::aliyun::Session, ApiError> {
@@ -177,6 +177,7 @@ pub(crate) async fn command(
   let issuer = connect::public_issuer(&s).await?;
   let command =
     aliyun_command::generate(&id.account_id, &issuer, Some(&target))?;
+  let current_known = cur.is_some();
   let (added, removed) =
     points::compute_diff(&target, cur.as_deref());
   audit.require_record(format!(
@@ -187,6 +188,7 @@ pub(crate) async fn command(
   Ok(Json(json!({
     "account_id": id.account_id,
     "allow": target,
+    "current_known": current_known,
     "added": added,
     "removed": removed,
     "command": command,

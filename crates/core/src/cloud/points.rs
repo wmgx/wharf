@@ -353,18 +353,6 @@ pub(super) fn aliyun_point_denied(
   }))
 }
 
-pub(super) fn require_aliyun_point(
-  client: &wharf_providers::aliyun::Session,
-  server: &str,
-  point: CloudPoint,
-) -> Result<(), ApiError> {
-  if client.has_point(point) {
-    Ok(())
-  } else {
-    Err(aliyun_point_denied(Some(&client.granted), server, point))
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
