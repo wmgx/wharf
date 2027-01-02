@@ -891,6 +891,7 @@ async fn pump(
             write_output(input, libc::STDOUT_FILENO, &out).await?;
           }
           Some(Ok(Message::Text(line))) => {
+            write_prediction(input, model, None).await;
             if let Some(code) = exit_status(&line) {
               return Ok(Some(code));
             }

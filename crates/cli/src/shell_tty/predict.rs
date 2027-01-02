@@ -19,6 +19,8 @@ enum Boundary {
   Escape,
   Intermediate,
   Csi,
+  Private,
+  Disabled,
   Osc,
   String,
 }
@@ -30,11 +32,14 @@ impl Boundary {
     for &b in bytes {
       reset |= matches!(
         (*self, b),
-        (Ready, b'\r' | b'\n' | 11 | 12)
-          | (Escape, b'c' | b'M' | b'8')
-          | (Csi, b'A'..=b'H' | b'J' | b'S' | b'T' | b'd' | b'f')
+        (Ready, 9..=13)
+          | (Escape, b'c' | b'D' | b'E' | b'M' | b'8')
+          | (Csi | Private, b'A'..=b'J' | b'S' | b'T' | b'd' | b'f')
       );
       *self = match (*self, b) {
+        // 普通 SM 可能开启插入模式，vt100 无法还原被挤动的行。
+        (Disabled, _) | (Csi, b'h') => Disabled,
+        (Csi, b'?') => Private,
         (_, 0x1b) => Escape,
         (_, 0x18 | 0x1a) | (Osc, 7) => Ready,
         (Escape, b'[') => Csi,
@@ -42,7 +47,7 @@ impl Boundary {
         (Escape, b'P' | b'X' | b'^' | b'_') => String,
         (Escape | Intermediate, 0x20..=0x2f) => Intermediate,
         (Escape | Intermediate, 0x30..=0x7e) => Ready,
-        (Csi, 0x40..=0x7e) => Ready,
+        (Csi | Private, 0x40..=0x7e) => Ready,
         (Ready, 0xc2..=0xdf) => Utf8(1),
         (Ready, 0xe0..=0xef) => Utf8(2),
         (Ready, 0xf0..=0xf4) => Utf8(3),
@@ -51,7 +56,7 @@ impl Boundary {
         _ => *self,
       };
     }
-    reset
+    reset || *self == Disabled
   }
 }
 
@@ -88,7 +93,7 @@ fn blank(s: &Screen, row: u16, col: u16) -> bool {
 
 impl Predict {
   pub(super) fn active(&self) -> bool {
-    self.parser.is_some()
+    self.parser.is_some() && self.boundary != Boundary::Disabled
   }
 
   pub(super) fn resize(&mut self, (cols, rows): (u16, u16)) {
@@ -134,12 +139,10 @@ impl Predict {
       if !data.is_empty() {
         self.reconcile(data, now)?;
       }
-      if !keys.is_empty() {
-        if self.skip(keys) {
-          return None;
-        }
-        self.epoch.pending.extend(keys.iter().map(|&k| (k, now)));
+      if self.skip(keys) {
+        return None;
       }
+      self.epoch.pending.extend(keys.iter().map(|&k| (k, now)));
       self.draw(now)
     }));
     if result.is_err() {
@@ -179,10 +182,11 @@ impl Predict {
     let p = self.parser.as_mut()?;
     let (row, mut col) = p.screen().cursor_position();
     let alt = p.screen().alternate_screen();
-    let reset = self.boundary.feed(data);
+    let mut reset = self.boundary.feed(data);
     p.process(data);
     let s = p.screen();
     let (y, x) = s.cursor_position();
+    reset |= data.contains(&8) && x >= col;
     if reset || row != y || alt != s.alternate_screen() {
       return None;
     }
@@ -190,16 +194,13 @@ impl Predict {
     let e = &mut self.epoch;
     while col != x {
       let (key, sent) = e.pending.pop_front()?;
-      if key == 127 && x < col {
+      if key == 127 && x < col && blank(s, row, col - 1) {
         col -= 1;
-        if !blank(s, row, col) {
-          return None;
-        }
         e.owned.pop()?;
       } else if x > col && matches_key(s, row, col, key)? {
         col += 1;
         e.owned.push(key);
-        e.confirmed |= key != b' ';
+        e.confirmed = true;
       } else {
         return None;
       }
@@ -233,7 +234,9 @@ impl Predict {
     }
     let mut start = col;
     let mut text = vec![];
-    if s.hide_cursor() || col >= s.size().1.get() - 1 {
+    let clear =
+      |x: u16| (x..=x.saturating_add(2)).all(|i| blank(s, row, i));
+    if s.hide_cursor() || !clear(col) {
       return None;
     }
     for &(key, _) in e.pending.iter().take(visible) {
@@ -244,7 +247,7 @@ impl Predict {
         }
       } else if key != 127 {
         let x = start.checked_add(u16::try_from(text.len()).ok()?)?;
-        if !(x..=x.checked_add(2)?).all(|i| blank(s, row, i)) {
+        if !clear(x) {
           return None;
         }
         text.push(key);
@@ -256,9 +259,12 @@ impl Predict {
       return Some(vec![]);
     }
 
-    // 只在本行定位。逐格还原，不能让格式化行末的 EL 擦掉右侧提示符。
+    // 限定擦除范围保留右提示符。最后重画已确认字符，防止 REP 重复预测。
     let mut undo = String::new();
-    for i in start..start.checked_add(width)? {
+    let last = col
+      .checked_sub(1)
+      .filter(|_| start == col && !e.owned.is_empty());
+    for i in (start..start.checked_add(width)?).chain(last) {
       let cell = s.rows_formatted(i, 1).nth(row.into())?;
       undo.push_str(&format!("\x1b[{}G\x1b[m", i + 1));
       undo.push_str(cell.trim_end_matches("\x1b[K"));
@@ -360,7 +366,7 @@ mod tests {
   fn mismatch() {
     let mut t = Tty::ready();
     t.send(b"bc", b"");
-    t.send(b"", b"X");
+    t.send(b"", b"\x1b[3b");
     t.same();
     assert!(t.send(b"d", b"").is_empty());
   }
