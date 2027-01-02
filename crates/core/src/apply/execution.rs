@@ -71,7 +71,11 @@ async fn execute_step_body(
     let writer = writer.clone();
     Arc::new(move |line: String| {
       if let Some(writer) = lock(&writer).as_mut() {
-        append_step_log(&mut lock(&run).steps[index], writer, &line);
+        super::append_step_log(
+          &mut lock(&run).steps[index],
+          writer,
+          &line,
+        );
       }
     })
   };

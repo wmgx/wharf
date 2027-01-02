@@ -125,6 +125,7 @@ use service::{restore, service_progress, should_trial};
 use service_ops::service_down;
 use service_ops::service_limits_update;
 pub(crate) use start::start_with_actor;
+pub use task::start_task_by;
 use task::{
   insert_task_run, pending_run_step, silence_steps, spawn_run,
 };
@@ -132,7 +133,6 @@ pub(crate) use task::{
   lock_task, run_batch_sync, run_cleanup_archive, spawn_task,
   start_task_locked,
 };
-pub use task::{start_task, start_task_by};
 pub(crate) use writes::{apply_writes, apply_writes_with_key};
 
 struct StepContext<'a> {
@@ -335,6 +335,16 @@ pub async fn start(
   caller: Option<(&crate::auth::Auth, String)>,
 ) -> Result<ApplyResponse, ApiError> {
   start_with_actor(state, req, perms, caller, "系统").await
+}
+
+/// 不来自计划的执行同样占用 apply 锁。
+#[allow(dead_code)]
+pub async fn start_task(
+  state: Arc<AppState>,
+  title: String,
+  step: Step,
+) -> Result<ApplyResponse, ApiError> {
+  start_task_by(state, title, step, Some("系统".into())).await
 }
 
 pub(crate) async fn cancellable<T>(

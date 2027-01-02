@@ -1,15 +1,5 @@
 use super::*;
 
-/// 不来自计划的执行同样占用 apply 锁。
-#[allow(dead_code)]
-pub async fn start_task(
-  state: Arc<AppState>,
-  title: String,
-  step: Step,
-) -> Result<ApplyResponse, ApiError> {
-  start_task_by(state, title, step, Some("系统".into())).await
-}
-
 pub async fn start_task_by(
   state: Arc<AppState>,
   title: String,
