@@ -237,9 +237,10 @@ pub(super) fn evaluate_mounts(
             address: m.address.clone(),
             server: Some(server.to_string()),
             check: PreflightCheck::Mount,
-            level: PreflightLevel::WillFail,
+            // 迁移、接管、克隆会在执行阶段才写入数据，这里不能断定会失败。
+            level: PreflightLevel::MayFail,
             message: format!(
-              "Compose 挂载路径 {} 在服务器 {server} 上不存在",
+              "Compose 挂载路径 {} 目前在服务器 {server} 上不存在",
               m.path
             ),
             hint: Some(

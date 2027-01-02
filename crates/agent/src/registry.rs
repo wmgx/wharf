@@ -16,6 +16,7 @@ use crate::{docker::split_image, exec::Ctx};
 
 /// 每次 registry 请求的超时。
 const ATTEMPT: Duration = Duration::from_secs(20);
+const CLASSIFY_404: Duration = Duration::from_secs(3);
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
@@ -485,7 +486,15 @@ impl<'a> Repo<'a> {
         .ok_or_else(|| "仓库没有返回 digest".to_string()),
       Err(err) => {
         if !self.is_mirror && err.starts_with("HTTP 404") {
-          return Err(self.classify_404(&url, err).await);
+          // 只为说明原因，不能拖慢计划；超时就按原错误返回。
+          return Err(
+            tokio::time::timeout(
+              CLASSIFY_404,
+              self.classify_404(&url, err.clone()),
+            )
+            .await
+            .unwrap_or(err),
+          );
         }
         Err(err)
       }
