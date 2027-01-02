@@ -1814,7 +1814,10 @@ impl World {
     }
     let mut seen_internal = BTreeSet::new();
     for path in &route.internal_paths {
-      if let Err(msg) = validate_route_path(path) {
+      // 整站仅内网只接受 `/*`，紧急关门靠它关闭公网访问。
+      if path != "/*"
+        && let Err(msg) = validate_route_path(path)
+      {
         return bad(format!("内网限定路径 {path}：{msg}"));
       }
       if !seen_internal.insert(path.as_str()) {
