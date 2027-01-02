@@ -108,17 +108,20 @@ pub(crate) fn compute(
             &mut affected_domains,
           );
         }
-        KIND_GATEWAY => {
+        KIND_GATEWAY
           if item.action == Action::Delete
-            || item.impacts.iter().copied().any(is_disruptive_impact)
-          {
-            collect_gateway_domains(
-              &snap.world,
-              desired,
-              rest,
-              &mut affected_domains,
-            );
-          }
+            || item
+              .impacts
+              .iter()
+              .copied()
+              .any(is_disruptive_impact) =>
+        {
+          collect_gateway_domains(
+            &snap.world,
+            desired,
+            rest,
+            &mut affected_domains,
+          );
         }
         "server" => {
           if item.layer == Layer::Power
