@@ -34,9 +34,12 @@ pub(super) async fn snapshots(
   j: &Job<'_>,
   ctx: &Ctx,
 ) -> Result<Vec<Snapshot>, ApiError> {
-  let out = j
-    .restic(&["snapshots", "--json"], SHORT_TIMEOUT, false, ctx)
-    .await?;
+  let tag_filter = j.task_tag_filter();
+  let mut args = vec!["snapshots", "--json"];
+  if let Some(tag) = tag_filter.as_deref() {
+    args.extend(["--tag", tag]);
+  }
+  let out = j.restic(&args, SHORT_TIMEOUT, false, ctx).await?;
   if out.code == Some(NO_REPO) {
     let stderr = out.stderr.to_ascii_lowercase();
     if stderr.contains("401") || stderr.contains("unauthorized") {
@@ -134,8 +137,12 @@ pub(super) async fn tag(
 fn forget_args(
   r: BackupRetention,
   keep: Option<&str>,
+  tag_filter: Option<&str>,
 ) -> Vec<String> {
   let mut args = vec!["forget".to_owned()];
+  if let Some(tag) = tag_filter {
+    args.extend(["--tag".to_owned(), tag.to_owned()]);
+  }
   for (flag, count) in [
     ("--keep-daily", r.daily),
     ("--keep-weekly", r.weekly),
@@ -201,7 +208,8 @@ pub(super) async fn prune(
   ctx: &Ctx,
 ) -> Result<(), ApiError> {
   validate_retention(retention)?;
-  let args = forget_args(retention, keep);
+  let tag_filter = j.task_tag_filter();
+  let args = forget_args(retention, keep, tag_filter.as_deref());
   ctx.say(format!(
     "清理旧快照：保留 {} 日 / {} 周 / {} 月",
     retention.daily, retention.weekly, retention.monthly
@@ -213,9 +221,16 @@ pub(super) async fn prune(
     if new.is_empty() {
       return Ok(());
     }
-    let old =
-      removed(j, &forget_args(BackupRetention::default(), keep), ctx)
-        .await?;
+    let old = removed(
+      j,
+      &forget_args(
+        BackupRetention::default(),
+        keep,
+        tag_filter.as_deref(),
+      ),
+      ctx,
+    )
+    .await?;
     let ids = transition_removals(new, old, before);
     for batch in ids.chunks(1000) {
       for id in batch {
@@ -262,9 +277,18 @@ mod tests {
     assert!(snapshot.keep);
     assert_eq!(snapshot.note.as_deref(), Some(text));
     assert!(
-      forget_args(BackupRetention::default(), Some(KEEP_TAG))
+      forget_args(BackupRetention::default(), Some(KEEP_TAG), None)
         .windows(2)
         .any(|pair| pair == ["--keep-tag", KEEP_TAG])
+    );
+    assert!(
+      forget_args(
+        BackupRetention::default(),
+        Some(KEEP_TAG),
+        Some("wharf-task,task:nightly"),
+      )
+      .windows(2)
+      .any(|pair| pair == ["--tag", "wharf-task,task:nightly"])
     );
   }
 

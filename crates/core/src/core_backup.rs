@@ -1226,7 +1226,7 @@ async fn run_repo<T: serde::de::DeserializeOwned>(
     .await
 }
 
-struct StagedCoreDir(std::path::PathBuf);
+pub(crate) struct StagedCoreDir(std::path::PathBuf);
 
 impl Drop for StagedCoreDir {
   fn drop(&mut self) {
@@ -1244,7 +1244,7 @@ pub fn cleanup_staged(data_dir: &Path) {
 }
 
 /// 把数据库快照、控制面密钥、加密主密钥、管理员 token 放进 [CORE_BACKUP_DIR]，返回标记。
-async fn stage(
+pub(crate) async fn stage(
   state: &AppState,
   dir: &Path,
 ) -> Result<(String, StagedCoreDir), ApiError> {
@@ -1264,6 +1264,7 @@ async fn stage(
   )?;
   let guard = StagedCoreDir(dir.to_path_buf());
   let _rotation = state.key.operation.lock().await;
+  crate::core_rekey::reject_if_pending_rekey(&state.data_dir)?;
   let db_copy = dir.join("wharf.db").display().to_string();
   state
     .db
@@ -1291,6 +1292,7 @@ async fn stage(
       })?;
     }
   }
+  crate::core_rekey::reject_if_pending_rekey(&state.data_dir)?;
   let key = db::CREDENTIALS_KEY_FILE;
   std::fs::copy(state.data_dir.join(key), dir.join(key)).map_err(
     |e| ApiError::internal(format!("备份主密钥 {key} 失败：{e}")),

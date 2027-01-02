@@ -560,5 +560,12 @@ pub(crate) fn server_config_references(
   if crate::core_backup::target(c)?.as_deref() == Some(name) {
     used.push("控制面备份目标".into());
   }
+  for (task_name, _, backup) in
+    crate::tasks::data_backup::load_script_backup_tasks_in(c)?
+  {
+    if backup.to == name {
+      used.push(format!("定时任务 {task_name} 的备份目标"));
+    }
+  }
   Ok(used)
 }

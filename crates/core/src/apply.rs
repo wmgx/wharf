@@ -540,6 +540,34 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
+  let has_task_move = stored
+    .steps
+    .iter()
+    .any(|entry| matches!(entry.step, Step::TaskMove { .. }));
+  let has_task_restore = stored
+    .steps
+    .iter()
+    .any(|entry| matches!(entry.step, Step::TaskRestore { .. }));
+  if has_task_move || has_task_restore {
+    crate::auth::require_perm(perms, Perm::Exec)?;
+    if auth.is_some_and(|auth| auth.services.is_some()) {
+      return Err(ApiError::new(
+        ErrorCode::Forbidden,
+        if has_task_restore {
+          "脚本任务数据恢复需要不限制服务范围的令牌"
+        } else {
+          "脚本任务换机需要不限制服务范围的令牌"
+        },
+      ));
+    }
+    if req.confirm_within_secs.is_some() {
+      return Err(ApiError::invalid(if has_task_restore {
+        "定时任务数据恢复不支持自动回滚"
+      } else {
+        "定时任务换机不支持自动回滚"
+      }));
+    }
+  }
   if plan.items.iter().any(|item| {
     item.address.starts_with("egress_proxy/")
       || item.address.starts_with("action_set/")
@@ -594,6 +622,17 @@ pub(crate) async fn start_with_actor(
     .collect();
   let mut block_backups = false;
   let mut bind_sources = Vec::new();
+  for entry in &stored.steps {
+    if let Step::TaskMove { task, .. }
+    | Step::TaskRestore { task, .. } = &entry.step
+    {
+      let key =
+        format!("{}{task}", wharf_api_types::agent::TASK_DATA_PREFIX);
+      bind_sources
+        .push(std::path::PathBuf::from(format!("/srv/{key}")));
+      services.insert(key);
+    }
+  }
   for write in &stored.writes {
     if let Write::Upsert {
       kind, name, spec, ..
@@ -707,6 +746,11 @@ pub(crate) async fn start_with_actor(
       wait,
     )
     .await?;
+  for entry in &stored.steps {
+    if let Step::TaskRestore { target, .. } = &entry.step {
+      guard.reserve_backup_target(target.clone())?;
+    }
+  }
   if plan.status == PlanStatus::Applied {
     return Err(
       ApiError::new(ErrorCode::PlanStale, "这个计划已经执行过了")
@@ -1092,7 +1136,7 @@ pub(crate) async fn start_with_actor(
   };
   silence_steps(&guard, &stored.steps, run.actor.as_deref());
   let confirm_within_secs = req.confirm_within_secs;
-  {
+  let task_move_guards = {
     let undo_of = stored.body.undo_of;
     let route_effects = stored.body.route_effects;
     let removal = stored.body.force_remove;
@@ -1131,7 +1175,7 @@ pub(crate) async fn start_with_actor(
     let run_id = run_id.clone();
     crate::rules::ensure_loaded(&state).await;
     let checked_state = state.clone();
-    let removed_firing = state
+    let (removed_firing, task_move_guards) = state
       .db
       .call_credentials(move |c, key| {
         let tx = c.transaction().map_err(sql_err)?;
@@ -1153,6 +1197,42 @@ pub(crate) async fn start_with_actor(
         let _task_guards = removal.as_ref()
           .map(|r| r.apply(&checked_state, &tx, &before_world, &writes))
           .transpose()?;
+        let mut task_move_guards = Vec::new();
+        for entry in &step_plans {
+          match &entry.step {
+            Step::TaskMove { task, .. } => {
+              let guard = crate::tasks::RunGuard::acquire_for(
+                task,
+                "任务正在迁移中",
+              )
+              .ok_or_else(|| {
+                ApiError::new(
+                  ErrorCode::Busy,
+                  format!(
+                    "任务 {task} 正在运行，请等待结束或取消后再迁移"
+                  ),
+                )
+              })?;
+              task_move_guards.push(guard);
+            }
+            Step::TaskRestore { task, .. } => {
+              let guard = crate::tasks::RunGuard::acquire_for(
+                task,
+                "任务正在恢复数据中",
+              )
+              .ok_or_else(|| {
+                ApiError::new(
+                  ErrorCode::Busy,
+                  format!(
+                    "任务 {task} 正在运行，请等待结束或取消后再恢复"
+                  ),
+                )
+              })?;
+              task_move_guards.push(guard);
+            }
+            _ => {}
+          }
+        }
         let undo_record = crate::undo::build_record(
           &before_world,
           &writes,
@@ -1196,7 +1276,7 @@ pub(crate) async fn start_with_actor(
           params![plan_id],
         )
         .map_err(sql_err)?;
-        let meta = if force_remove || cloud { None } else {
+        let meta = if force_remove || cloud || has_task_move || has_task_restore { None } else {
           let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
           Some(serde_json::to_string(&meta).map_err(json_err)?)
         };
@@ -1210,7 +1290,7 @@ pub(crate) async fn start_with_actor(
         if let Some(server) = removal.as_ref().and_then(|r| r.server()) {
           checked_state.hub.disconnect(server);
         }
-        Ok(alert_changes.clear_after_commit())
+        Ok((alert_changes.clear_after_commit(), task_move_guards))
       })
       .await.map_err(scope_freshness_error)?;
     let _ = snapshot::sync_runtime(&state.db).await;
@@ -1220,7 +1300,8 @@ pub(crate) async fn start_with_actor(
     if removed_firing {
       crate::rules::schedule_unsuppress(&state, now_ms()).await;
     }
-  }
+    task_move_guards
+  };
 
   for write in &stored.writes {
     if let db::Write::Delete { kind, name } = write
@@ -1252,9 +1333,10 @@ pub(crate) async fn start_with_actor(
       (first_pending, force_remove, req.verify_before_dns, None),
       actor.clone(),
       cancel,
-      guard,
+      (guard, task_move_guards),
     ));
   } else {
+    drop(task_move_guards);
     let services: Vec<String> = stored
       .writes
       .iter()
@@ -1324,6 +1406,44 @@ fn check_service_action_agents(
           .ok_or_else(|| crate::api::service_not_found(service))?;
         state.hub.crash_guard_conn_id(&row.spec.server)?;
       }
+      Step::TaskMove {
+        task,
+        from,
+        to,
+        migrate_data,
+        expected_version,
+        expected_created_at,
+        ..
+      } => {
+        crate::tasks::data_move::check_apply_in_tx(
+          state,
+          c,
+          task,
+          from,
+          to,
+          *migrate_data,
+          *expected_version,
+          *expected_created_at,
+        )?;
+      }
+      Step::TaskRestore {
+        task,
+        server,
+        target,
+        expected_version,
+        expected_created_at,
+        ..
+      } => {
+        crate::tasks::data_backup::check_restore_apply_in_tx(
+          state,
+          c,
+          task,
+          server,
+          target,
+          *expected_version,
+          *expected_created_at,
+        )?;
+      }
       _ => {}
     }
   }
@@ -1368,7 +1488,7 @@ pub(crate) fn require_fresh(
   if let Some(expected) = base_instances {
     check_base_instances(c, expected)?;
   }
-  let (now_versions, watched) = match scoped {
+  let (mut now_versions, watched) = match scoped {
     Some((_, world, _, watched)) => (world.versions(), watched),
     None => {
       let versions = db::versions(c)?;
@@ -1377,6 +1497,13 @@ pub(crate) fn require_fresh(
       (versions, watched)
     }
   };
+  for key in base.keys() {
+    if let Some(task) = key.strip_prefix("task/")
+      && let Some(ver) = db::task_version(c, task)?
+    {
+      now_versions.insert(key.clone(), ver);
+    }
+  }
   let stale: Vec<_> = watched
     .into_iter()
     .filter(|k| base.get(k) != now_versions.get(k))
@@ -1627,6 +1754,12 @@ pub(crate) async fn lock_task(
 ) -> Result<OpLockGuard, ApiError> {
   let spec = match step {
     Step::Backup { service, .. } => LockSpec::Backup(service.clone()),
+    Step::TaskBackup { task, .. } => {
+      LockSpec::Backup(crate::tasks::data_backup::repo_name(task))
+    }
+    Step::TaskRestore { task, .. } => {
+      LockSpec::apply([crate::tasks::data_backup::repo_name(task)])
+    }
     Step::CoreBackup { .. }
     | Step::BackupMove { is_core: true, .. } => LockSpec::CoreBackup,
     Step::BackupMove { service, .. } => {
@@ -1671,6 +1804,17 @@ pub(crate) async fn lock_task(
       guard.reserve_backup_target(crate::backup::service_target(
         &snap, service,
       )?)?;
+    }
+    Step::TaskBackup { task, .. } => {
+      guard.reserve_backup_target(
+        crate::tasks::data_backup::task_target_for_backup(
+          state, task,
+        )
+        .await?,
+      )?;
+    }
+    Step::TaskRestore { target, .. } => {
+      guard.reserve_backup_target(target.clone())?;
     }
     Step::Restore {
       service, target, ..
@@ -1742,6 +1886,8 @@ pub(crate) async fn spawn_task(
   let replayable = !matches!(
     &step,
     Step::CoreBackup { .. }
+      | Step::TaskBackup { .. }
+      | Step::TaskRestore { .. }
       | Step::CleanupData { .. }
       | Step::CleanupArchive { .. }
   );
@@ -1843,7 +1989,7 @@ pub(crate) async fn run_batch_sync(
     (0, true, Some(false), manual_gateway),
     None,
     cancel,
-    guard,
+    (guard, vec![]),
   )
   .await
   .expect("独立 DNS 步骤保留执行锁");
@@ -1932,7 +2078,7 @@ fn spawn_run(
       (0, false, verify, None),
       actor,
       cancel,
-      guard,
+      (guard, vec![]),
     )
     .await;
   })
@@ -2020,7 +2166,7 @@ async fn execute_step_body(
         &step.step,
         progress,
         &cancel,
-        (verify, manual_gateway.as_deref()),
+        (verify, manual_gateway.as_deref(), true),
       )
       .await
     }
@@ -2170,7 +2316,7 @@ async fn execute(
   ),
   actor: Option<crate::security_receipt::Actor>,
   cancel: CancellationToken,
-  guard: OpLockGuard,
+  (guard, task_guards): (OpLockGuard, Vec<crate::tasks::RunGuard>),
 ) -> Option<OpLockGuard> {
   let mut guard = Some(guard);
   let run_id = lock(&run).run_id.clone();
@@ -2304,6 +2450,7 @@ async fn execute(
   emit_deploy_event(&state, &final_run, event_services).await;
   lock(&state.runs.active).remove(&run_id);
   tracing::info!("[{run_id}] 结束：{:?}", final_run.status);
+  drop(task_guards);
   if !independent {
     drop(guard.take());
   }
@@ -2496,7 +2643,7 @@ pub(crate) async fn run_step(
     step,
     progress,
     cancel,
-    (Some(false), None),
+    (Some(false), None, false),
   )
   .await
 }
@@ -2507,7 +2654,11 @@ async fn run_step_with_dns(
   step: &Step,
   progress: ProgressFn,
   cancel: &CancellationToken,
-  (verify, manual_gateway): (Option<bool>, Option<&str>),
+  (verify, manual_gateway, already_guarded): (
+    Option<bool>,
+    Option<&str>,
+    bool,
+  ),
 ) -> Result<(), ApiError> {
   let _gateway = match step {
     Step::GatewaySync { gateway, .. }
@@ -2653,6 +2804,30 @@ async fn run_step_with_dns(
       )
       .await?;
     }
+    Step::TaskMove {
+      task,
+      from,
+      to,
+      migrate_data,
+      bwlimit_kbps,
+      explicit_bwlimit,
+      spec,
+      expected_version,
+      expected_created_at,
+    } => {
+      crate::tasks::data_move::execute(
+        state,
+        &net,
+        (task, from, to),
+        (*migrate_data, *bwlimit_kbps, *explicit_bwlimit),
+        spec.as_ref(),
+        (*expected_version, *expected_created_at),
+        progress,
+        cancel,
+        already_guarded,
+      )
+      .await?;
+    }
     Step::BackupMove { .. } => {
       crate::backup_move::execute(
         state, &snap, run_id, step, &progress, cancel,
@@ -2663,6 +2838,39 @@ async fn run_step_with_dns(
       crate::backup_move::require_idle(&snap, service)?;
       crate::backup::backup_with_options(
         state, run_id, service, options, progress, cancel,
+      )
+      .await?;
+    }
+    Step::TaskBackup {
+      task,
+      options,
+      scheduled,
+    } => {
+      crate::tasks::data_backup::backup_with_options(
+        state, run_id, task, options, *scheduled, progress, cancel,
+      )
+      .await?;
+    }
+    Step::TaskRestore {
+      task,
+      server,
+      target,
+      snapshot,
+      pre_snapshot,
+      expected_version,
+      expected_created_at,
+    } => {
+      crate::tasks::data_backup::execute_restore(
+        state,
+        task,
+        server,
+        target,
+        snapshot,
+        *pre_snapshot,
+        (*expected_version, *expected_created_at),
+        progress,
+        cancel,
+        already_guarded,
       )
       .await?;
     }
@@ -6243,7 +6451,7 @@ mod tests {
       (0, false, None, None),
       None,
       CancellationToken::new(),
-      guard,
+      (guard, vec![]),
     )
     .await;
     observed.try_recv().unwrap();
@@ -6860,7 +7068,7 @@ mod tests {
       (0, false, None, None),
       None,
       cancel.clone(),
-      guard,
+      (guard, vec![]),
     )
     .await;
     {
@@ -6876,7 +7084,7 @@ mod tests {
       &dns,
       Arc::new(|_| {}),
       &cancel,
-      (Some(false), None),
+      (Some(false), None, false),
     )
     .await
     .unwrap_err();
@@ -7233,7 +7441,7 @@ async fn execute_runs_independent_cross_server_steps_concurrently() {
     (0, false, None, None),
     None,
     cancel,
-    guard,
+    (guard, vec![]),
   )
   .await;
   let final_run = lock(&shared).clone();

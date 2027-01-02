@@ -154,6 +154,9 @@ struct Conn {
   alpine_secdb_v1: bool,
   forward_target_v1: bool,
   egress_v2: bool,
+  task_data_files: bool,
+  task_data_sync: bool,
+  task_data_backup: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
 }
@@ -1562,6 +1565,65 @@ impl Hub {
     Ok(conn.conn_id)
   }
 
+  pub(crate) fn task_files_conn_id(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.task_data_files {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持脚本任务 /data 文件管理"
+          ),
+        )
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
+      );
+    }
+    Ok(conn.conn_id)
+  }
+
+  pub(crate) fn require_task_data_sync(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.task_data_sync {
+      return Err(task_data_sync_required(server));
+    }
+    Ok(conn.conn_id)
+  }
+
+  pub(crate) fn require_task_data_backup(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only
+      || !conn.task_data_backup
+      || !conn.safe_backup
+      || !conn.backup_v2
+      || !conn.backup_isolation
+    {
+      return Err(task_data_backup_required(server));
+    }
+    Ok(conn.conn_id)
+  }
+
   pub(crate) fn extra_logs_conn_id(
     &self,
     server: &str,
@@ -1805,7 +1867,7 @@ impl Hub {
           )),
       );
     }
-    if (matches!(&op, AgentOp::DirSpace { .. })
+    if (matches!(&op, AgentOp::DirSpace { kind, .. } if !kind.is_task_data())
       || matches!(&op, AgentOp::SyncPush(p) if p.bwlimit_kbps.is_some())
       || matches!(&op, AgentOp::Restic(j) if j.bwlimit_kbps.is_some()))
       && (conn.upgrade_only || !conn.migrate_v2)
@@ -1901,8 +1963,12 @@ impl Hub {
     }
     use wharf_api_types::agent::{ResticAction, ResticRepo};
     let needs_backup_move = match &op {
-      AgentOp::SyncServe(job) => !job.kind.is_service_data(),
-      AgentOp::SyncPush(job) => !job.kind.is_service_data(),
+      AgentOp::SyncServe(job) => {
+        !job.kind.is_service_data() && !job.kind.is_task_data()
+      }
+      AgentOp::SyncPush(job) => {
+        !job.kind.is_service_data() && !job.kind.is_task_data()
+      }
       AgentOp::Restic(job) => {
         matches!(job.repo, ResticRepo::LocalCore)
           || matches!(job.action, ResticAction::RepoNonempty)
@@ -2207,6 +2273,35 @@ impl Hub {
         )
         .suggest(format!("wharf server upgrade {server}")),
       );
+    }
+    if matches!(&op, AgentOp::TaskFiles { .. })
+      && (conn.upgrade_only || !conn.task_data_files)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持脚本任务 /data 文件管理"
+          ),
+        )
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
+      );
+    }
+    if (matches!(&op, AgentOp::SyncServe(job) if job.kind.is_task_data())
+      || matches!(&op, AgentOp::SyncPush(job) if job.kind.is_task_data())
+      || matches!(&op, AgentOp::DirSpace { kind, .. } if kind.is_task_data()))
+      && (conn.upgrade_only || !conn.task_data_sync)
+    {
+      return Err(task_data_sync_required(server));
+    }
+    if matches!(&op, AgentOp::Restic(job) if job.target.is_task_data())
+      && (conn.upgrade_only
+        || !conn.task_data_backup
+        || !conn.safe_backup
+        || !conn.backup_v2)
+    {
+      return Err(task_data_backup_required(server));
     }
     if matches!(&op, AgentOp::Forward(job) if job.target.is_some())
       && (conn.upgrade_only || !conn.forward_target_v1)
@@ -2586,6 +2681,9 @@ async fn handle_socket(
     alpine_secdb_v1,
     forward_target_v1,
     egress_v2,
+    task_data_files,
+    task_data_sync,
+    task_data_backup,
   } = hello
   else {
     anyhow::bail!("agent 没有先发 hello");
@@ -2812,6 +2910,9 @@ async fn handle_socket(
     alpine_secdb_v1,
     forward_target_v1,
     egress_v2,
+    task_data_files,
+    task_data_sync,
+    task_data_backup,
     upgrade_only,
   };
   let write = state.core_move.background_write("登记 agent 公钥");
@@ -3381,4 +3482,28 @@ pub(crate) fn safe_migrate_required(server: &str) -> ApiError {
   ApiError::new(ErrorCode::Conflict, format!("服务器 {server} 的 agent 版本旧，无法安全同步数据或更新停机服务"))
     .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
     .suggest("wharf ops upgrade")
+}
+
+pub(crate) fn task_data_sync_required(server: &str) -> ApiError {
+  ApiError::new(
+    ErrorCode::Conflict,
+    format!(
+      "服务器 {server} 的 agent 版本旧，不支持脚本任务换机迁移 /data"
+    ),
+  )
+  .with_hint(
+    "先运行 wharf ops upgrade 升级 agent，或加 --no-migrate-data 跳过数据迁移",
+  )
+  .suggest("wharf ops upgrade")
+}
+
+pub(crate) fn task_data_backup_required(server: &str) -> ApiError {
+  ApiError::new(
+    ErrorCode::Conflict,
+    format!(
+      "服务器 {server} 的 agent 版本旧，不支持脚本任务 /data 备份与恢复"
+    ),
+  )
+  .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+  .suggest("wharf ops upgrade")
 }

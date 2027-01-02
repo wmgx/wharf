@@ -326,6 +326,9 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("audit", schema_for!(view::AuditEntry)),
     ("core_snapshots", schema_for!(view::CoreSnapshotsView)),
     ("core_key", schema_for!(view::CoreKeyView)),
+    ("core_rekey_status", schema_for!(view::CoreRekeyStatusView)),
+    ("core_rekey_result", schema_for!(view::CoreRekeyResult)),
+    ("core_rekey_purge", schema_for!(view::CoreRekeyPurgeResult)),
     ("core_status", schema_for!(view::CoreStatusView)),
     ("schedule", schema_for!(view::ScheduleView)),
     ("oidc", schema_for!(view::OidcView)),
@@ -539,6 +542,8 @@ fn command_output_schema(
         | "wharf ops notify list"
         | "wharf ops task ls"
         | "wharf ops task logs"
+        | "wharf ops task files"
+        | "wharf ops task files ls"
         | "wharf ops token list"
         | "wharf network edge list"
         | "wharf network edge quota"

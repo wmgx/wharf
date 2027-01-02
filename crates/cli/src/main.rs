@@ -24,6 +24,7 @@ mod config_cmd;
 mod connect;
 mod core_export;
 mod core_move;
+mod core_rekey;
 mod cp;
 mod data_cleanup;
 mod data_sync;
@@ -787,6 +788,8 @@ pub enum CoreCmd {
     #[arg(long)]
     rollback: bool,
   },
+  /// 在线轮换控制面静态凭据主密钥（secrets.key）。
+  Rekey(core_rekey::RekeyArgs),
   /// 查看控制面的候选地址。
   Addresses,
   /// 立即检查控制面有没有新构建。
@@ -1121,6 +1124,8 @@ pub struct ApplyFlags {
   /// 和 `--apply` 一起用：遇锁冲突时排队等待最多多少秒（1～600）。
   #[arg(long, requires = "apply")]
   pub wait_lock: Option<u64>,
+  #[arg(skip)]
+  pub(crate) skip_snapshot: bool,
 }
 
 impl ApplyFlags {

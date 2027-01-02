@@ -241,7 +241,8 @@ fn rename_in_tx(
     "UPDATE imports SET server=?1 WHERE server=?2",
     "UPDATE reach SET from_server=?1 WHERE from_server=?2",
     "UPDATE reach SET to_server=?1 WHERE to_server=?2",
-    "UPDATE tasks SET spec=json_set(spec,'$.server',?1), updated_at=updated_at+1 WHERE json_extract(spec,'$.server')=?2",
+    "UPDATE tasks SET spec=json_set(spec,'$.server',?1), updated_at=updated_at+1, version=version+1 WHERE json_extract(spec,'$.server')=?2",
+    "UPDATE tasks SET spec=json_set(spec,'$.backup.to',?1), updated_at=updated_at+1, version=version+1 WHERE json_extract(spec,'$.backup.to')=?2",
     "UPDATE settings SET value=?1 WHERE value=?2 AND key LIKE 'server.alias.%'",
   ] {
     c.execute(sql, params![to, from]).map_err(sql_err)?;

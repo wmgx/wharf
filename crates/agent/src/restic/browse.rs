@@ -145,9 +145,10 @@ pub(super) async fn list(
   ctx: &Ctx,
 ) -> Result<BackupLsView, ApiError> {
   let path = normalize_snapshot_rel(path)?;
+  let id = j.resolve_snapshot_id(id, ctx).await?;
   let full = root.join(path);
   let (snapshot, nodes, capped) =
-    index(j, root, id, &[text(&full)?], recursive, ctx).await?;
+    index(j, root, &id, &[text(&full)?], recursive, ctx).await?;
   let (entries, truncated) =
     list_entries(nodes, path, recursive, entry_limit(limit))?;
   Ok(BackupLsView {
@@ -299,6 +300,7 @@ impl ExtractStore {
       self.slots.clone().try_acquire_owned().map_err(|_| {
         ApiError::new(ErrorCode::Busy, "已有 4 个提取会话")
       })?;
+    let id = j.resolve_snapshot_id(id, ctx).await?;
     let full = root.join(path);
     let paths: Vec<_> = full
       .ancestors()
@@ -306,7 +308,7 @@ impl ExtractStore {
       .map(text)
       .collect::<Result<_, _>>()?;
     let (snapshot, nodes, capped) =
-      index(j, root, id, &paths, false, ctx).await?;
+      index(j, root, &id, &paths, false, ctx).await?;
     if capped {
       return Err(ApiError::invalid(
         "快照索引过大，无法确认提取路径安全",
@@ -361,7 +363,7 @@ impl ExtractStore {
     self.sessions.lock().unwrap().insert(
       token.clone(),
       Session {
-        service: j.service.into(),
+        service: j.repo_name.into(),
         file,
         size,
         _permit: permit,

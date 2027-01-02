@@ -433,7 +433,7 @@ pub struct Retired {
 }
 
 /// 一次性口令。Debug 输出时隐藏，防止被打进日志。
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct OneTimeSecret(pub String);
 
@@ -455,6 +455,7 @@ pub enum SyncKind {
   CloneData,
   CloneSource,
   CoreMovePackage,
+  TaskData,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -536,6 +537,10 @@ impl SyncKind {
   pub fn is_service_data(&self) -> bool {
     *self == Self::ServiceData
   }
+
+  pub fn is_task_data(&self) -> bool {
+    *self == Self::TaskData
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,6 +599,26 @@ pub struct DirSpaceInfo {
   pub existing_bytes: u64,
 }
 
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ResticTarget {
+  #[default]
+  Service,
+  TaskData,
+}
+
+impl ResticTarget {
+  pub fn is_service(&self) -> bool {
+    matches!(self, Self::Service)
+  }
+
+  pub fn is_task_data(&self) -> bool {
+    matches!(self, Self::TaskData)
+  }
+}
+
 /// restic 操作，在 restic 容器里执行。结果见 [ResticAction] 各项说明。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResticJob {
@@ -610,6 +635,20 @@ pub struct ResticJob {
   pub core_marker: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub bwlimit_kbps: Option<u32>,
+  /// 操作目标：默认服务 `/srv/<service>`，或脚本任务 `/srv/wharf-task-<task>/data`。
+  #[serde(default, skip_serializing_if = "ResticTarget::is_service")]
+  pub target: ResticTarget,
+}
+
+impl ResticJob {
+  /// 仓库目录名 / HTTP 用户名 / Agent 锁键。
+  pub fn repo_name(&self) -> String {
+    if self.target.is_task_data() {
+      format!("{TASK_DATA_PREFIX}{}", self.service)
+    } else {
+      self.service.clone()
+    }
+  }
 }
 
 /// 控制面把要备份的数据库快照和密钥放在这里，宿主机和容器里路径相同。

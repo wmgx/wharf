@@ -22,17 +22,17 @@ fn latest() -> String {
 #[derive(Deserialize)]
 pub struct BrowseQuery {
   #[serde(default = "latest")]
-  snapshot: String,
+  pub(crate) snapshot: String,
   #[serde(default)]
-  from: Option<String>,
+  pub(crate) from: Option<String>,
   #[serde(default)]
-  path: String,
+  pub(crate) path: String,
   #[serde(default)]
-  base: Option<String>,
+  pub(crate) base: Option<String>,
   #[serde(default)]
-  recursive: bool,
+  pub(crate) recursive: bool,
   #[serde(default)]
-  limit: u32,
+  pub(crate) limit: u32,
 }
 
 async fn local<T: serde::de::DeserializeOwned>(
@@ -201,15 +201,15 @@ pub async fn diff(
 
 #[derive(Deserialize)]
 pub struct KeepRequest {
-  snapshot: String,
+  pub(crate) snapshot: String,
   #[serde(default)]
-  keep: bool,
+  pub(crate) keep: bool,
   #[serde(default)]
-  note: Option<String>,
+  pub(crate) note: Option<String>,
   #[serde(default)]
-  clear_note: bool,
+  pub(crate) clear_note: bool,
   #[serde(default)]
-  target: Option<String>,
+  pub(crate) target: Option<String>,
 }
 
 pub async fn keep(
@@ -272,6 +272,7 @@ struct Extract {
   state: Arc<AppState>,
   target: String,
   service: String,
+  target_kind: wharf_api_types::agent::ResticTarget,
   meta: BackupExtractMeta,
 }
 
@@ -293,6 +294,7 @@ impl Extract {
       action,
       core_marker: None,
       bwlimit_kbps: None,
+      target: self.target_kind,
     })
   }
 
@@ -378,10 +380,27 @@ pub async fn extract(
     &cancel,
   )
   .await?;
-  let transfer = Extract {
-    state: s,
+  stream_extract(
+    s,
     target,
     service,
+    wharf_api_types::agent::ResticTarget::Service,
+    meta,
+  )
+}
+
+pub(crate) fn stream_extract(
+  state: Arc<AppState>,
+  target: String,
+  service: String,
+  target_kind: wharf_api_types::agent::ResticTarget,
+  meta: BackupExtractMeta,
+) -> Result<Response, crate::api::AppError> {
+  let transfer = Extract {
+    state,
+    target,
+    service,
+    target_kind,
     meta,
   };
   let meta = &transfer.meta;

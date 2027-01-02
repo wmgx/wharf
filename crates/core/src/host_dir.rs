@@ -288,8 +288,15 @@ pub async fn upload(
     exec: q.exec,
     edit_sha256: q.edit_sha256,
   };
-  crate::files_api::upload_file(s, name, None, q.path, body, options)
-    .await
+  crate::files_api::upload_file(
+    s,
+    name,
+    crate::files_api::UploadTarget::Host,
+    q.path,
+    body,
+    options,
+  )
+  .await
 }
 
 fn validate_pack_path(path: &str) -> Result<String, ApiError> {

@@ -255,6 +255,7 @@ fn collect_infra_targets(
   snap: &snapshot::Snapshot,
   net: &crate::render::Net,
   core_backup_target: Option<&str>,
+  task_backup_targets: &[String],
   filter: Option<&BTreeSet<String>>,
 ) -> BTreeMap<String, BTreeSet<String>> {
   let mut targets: BTreeMap<String, BTreeSet<String>> =
@@ -282,6 +283,9 @@ fn collect_infra_targets(
     if let Some(backup) = &row.spec.backup {
       add(&backup.to, crate::render::BACKUP_PROJECT.into());
     }
+  }
+  for target in task_backup_targets {
+    add(target, crate::render::BACKUP_PROJECT.into());
   }
   if let Some(target) = core_backup_target {
     add(target, crate::render::CORE_BACKUP_PROJECT.into());
@@ -426,6 +430,17 @@ async fn tick(
   let snap = snapshot::load(&state.db).await?;
   let core_backup_target =
     state.db.call(|c| crate::core_backup::target(c)).await?;
+  let task_backup_targets: Vec<String> = state
+    .db
+    .call(|c| {
+      Ok(
+        crate::tasks::data_backup::load_script_backup_tasks_in(c)?
+          .into_iter()
+          .map(|(_, _, b)| b.to)
+          .collect(),
+      )
+    })
+    .await?;
   let net = snap.net(&snap.world);
   // 重连/快速复核路径绕过 30s 全局 LIVE_CACHE，确保立刻看到重连后的实时容器态。
   let live = match server_filter {
@@ -438,6 +453,7 @@ async fn tick(
     &snap,
     &net,
     core_backup_target.as_deref(),
+    &task_backup_targets,
     None,
   );
   let infra_targets = if server_filter.is_some() {
@@ -445,6 +461,7 @@ async fn tick(
       &snap,
       &net,
       core_backup_target.as_deref(),
+      &task_backup_targets,
       server_filter,
     )
   } else {

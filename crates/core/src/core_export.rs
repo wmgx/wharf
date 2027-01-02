@@ -547,6 +547,7 @@ fn export_keys(
   dir: &Path,
   files: &mut Vec<Artifact>,
 ) -> Result<Vec<Vec<u8>>, ApiError> {
+  crate::core_rekey::reject_if_pending_rekey(dir)?;
   let mut keys = Vec::new();
   // 密钥与 token 直接送进加密流，暂存目录仅用于 SQLite。
   for name in REQUIRED[1..].iter().chain(OPTIONAL.iter()) {
