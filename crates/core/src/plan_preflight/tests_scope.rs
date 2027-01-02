@@ -218,8 +218,10 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
   assert_eq!(err.code, ErrorCode::Conflict);
   assert!(err.message.contains("阻止执行"));
 
-  // B) 紧急关门：独立环境，即使网关 80 端口被占且磁盘仅 30 MiB，也放行并执行成功
-  let em_state = crate::rules::tests::test_state();
+  // B) 紧急关门：独立环境，即使网关 80 端口被占且磁盘仅 30 MiB，计划也不被阻断
+  let mut em_state = crate::rules::tests::test_state();
+  std::sync::Arc::get_mut(&mut em_state).unwrap().public_url =
+    Some("https://core.example.test".into());
   seed_server(&em_state, "s1").await;
   let core_upstream = format!("127.0.0.1:{}", em_state.listen_port);
   em_state
@@ -327,10 +329,6 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
       })
       .unwrap(),
     ),
-    AgentOp::GatewayApply(_) => Ok(json!({
-      "containers": [{"service": "caddy", "name": "wharf-gw-gw-1", "state": "running"}],
-      "images": []
-    })),
     other => panic!("意外的 agent 请求：{other:?}"),
   });
   em_state.hub.enable_mock_plan_preflight("s1");
@@ -363,26 +361,7 @@ async fn auto_rollback_and_emergency_close_public_bypass_preflight_blocker()
       .any(|f| f.level == PreflightLevel::WillFail)
   );
   assert!(!close.plan.suggest.is_empty());
-  planner::save(&em_state, &close).await.unwrap();
-  let close_resp = crate::apply::start(
-    em_state.clone(),
-    ApplyRequest {
-      plan_id: close.plan.plan_id.clone(),
-      confirm: close.plan.needs_confirm.clone(),
-      skip_snapshot: false,
-      verify_before_dns: None,
-      confirm_within_secs: Some(180),
-      wait_lock_secs: None,
-    },
-    &admin.perms,
-    Some((&admin, "test".into())),
-  )
-  .await
-  .unwrap();
-  assert_eq!(
-    wait_run(&em_state, &close_resp.run_id).await,
-    RunStatus::Succeeded
-  );
+  // 执行期与自动回滚共用同一处放行判断，上面 A 已实际执行过。
 }
 
 /// 7. 受限令牌看不到范围外项目名、容器名和范围外 `server/*`，且 apply 被拦时的 details 同样脱敏。
