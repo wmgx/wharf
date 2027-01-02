@@ -17,7 +17,7 @@ use crate::{
 };
 
 fn stale() -> ApiError {
-  ApiError::new(ErrorCode::PlanStale, "停删服务的依赖影响已变更")
+  ApiError::new(ErrorCode::PlanStale, "受影响服务的依赖关系已变更")
     .with_hint("重新生成并确认计划")
 }
 
@@ -410,12 +410,10 @@ fn retry_accepts_confirmed_consumer_created_in_same_plan() {
   check_retry(&after, &plan, &steps, &committed_instances).unwrap();
   after.services.get_mut("app").unwrap().instance_id =
     "fixture-replacement".into();
-  assert_eq!(
-    check_retry(&after, &plan, &steps, &committed_instances)
-      .unwrap_err()
-      .code,
-    ErrorCode::PlanStale,
-  );
+  let err = check_retry(&after, &plan, &steps, &committed_instances)
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::PlanStale);
+  assert_eq!(err.message, "受影响服务的依赖关系已变更");
 }
 
 #[test]

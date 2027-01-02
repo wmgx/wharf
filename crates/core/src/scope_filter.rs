@@ -73,12 +73,20 @@ fn issue_in_scope(
   })
 }
 
+pub(crate) fn filter_service_spec_links(
+  services: &BTreeSet<String>,
+  spec: &mut wharf_api_types::spec::ServiceSpec,
+) {
+  spec.links.retain(|target, _| services.contains(target));
+}
+
 pub(crate) fn filter_service_links(
   services: &BTreeSet<String>,
   service: &mut ServiceView,
 ) {
   service.uses.retain(|name| services.contains(name));
   service.used_by.retain(|name| services.contains(name));
+  filter_service_spec_links(services, &mut service.spec);
 }
 
 pub fn filter_status(
@@ -145,6 +153,9 @@ pub fn filter_export(services: &BTreeSet<String>, fleet: &mut Fleet) {
   fleet.edge_apps.clear();
   fleet.dns_records.clear();
   fleet.services.retain(|name, _| services.contains(name));
+  for spec in fleet.services.values_mut() {
+    filter_service_spec_links(services, spec);
+  }
   fleet
     .routes
     .retain(|route| route_spec_in_scope(services, route));

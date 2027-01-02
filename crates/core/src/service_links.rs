@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wharf_api_types::{
-  plan::{Plan, PlanItem},
+  plan::{Layer, Plan, PlanItem},
   spec::ServiceSpec,
 };
 
@@ -390,6 +390,73 @@ pub(crate) fn project_warnings(
       "另有 {} 个超出令牌范围的下游服务可能受影响，请由全局管理员核对",
       hidden.len()
     ));
+  }
+}
+
+fn redact_spec_value_links(
+  value: &mut serde_json::Value,
+  allowed: &BTreeSet<String>,
+) {
+  let Some(obj) = value.as_object_mut() else {
+    return;
+  };
+  let remove_empty = obj
+    .get_mut("links")
+    .and_then(serde_json::Value::as_object_mut)
+    .is_some_and(|links| {
+      links.retain(|target, _| allowed.contains(target));
+      links.is_empty()
+    });
+  if remove_empty {
+    obj.remove("links");
+  }
+}
+
+fn filter_links_map_value(
+  slot: &mut Option<serde_json::Value>,
+  allowed: &BTreeSet<String>,
+) {
+  let clear = slot
+    .as_mut()
+    .and_then(serde_json::Value::as_object_mut)
+    .is_some_and(|map| {
+      map.retain(|target, _| allowed.contains(target));
+      map.is_empty()
+    });
+  if clear {
+    *slot = None;
+  }
+}
+
+/// 受限令牌过滤计划项 `before` / `after` / `changes` 中范围外的 `links` 键与备注。
+pub(crate) fn project_plan_links(
+  plan: &mut Plan,
+  scope: Option<&BTreeSet<String>>,
+) {
+  let Some(allowed) = scope else { return };
+  for item in &mut plan.items {
+    if item.layer != Layer::Config
+      || !item.address.starts_with("service/")
+    {
+      continue;
+    }
+    if let Some(before) = &mut item.before {
+      redact_spec_value_links(before, allowed);
+    }
+    if let Some(after) = &mut item.after {
+      redact_spec_value_links(after, allowed);
+    }
+    item.changes.retain_mut(|change| {
+      if let Some(target) = change.path.strip_prefix("links.") {
+        return allowed.contains(target);
+      }
+      if change.path == "links" {
+        filter_links_map_value(&mut change.before, allowed);
+        filter_links_map_value(&mut change.after, allowed);
+        return change.before != change.after;
+      }
+      true
+    });
   }
 }
 

@@ -386,7 +386,10 @@ impl BaselineScope {
           && old.map(|o| &o.spec.links) != Some(&new.spec.links)
         {
           for target in new.spec.links.keys() {
-            self.add("service", target);
+            if !old.is_some_and(|o| o.spec.links.contains_key(target))
+            {
+              self.add("service", target);
+            }
           }
         }
         if old.is_some_and(|old| {

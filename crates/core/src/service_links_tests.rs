@@ -615,7 +615,12 @@ async fn move_and_rm_warn_all_three_sources_deduped_without_leaking_lines()
     &BTreeSet::new(),
   );
   project_warnings(&mut projected, Some(&scope));
-  let proj_text = serde_json::to_string(&projected).unwrap();
+  // 计划里含范围外变更项时，接口会整份拒绝；这里只验证提醒和依赖列表的裁剪。
+  let dependents: Vec<_> =
+    projected.items.iter().map(|i| &i.dependents).collect();
+  let proj_text =
+    serde_json::to_string(&(&projected.warnings, dependents))
+      .unwrap();
   assert!(!proj_text.contains("panel"));
   assert!(!proj_text.contains("legacy"));
   assert!(!proj_text.contains("管理面板 SQLite"));

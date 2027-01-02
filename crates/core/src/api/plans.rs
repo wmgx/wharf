@@ -115,7 +115,7 @@ pub(crate) async fn standard_plan(
   query: BriefQuery,
   audit: crate::audit::AuditSlot,
   cli_version: Option<u32>,
-  req: PlanRequest,
+  mut req: PlanRequest,
 ) -> ApiResult<Plan> {
   if let Err(error) =
     planner::require_plan_request(&s, &auth, &req).await
@@ -160,6 +160,11 @@ pub(crate) async fn standard_plan(
     audit.skip_record();
     return Err(error.into());
   }
+  crate::token_scope::preserve_hidden_service_links(
+    &auth,
+    &snap.world,
+    &mut req,
+  );
   if req.changes.iter().any(|change| {
     matches!(
       change,
@@ -265,6 +270,10 @@ pub(crate) async fn standard_plan(
     &visible_routes,
   );
   crate::service_links::project_warnings(
+    &mut plan,
+    auth.services.as_ref(),
+  );
+  crate::service_links::project_plan_links(
     &mut plan,
     auth.services.as_ref(),
   );

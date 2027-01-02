@@ -553,19 +553,19 @@ pub fn require_plan_request(
       }
     }
     for (target, note) in &spec.links {
-      if current
-        .services
-        .get(name)
-        .and_then(|row| row.spec.links.get(target))
-        == Some(note)
-      {
-        continue;
-      }
       if !services.contains(target) {
-        return Err(ApiError::new(
-          ErrorCode::Forbidden,
-          "服务关联目标超出令牌范围",
-        ));
+        let unchanged_undo = req.undo_of.is_some()
+          && current
+            .services
+            .get(name)
+            .and_then(|row| row.spec.links.get(target))
+            == Some(note);
+        if !unchanged_undo {
+          return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "服务关联目标超出令牌范围",
+          ));
+        }
       }
     }
   }
@@ -727,6 +727,42 @@ pub fn require_plan_request(
         blocked.into_iter().collect::<Vec<_>>().join("、")
       ),
     ))
+  }
+}
+
+/// 受限令牌写入服务时，将当前配置中超出令牌范围的 `spec.links` 键原样保留，
+/// 避免受限读出后原样写回导致范围外关联丢失或产生多余 plan diff。
+pub fn preserve_hidden_service_links(
+  auth: &Auth,
+  current: &World,
+  req: &mut PlanRequest,
+) {
+  let Some(services) = &auth.services else {
+    return;
+  };
+  let merge =
+    |name: &str, spec: &mut wharf_api_types::spec::ServiceSpec| {
+      if !services.contains(name) {
+        return;
+      }
+      let Some(row) = current.services.get(name) else {
+        return;
+      };
+      for (target, note) in &row.spec.links {
+        if !services.contains(target) {
+          spec.links.insert(target.clone(), note.clone());
+        }
+      }
+    };
+  if let Some(partial) = &mut req.partial {
+    for (name, spec) in &mut partial.services {
+      merge(name, spec);
+    }
+  }
+  for change in &mut req.changes {
+    if let Change::UpsertService { name, spec, .. } = change {
+      merge(name, spec);
+    }
   }
 }
 

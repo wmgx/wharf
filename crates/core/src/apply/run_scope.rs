@@ -123,6 +123,10 @@ pub async fn load_plan_for(
       &routes,
     );
     crate::service_links::project_warnings(&mut plan, Some(allowed));
+    crate::service_links::project_plan_links(
+      &mut plan,
+      Some(allowed),
+    );
     crate::brief::project_plan_notes(
       &mut plan,
       Some(allowed),
