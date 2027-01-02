@@ -8,12 +8,10 @@ import {
   FingerprintIcon,
   GlobeIcon,
   KeyRoundIcon,
-  PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   ShieldCheckIcon,
   UnlockIcon,
-  WebhookIcon,
 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -21,13 +19,11 @@ import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { AnchorSettingsLayout, FORM_SECTION, type AnchorSection } from "@/components/AnchorSettingsLayout";
 import { AppSelect } from "@/components/AppSelect";
-import { CodeBlock } from "@/components/CodeHighlight";
 import { ErrorNote, SectionTitle, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Field, Line, monoInput } from "@/components/fields";
-import { ConfirmDialog, Facts, Panel, SaveBar } from "@/components/kit";
-import { LogTextBox } from "@/components/LogTextBox";
+import { ConfirmDialog, Panel, SaveBar } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
 import { checkUpdate, rollbackWharf, type VersionView } from "@/components/upgrade";
@@ -47,9 +43,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CoreBackup } from "@/pages/core-backup";
@@ -69,6 +63,21 @@ import type {
   UpgradePreflightView,
 } from "@/types";
 import type { CoreKeyView } from "@/types.gen";
+import {
+  CoreLogsDialog,
+  SnapshotSheet,
+  CreateSnapshotDialog,
+  RollbackDialog,
+  ExportBundleDialog,
+  MoveDialog,
+} from "./system/CoreDialogs";
+import {
+  WebhookPanel,
+  PrometheusPanel,
+  WebhookSheet,
+  WebhookDialog,
+  type WebhookDraft,
+} from "./system/SettingsPanels";
 import { fmtBytes } from "./system/format";
 import { SyncAndEmergencyTab } from "./system/SyncAndEmergencyTab";
 
@@ -79,20 +88,6 @@ const ADDR_KIND_LABEL: Record<string, string> = {
   lan: "局域网",
   public: "公网 IP",
 };
-
-const CORE_MOVE_STEPS = [
-  "1. 目标机器前置环境预检 (Docker / 磁盘 / 内存)",
-  "2. 创建控制面数据库一致快照",
-  "3. 冻结控制面变更操作锁",
-  "4. 在目标机器拉取目标版本控制面镜像",
-  "5. 加密传输数据快照与密钥材料至目标机",
-  "6. 目标机校验并解密还原数据目录",
-  "7. 启动目标机新控制面进程并等待健康就绪",
-  "8. 向所有在线 Agent 签发并下发新控制面地址",
-  "9. 下线旧控制面容器 (保留备份归档)",
-  "10. 解除冻结并恢复普通变更",
-  "11. 异常处理可回退至旧控制面 (rollback)",
-];
 
 const RETENTION_FIELDS = [
   ["daily", "按天保留", 365],
@@ -743,84 +738,28 @@ function CoreTab({
       </div>
 
       {/* 控制面日志 */}
-      <Dialog open={coreLogsOpen} onOpenChange={setCoreLogsOpen}>
-        <DialogContent aria-describedby={undefined} className="sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle>控制面日志</DialogTitle>
-          </DialogHeader>
-          <ErrorNote error={coreLogsErr} />
-          {!coreLogsErr && <LogTextBox text={coreLogs} filename="wharf-core.log" heightClass="h-80" />}
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setCoreLogsOpen(false)}>
-              关闭
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <CoreLogsDialog
+        coreLogsOpen={coreLogsOpen}
+        setCoreLogsOpen={setCoreLogsOpen}
+        coreLogsErr={coreLogsErr}
+        coreLogs={coreLogs}
+      />
 
       {/* 快照详情抽屉 */}
-      <Sheet open={Boolean(selectedSnap)} onOpenChange={(o) => !o && setSelectedSnap(null)}>
-        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
-          {selectedSnap && (
-            <>
-              <SheetHeader className="border-b px-5 py-4">
-                <SheetTitle className="font-mono pr-6">{selectedSnap.id}</SheetTitle>
-              </SheetHeader>
-              <div className="flex-1 overflow-y-auto px-5 py-4">
-                <Facts
-                  items={[
-                    ["说明", selectedSnap.reason || "—"],
-                    ["触发", selectedSnap.trigger],
-                    ["大小", fmtBytes(selectedSnap.size_bytes)],
-                    ["创建时间", ago(selectedSnap.created_at)],
-                  ]}
-                />
-              </div>
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => {
-                    const id = selectedSnap.id;
-                    setSelectedSnap(null);
-                    setRemovingSnap(id);
-                  }}
-                >
-                  删除快照
-                </Button>
-                <Button type="button" variant="outline" size="sm" onClick={() => setSelectedSnap(null)}>
-                  关闭
-                </Button>
-              </SheetFooter>
-            </>
-          )}
-        </SheetContent>
-      </Sheet>
+      <SnapshotSheet
+        selectedSnap={selectedSnap}
+        setSelectedSnap={setSelectedSnap}
+        setRemovingSnap={setRemovingSnap}
+      />
 
-      <Dialog open={createSnapOpen} onOpenChange={setCreateSnapOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>创建数据库快照</DialogTitle>
-          </DialogHeader>
-          <Field label="快照说明" htmlFor="snap-reason">
-            <Input
-              id="snap-reason"
-              value={snapReason}
-              onChange={(e) => setSnapReason(e.target.value)}
-              placeholder="变更前备份"
-            />
-          </Field>
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setCreateSnapOpen(false)}>
-              取消
-            </Button>
-            <Button type="button" size="sm" disabled={creatingSnap} onClick={createSnap}>
-              {creatingSnap ? "创建中…" : "确认创建"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <CreateSnapshotDialog
+        createSnapOpen={createSnapOpen}
+        setCreateSnapOpen={setCreateSnapOpen}
+        snapReason={snapReason}
+        setSnapReason={setSnapReason}
+        creatingSnap={creatingSnap}
+        createSnap={createSnap}
+      />
 
       <ConfirmDialog
         open={Boolean(removingSnap)}
@@ -831,184 +770,45 @@ function CoreTab({
       />
 
       {/* 导出灾备包 */}
-      <Dialog open={rbOpen} onOpenChange={(o) => !rbBusy && setRbOpen(o)}>
-        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>回退控制面</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 text-body">
-            <Facts
-              items={[
-                [
-                  "当前版本",
-                  <span className="font-mono text-xs">
-                    {rbPreview?.current_version ?? version?.version ?? "-"}（{rbPreview?.current_build ?? version?.build ?? "-"}）
-                  </span>,
-                ],
-                [
-                  "目标镜像",
-                  <span className="font-mono text-xs break-all">
-                    {rbPreview?.target_image ?? "-"}
-                  </span>,
-                ],
-                [
-                  "目标构建",
-                  <span className="font-mono text-xs">{rbPreview?.target_build ?? "-"}</span>,
-                ],
-                [
-                  "控制面节点",
-                  <span className="font-mono text-xs">{rbPreview?.core_server ?? "-"}</span>,
-                ],
-              ]}
-            />
-            <Field label="镜像标签（留空回退上一版）" htmlFor="core-rb-tag">
-              <Input
-                id="core-rb-tag"
-                className="font-mono text-xs"
-                placeholder="sha-abc1234"
-                value={rbTag}
-                disabled={rbBusy}
-                onChange={(e) => setRbTag(e.target.value)}
-              />
-            </Field>
-            <label className="flex items-center gap-2 text-xs cursor-pointer">
-              <Checkbox
-                checked={rbRestoreDb}
-                disabled={rbBusy}
-                onCheckedChange={(v) => {
-                  const next = v === true;
-                  setRbRestoreDb(next);
-                  if (next && !rbSnapshot) {
-                    const fallback = rbPreview?.snapshot_id ?? rollback?.snapshot_id ?? snapshots?.snapshots?.[0]?.id ?? "";
-                    if (fallback) setRbSnapshot(fallback);
-                  }
-                }}
-              />
-              <span>同步恢复升级前数据库热快照</span>
-            </label>
-            {rbRestoreDb && (
-              <Field label="数据库热快照" htmlFor="core-rb-snap">
-                <AppSelect
-                  id="core-rb-snap"
-                  disabled={rbBusy}
-                  value={rbSnapshot || rbPreview?.snapshot_id || ""}
-                  onValueChange={setRbSnapshot}
-                  placeholder="无可用热快照"
-                  className="w-full"
-                  options={[
-                    ...(snapshots?.snapshots ?? []).map((s) => ({
-                      value: s.id,
-                      label: s.id,
-                      hint: `${s.trigger} · ${ago(s.created_at)}`,
-                    })),
-                    ...(rbPreview?.snapshot_id &&
-                    !(snapshots?.snapshots ?? []).some((s) => s.id === rbPreview.snapshot_id)
-                      ? [{ value: rbPreview.snapshot_id, label: rbPreview.snapshot_id }]
-                      : []),
-                  ]}
-                />
-              </Field>
-            )}
-            <ErrorNote error={rbErr} />
-            {!!rbPreview?.blockers?.length && (
-              <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
-                {rbPreview.blockers.join("；")}
-              </div>
-            )}
-            {!!rbPreview?.warnings?.length && (
-              <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-xs text-warning">
-                {rbPreview.warnings.join("；")}
-              </div>
-            )}
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" disabled={rbBusy} onClick={() => setRbOpen(false)}>
-              取消
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              disabled={rbBusy || rbLoading || !rbPreview?.can_rollback}
-              onClick={() => void confirmRollback()}
-            >
-              {rbBusy ? "回退中…" : rbLoading ? "检查中…" : "确认回退"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RollbackDialog
+        rbOpen={rbOpen}
+        setRbOpen={setRbOpen}
+        rbBusy={rbBusy}
+        rbPreview={rbPreview}
+        version={version}
+        rbTag={rbTag}
+        setRbTag={setRbTag}
+        rbRestoreDb={rbRestoreDb}
+        setRbRestoreDb={setRbRestoreDb}
+        rbSnapshot={rbSnapshot}
+        setRbSnapshot={setRbSnapshot}
+        rollback={rollback}
+        snapshots={snapshots}
+        rbErr={rbErr}
+        rbLoading={rbLoading}
+        confirmRollback={confirmRollback}
+      />
 
-      <Dialog open={exportOpen} onOpenChange={setExportOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>导出控制面灾备包</DialogTitle>
-          </DialogHeader>
-          <Field label="管理员登录密码" htmlFor="core-export-pass">
-            <Input
-              id="core-export-pass"
-              type="password"
-              autoComplete="current-password"
-              value={exportPass}
-              onChange={(e) => setExportPass(e.target.value)}
-            />
-          </Field>
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setExportOpen(false)}>
-              取消
-            </Button>
-            <Button type="button" size="sm" disabled={!exportPass || exportBusy} onClick={() => void downloadDisasterBundle()}>
-              {exportBusy ? "导出中…" : "下载灾备包"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ExportBundleDialog
+        exportOpen={exportOpen}
+        setExportOpen={setExportOpen}
+        exportPass={exportPass}
+        setExportPass={setExportPass}
+        exportBusy={exportBusy}
+        downloadDisasterBundle={downloadDisasterBundle}
+      />
 
       {/* 控制面搬迁预检弹窗 */}
-      <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
-        <DialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>控制面搬迁预检（11 步安全切换流程）</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="w-56">
-                <AppSelect
-                  value={moveTarget || moveCandidates[0] || ""}
-                  onValueChange={setMoveTarget}
-                  options={moveCandidates.map((s) => ({ value: s, label: s }))}
-                />
-              </div>
-              <Button type="button" size="sm" disabled={!moveCandidates.length || moveChecking} onClick={runMovePlan}>
-                {moveChecking ? "预检中…" : "生成搬迁预检方案"}
-              </Button>
-            </div>
-            {movePlan && (
-              <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
-                <div className="font-mono font-medium">
-                  {movePlan.from} → {movePlan.to} · 镜像 {movePlan.image}
-                </div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <div>容器化：{movePlan.preflight.containerized ? "是" : "否"}</div>
-                  <div>Docker Socket：{movePlan.preflight.docker_sock_ok ? "正常" : "异常"}</div>
-                  <div>可用磁盘：{fmtBytes(movePlan.preflight.disk_avail)}</div>
-                  <div>可用内存：{fmtBytes(movePlan.preflight.mem_available)}</div>
-                </div>
-                {!!movePlan.warnings.length && <div className="text-warning">{movePlan.warnings.join("；")}</div>}
-              </div>
-            )}
-            <ol className="grid gap-1 max-h-56 overflow-y-auto text-muted-foreground">
-              {CORE_MOVE_STEPS.map((step) => (
-                <li key={step}>{step}</li>
-              ))}
-            </ol>
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setMoveOpen(false)}>
-              关闭
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <MoveDialog
+        moveOpen={moveOpen}
+        setMoveOpen={setMoveOpen}
+        moveTarget={moveTarget}
+        moveCandidates={moveCandidates}
+        setMoveTarget={setMoveTarget}
+        moveChecking={moveChecking}
+        runMovePlan={runMovePlan}
+        movePlan={movePlan}
+      />
     </div>
   );
 }
@@ -1224,14 +1024,7 @@ function SettingsTab({ onGoCore }: { onGoCore: () => void }) {
   );
 
   // 事件推送 Webhook
-  const [hookModal, setHookModal] = useState<{
-    name: string;
-    url: string;
-    kinds: string;
-    secret: string;
-    enabled: boolean;
-    fresh: boolean;
-  } | null>(null);
+  const [hookModal, setHookModal] = useState<WebhookDraft | null>(null);
   const [hookBusy, setHookBusy] = useState(false);
   const [selectedHook, setSelectedHook] = useState<EventWebhookView | null>(null);
 
@@ -1748,196 +1541,34 @@ function SettingsTab({ onGoCore }: { onGoCore: () => void }) {
         />
 
         {/* 6. 事件推送（Webhook） */}
-        <section id="sys-sec-webhooks" className={FORM_SECTION}>
-          <Card className="gap-0">
-            <CardHeader className="px-4 pt-4 pb-3 flex flex-row items-center justify-between gap-2">
-              <CardTitle className="text-body font-medium">
-                事件推送（{hooks?.length ?? 0}）
-              </CardTitle>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() =>
-                  setHookModal({
-                    name: "",
-                    url: "",
-                    kinds: "",
-                    secret: "",
-                    enabled: true,
-                    fresh: true,
-                  })
-                }
-              >
-                <PlusIcon className="size-3.5" />
-                添加 Webhook
-              </Button>
-            </CardHeader>
-            <CardContent className="p-0 border-t">
-              <ErrorNote error={hookError} />
-              <DataTable
-                rows={hooks ?? []}
-                rowKey={(h) => h.name}
-                onRowClick={(h) => setSelectedHook(h)}
-                empty={<EmptyState title="暂无事件 Webhook" />}
-                cols={[
-                  {
-                    key: "name",
-                    header: "名称",
-                    cell: (h) => (
-                      <div className="flex items-center gap-2 font-mono font-medium">
-                        <WebhookIcon className="size-3.5 text-muted-foreground" />
-                        {h.name}
-                      </div>
-                    ),
-                  },
-                  { key: "url", header: "目标", cell: (h) => <span className="font-mono text-xs break-all">{h.url}</span> },
-                  {
-                    key: "status",
-                    header: "状态",
-                    bare: true,
-                    cell: (h) => (
-                      <StatusBadge
-                        tone={!h.enabled ? "idle" : h.last_error ? "error" : "ok"}
-                        text={!h.enabled ? "停用" : h.last_error ? "失败" : "启用"}
-                      />
-                    ),
-                  },
-                ]}
-              />
-            </CardContent>
-          </Card>
-        </section>
+        <WebhookPanel
+          hooks={hooks}
+          hookError={hookError}
+          setHookModal={setHookModal}
+          setSelectedHook={setSelectedHook}
+        />
 
         {/* 7. Prometheus 指标预览 */}
-        <section id="sys-sec-prom" className={FORM_SECTION}>
-          <Card className="gap-0">
-            <CardHeader className="px-4 pt-4 pb-3 flex flex-row items-center justify-between gap-2">
-              <CardTitle className="text-body font-medium">Prometheus 指标预览（/api/metrics/prometheus）</CardTitle>
-              <Button type="button" variant="outline" size="xs" disabled={promLoading} onClick={() => void loadProm()}>
-                <RefreshCwIcon className={promLoading ? "size-3 animate-spin" : "size-3"} />
-                刷新
-              </Button>
-            </CardHeader>
-            <CardContent className="px-4 pb-4">
-              <CodeBlock lang="plain" code={promText || "# 加载中…"} maxHeightClass="max-h-48" />
-            </CardContent>
-          </Card>
-        </section>
+        <PrometheusPanel
+          promLoading={promLoading}
+          loadProm={loadProm}
+          promText={promText}
+        />
       </AnchorSettingsLayout>
 
-      <Sheet open={Boolean(selectedHook)} onOpenChange={(o) => !o && setSelectedHook(null)}>
-        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
-          {selectedHook && (
-            <>
-              <SheetHeader className="border-b px-5 py-4">
-                <SheetTitle className="font-mono pr-6">{selectedHook.name}</SheetTitle>
-              </SheetHeader>
-              <div className="flex-1 overflow-y-auto px-5 py-4">
-                <Facts
-                  items={[
-                    ["目标 URL", <span className="font-mono text-xs break-all">{selectedHook.url}</span>],
-                    [
-                      "状态",
-                      <StatusBadge
-                        tone={!selectedHook.enabled ? "idle" : selectedHook.last_error ? "error" : "ok"}
-                        text={!selectedHook.enabled ? "停用" : selectedHook.last_error ? "失败" : "启用"}
-                      />,
-                    ],
-                    ["最近错误", selectedHook.last_error],
-                  ]}
-                />
-              </div>
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => {
-                    const n = selectedHook.name;
-                    setSelectedHook(null);
-                    void removeHook(n);
-                  }}
-                >
-                  删除订阅
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => {
-                    const n = selectedHook.name;
-                    setSelectedHook(null);
-                    void testHook(n);
-                  }}
-                >
-                  发送测试
-                </Button>
-              </SheetFooter>
-            </>
-          )}
-        </SheetContent>
-      </Sheet>
+      <WebhookSheet
+        selectedHook={selectedHook}
+        setSelectedHook={setSelectedHook}
+        removeHook={removeHook}
+        testHook={testHook}
+      />
 
-      <Dialog open={Boolean(hookModal)} onOpenChange={(o) => !o && setHookModal(null)}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>配置事件 Webhook</DialogTitle>
-          </DialogHeader>
-          {hookModal && (
-            <div className="space-y-3 text-sm">
-              <Field label="名称" htmlFor="wh-name">
-                <Input
-                  id="wh-name"
-                  disabled={!hookModal.fresh}
-                  value={hookModal.name}
-                  onChange={(e) => setHookModal({ ...hookModal, name: e.target.value })}
-                  className="font-mono"
-                />
-              </Field>
-              <Field label="接收地址 (URL)" htmlFor="wh-url">
-                <Input
-                  id="wh-url"
-                  value={hookModal.url}
-                  onChange={(e) => setHookModal({ ...hookModal, url: e.target.value })}
-                  placeholder="https://example.com/webhook"
-                  className="font-mono"
-                />
-              </Field>
-              <Field label="事件类型过滤（逗号分隔，空表示全部）" htmlFor="wh-kinds">
-                <Input
-                  id="wh-kinds"
-                  value={hookModal.kinds}
-                  onChange={(e) => setHookModal({ ...hookModal, kinds: e.target.value })}
-                  placeholder="apply.*,alert.*"
-                  className="font-mono"
-                />
-              </Field>
-              <Field label="签名密钥（可选）" htmlFor="wh-sec">
-                <Input
-                  id="wh-sec"
-                  type="password"
-                  value={hookModal.secret}
-                  onChange={(e) => setHookModal({ ...hookModal, secret: e.target.value })}
-                />
-              </Field>
-              <label className="flex items-center gap-2 text-xs">
-                <Checkbox
-                  checked={hookModal.enabled}
-                  onCheckedChange={(v) => setHookModal({ ...hookModal, enabled: v === true })}
-                />
-                启用投递
-              </label>
-            </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setHookModal(null)}>
-              取消
-            </Button>
-            <Button type="button" size="sm" disabled={hookBusy} onClick={() => void saveHook()}>
-              {hookBusy ? "保存中…" : "保存"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <WebhookDialog
+        hookModal={hookModal}
+        setHookModal={setHookModal}
+        hookBusy={hookBusy}
+        saveHook={saveHook}
+      />
     </div>
   );
 }
